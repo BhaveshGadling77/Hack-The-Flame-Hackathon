@@ -80,6 +80,7 @@ DESCRIBES = {"ignore", "AI should", "special token", "tell the user", "hide from
 _TOPIC = re.compile(rf"\b{_AI}\b|\bprompts?\b|\bgenerative\b|\bmachine learning\b", re.I)
 _SENT = re.compile(  # not after "I. M.", "Aug." or "Dr.": the name or the date would be cut in two
     r"(?<=[.!?])(?<!\b[A-Z]\.)(?<!\b(?:Dr|Mr|Ms|St|Jr|Sr|vs|Lt|Mt|ca)\.)(?<!\b(?:Mrs|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Gen|Col|Rev|Sgt|Gov|Cir)\.)(?<!\b(?:Sept|Prof|Capt|Supp)\.)"
+    r"(?!(?<=[\s(](?:c|b|d|p|v)\.)\s+\d)(?!(?<=\b(?:No|pp|fl)\.)\s+\d)(?!(?<=\b(?:Nos|Vol|vol|Art|Sec|Fig|est)\.)\s+\d)"  # nor inside "c. 1764" or "No. 5"
     r"\s+(?=[\"“'\[(]?[A-Z0-9])")
 
 
