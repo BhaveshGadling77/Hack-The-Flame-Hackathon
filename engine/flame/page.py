@@ -1098,9 +1098,60 @@ def _events(query: str) -> tuple[str, ...]:
     said, out = re.findall(r"[\w'-]+", query), set()
     for i, w in enumerate(said):
         if w.lower() in ("year", "years", "date", "dates", "when"):
-            deeds = [x for x in said[max(0, i - 5): i + 6] if re.search(r"(?:ed|ion|ing)$", x) and len(x) > 4]
+            deeds = [x for x in said[max(0, i - 5): i + 6] if re.search(r"(?:ed|ion|ing)$", x) and len(x) > 4 and set(words(x)) - VAGUE]
             out |= set(words(" ".join(x for x in deeds or said[max(0, i - 1): i] + said[i + 1: i + 2] if x.islower())))
     return tuple(w[:6] for w in out - VAGUE if len(w) > 3 and not w.isdigit())
+
+
+BEGINS = ("found", "establ", "create", "charte", "incorp")  # what happens to a thing once, before everything else in its history
+
+
+def _when(text: str, events: tuple[str, ...], subject: list[str]) -> tuple[float, int]:
+    """(how plainly the text says when it happened, the year): "Opened | May 27, 1937", "was officially opened in December 1986", "1636: First college founded"."""
+    best = (0.0, 0)
+    for line in text.split("\n"):
+        label, bar, value = line.partition(" | ")
+        if bar:
+            if " | " not in value and (y := YEAR.search(value[:40])) and any(w.startswith(events) for w in words(label)):
+                best = max(best, (1.0, int(y[0])))
+            continue
+        for s in sentences(line):
+            for m in re.finditer(rf"\b(?:{'|'.join(events)})\w*", s, re.I):
+                if not re.search(r"(?:ed|es|s|ion|built)$", m[0], re.I) and m[0].lower() in ("open", "found") or re.search(r"(?:ing|er|ers)$", m[0], re.I):
+                    continue
+                years = [(abs(y.start() - m.start()), int(y[0])) for y in YEAR.finditer(s) if abs(y.start() - m.start()) < 80]
+                if years:
+                    named = re.findall(r"\b[A-Z][\w'’]+", s[max(0, m.start() - 60): m.start()])
+                    others = sum(not set(words(w)) <= set(subject) and find_date(f"{w} 1, 2000") is None for w in named)  # "Harvard's Lawrence Scientific School is founded" is about the school
+                    best = max(best, (0.8 + 0.3 * (coverage(subject, words(s)) >= 0.6) - 0.2 * min(others, 3), min(years)[1]))
+    return best
+
+
+def states(page: Page, query: str) -> bool | None:
+    """Does the page say what a question about a year, a namesake or a maker wants to know? None if the question is about something else."""
+    if BIRTH.search(query):
+        return any(BORN.search(s.content) for s in page.slices[:8])
+    tied, events = ties(query), _events(query)
+    if not tied and not events:
+        return None
+    subject = _subject(query)
+    own = coverage(subject, words(page.title)) >= 0.6
+    for si, s in enumerate(page.slices[:60]):
+        for text in s.content.split("\n"):
+            if events and _when(text, events, subject)[0] >= (0.4 if own else 1):
+                return True
+            for x in sentences(text) if tied else []:
+                if not own and coverage(subject, words(f"{s.title} {x}")) < 0.6:
+                    continue
+                if tied and si < 12 and len(x) < 600 and any((re.search(t[1], x, re.I) or re.match(rf"(?:{t[2]}) \|", x, re.I)) and re.search(r"[A-Z][\w.'’-]+ (?:[A-Z][\w.'’-]* ?)+", x) for t in tied):
+                    return True
+    return False
+
+
+def _subject(query: str) -> list[str]:
+    """The words of the first name in the question: "Statue of Liberty dedication year National Park Service history" is about the statue."""
+    names = re.findall(r"[A-ZÀ-Þ][\w'’.-]*(?:\s+(?:(?:of|the|de|du|la|le|and|for)\s+)?(?:[dl]['’])?[A-ZÀ-Þ][\w'’.-]*)*", query)
+    return words(next((n for n in names if len(words(n)) > 1), names[0] if names else query))
 
 
 def _repeated(page: Page, s: Slice) -> bool:
@@ -1148,7 +1199,8 @@ def _units(s: Slice) -> tuple[str, list[str]]:
 
 def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0) -> Slice | None:
     """One slice holding the passages that together answer the question, wherever on the page they are."""
-    if (sum(s.tokens for s in page.slices) < 900 or len(page.slices) < 3) and max((s.tokens for s in page.slices), default=0) <= ENOUGH + 40:
+    small = (sum(s.tokens for s in page.slices) < 900 or len(page.slices) < 3) and max((s.tokens for s in page.slices), default=0) <= ENOUGH + 40
+    if small and (len(page.slices) < 2 or CASE.search(query) or not (_events(query) or ties(query) or BIRTH.search(query))):
         return None
     budget = budget or (620 if also else ENOUGH)  # a job usually needs more than one fact
     floor = 0.33 if also else 0.4
@@ -1174,6 +1226,9 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
     birth = bool(BIRTH.search(asked)) and any(BORN.search(p[3]) for p in pool if p[0] < 8)
     events = set() if birth or argued else _events(asked)
     tied = [] if birth or argued else ties(asked)  # "who designed it", "what it is named after": one sentence near the top says so
+    subject = _subject(asked)
+    told = {(p[1], p[0]): _when(p[3], events, subject) for p in pool} if events else {}
+    first = min((y for v, y in told.values() if v > 0.1), default=0) if set(events) & set(BEGINS) and coverage(subject, words(page.title)) >= 0.5 else -1  # nothing of it is older than its founding
     money = bool(want & set(words("price pricing cost charge fee bill billing")))
     rarity = {t: math.log(1 + len(docs) / (1 + sum(t in d for d in map(set, docs)))) for t in want}
 
@@ -1192,8 +1247,8 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
             x += 0.25 + 0.3 * any(find_date(m[0]) for m in IS_DATED.finditer(text)) + 0.2 * (si < 3 and bool(find_date(text[:160])))
         if dating and si < 3 and not birth and DATELINE.search(text):  # "Posted by the team, 13 August 2024", under the headline
             x += 0.9
-        if events and any(w.startswith(events) for s in re.split(r"(?<=[.!?])\s+|\n", text) if YEAR.search(s) for w in words(s)):
-            x += 0.8 * (1 - 0.3 * si / len(page.slices))  # the year of just that: "dedicated on October 28, 1886"
+        if events and (said := told[ui, si])[0] > 0:
+            x += (1.8 * said[0] + 1.0 * (said[1] == first)) * (1 - 0.3 * si / len(page.slices))  # the year of just that: "dedicated on October 28, 1886"
         if birth and si < 8 and BORN.search(text):  # who it is and when they were born, not everything they did
             x += 2.5 * (1 - 0.08 * si)
         if tied and si < 10 and any(re.search(t[1], text, re.I) or re.search(rf"^(?:{t[2]}) \|", text, re.I | re.M) for t in tied):
@@ -1255,7 +1310,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
     main = max(chosen, key=lambda si: sum(p[4] for i, p in enumerate(pool) if i in picked and p[0] == si))
     inside = sum(pool[i][4] for i in picked if pool[i][0] == main)
     if not ruling and inside > 0.8 * spent and page.slices[main].tokens <= spent * 1.3:
-        return None  # one ordinary slice already does the job
+        return page.slices[main] if events or tied or birth else None  # one ordinary slice already does the job
     name = "best" + "".join(f".{page.slices[si].id.split('-')[0].replace('.', '_')}:{','.join(map(str, sorted(us)))}" for si, us in sorted(chosen.items()))
     return _picked(page, name) if len(name) <= 200 else None
 
@@ -1279,7 +1334,8 @@ def _picked(page: Page, name: str) -> Slice | None:
             body = "\n".join(text)
             parts.append((f"{UGC_NOTE}\n" if s.ugc and UGC_NOTE not in body else "") + (f"{label}\n" if label and not body.startswith(label) else "") + body)
     text = "\n[...]\n".join(parts)
-    undated = "" if find_date(f"{page.title}\n{text}") else page.stated
+    year = (page.date or "")[:4]  # another year in the text must not be taken for the page's own
+    undated = "" if find_date(page.title) or find_date(text) and (not year or year in text) else page.stated or page.date and f"dated {page.date}" or ""
     if page.title and (undated or find_date(page.title) and not find_date(text) or coverage(words(page.title), words(text[:400])) < 0.7):  # a passage from the middle should still say what it is from, and from when
         text = f"From: {page.title}{f' ({undated})' if undated else ''}\n{text}"
     return Slice(name, "section", "Best passages for this question, from across the page", text, ugc) if parts else None
