@@ -77,7 +77,7 @@ class Fetcher:
     def __init__(self):
         self.allow_local = os.environ.get("FLAME_ALLOW_LOCAL") == "1"
         self.http = httpx.AsyncClient(
-            timeout=httpx.Timeout(9, connect=5), follow_redirects=False,
+            timeout=httpx.Timeout(18, connect=9), follow_redirects=False,
             limits=httpx.Limits(max_connections=60, max_keepalive_connections=30),
             headers={"User-Agent": UA, "Accept-Language": "en;q=0.9,*;q=0.5",
                      "Accept": "text/html,application/xhtml+xml,application/pdf,application/json;q=0.9,*/*;q=0.8"})
@@ -134,14 +134,57 @@ class Fetcher:
                     if r.status_code in (301, 302, 303):
                         method, data = "GET", None
                     continue
-                chunks, size = [], 0
-                async for chunk in r.aiter_bytes():
-                    chunks.append(chunk)
-                    size += len(chunk)
-                    if size > MAX_BYTES:
-                        break
-                return Reply(url, r.status_code, {k.lower(): v for k, v in r.headers.items()}, b"".join(chunks))
+                body = await self._body(r, method)
+                return Reply(url, r.status_code, {k.lower(): v for k, v in r.headers.items()}, body)
         raise Blocked("Too many redirects.")
+
+    async def _body(self, r, method: str) -> bytes:
+        """Read a reply. If a large file crawls in, fetch the rest of it in several parts at once instead of giving up on it."""
+        chunks, total = [], int(r.headers.get("content-length") or 0)
+
+        async def read():
+            size = 0
+            async for chunk in r.aiter_bytes():
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > MAX_BYTES:
+                    break
+        if not (method == "GET" and r.status_code == 200 and 400_000 < total <= MAX_BYTES and r.headers.get("accept-ranges") == "bytes"
+                and not r.headers.get("content-encoding")):
+            await read()
+            return b"".join(chunks)
+        whole, rest = asyncio.create_task(read()), None
+        try:
+            await asyncio.wait({whole}, timeout=2.5)
+            if not whole.done() and sum(map(len, chunks)) < total * 0.6:
+                have = b"".join(chunks)
+                rest = asyncio.create_task(self._parts(r, len(have), total))
+                while not (whole.done() and rest.done()):
+                    await asyncio.wait({t for t in (whole, rest) if not t.done()}, return_when=asyncio.FIRST_COMPLETED)
+                    if rest.done() and not rest.exception():
+                        return have + rest.result()
+                    if whole.done() and not whole.exception():
+                        break
+            await whole
+            return b"".join(chunks)
+        finally:
+            for t in (whole, rest):
+                if t and not t.done():
+                    t.cancel()
+
+    async def _parts(self, r, start: int, total: int) -> bytes:
+        headers = {k: v for k, v in r.request.headers.items() if k.lower() not in ("host", "accept-encoding")} | {"Accept-Encoding": "identity"}
+        if tag := r.headers.get("etag"):
+            headers["If-Range"] = tag
+        step = max(150_000, (total - start) // 4 + 1)
+
+        async def part(a: int) -> bytes:
+            b = min(total, a + step) - 1
+            got = await self.http.get(str(r.url), headers=headers | {"Range": f"bytes={a}-{b}"})
+            if got.status_code != 206 or len(got.content) != b - a + 1:
+                raise RuntimeError("This site does not send files in parts.")
+            return got.content
+        return b"".join(await asyncio.gather(*(part(a) for a in range(start, total, step))))
 
     async def get(self, url: str, session: Session | None = None, timeout=None) -> Reply:
         for attempt in (0, 1):

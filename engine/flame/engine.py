@@ -1,20 +1,26 @@
 """Loads pages the cheapest way that works, and answers inspect and open."""
 import asyncio
+import hashlib
+import json
 import os
 import re
 import threading
 import time
 from dataclasses import replace
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 from urllib.parse import urldefrag, urljoin
 
-from .fetch import Blocked, Fetcher, host, netloc
+from .fetch import Blocked, Fetcher, Reply, host, netloc
 from .guard import scrub
-from .page import RELATED, Page, Slice, best_passages, focused_rows, get_slice, is_pdf, parse, rank_slices, thread_note
+from .page import RELATED, Page, Slice, best_passages, focused_rows, item_rows, get_slice, is_pdf, parse, rank_slices, thread_note
 from .text import clip, coverage, words
 
 CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|unusual traffic|captcha", re.I)
 MAX_OUTLINE = 24
+# Official documents that never change once published. They are kept on disk, so a slow archive is only waited for once.
+PERMANENT = re.compile(r"^https://(?:www\.)?(?:sec\.gov/Archives/|govinfo\.gov/content/pkg/|static\.case\.law/|aclanthology\.org/[^?]+\.pdf$)")
+SHELF = Path(__file__).parent.parent / "logs" / "documents"
 WORKERS = max(2, min(6, (os.cpu_count() or 4) // 2))
 SIGNED = re.compile(r"\b(?:signed|logged) in\b|\b(?:sign|log) ?(?:in|out)\b", re.I)
 
@@ -35,6 +41,8 @@ class Engine:
         self.fetcher = Fetcher()
         self.pages: dict[tuple, tuple[float, Page]] = {}
         self.loading: dict[tuple, asyncio.Task] = {}
+        self.getting: dict[tuple, asyncio.Task] = {}
+        self.kept: dict[tuple, tuple[float, Reply]] = {}  # large downloads of the last few minutes
         self.seen: dict[tuple, list[str]] = {}
         self.css: dict[str, str] = {}
         self.asked: dict[tuple, list[str]] = {}  # (url, query) -> what the role that was given this result cares about
@@ -81,7 +89,7 @@ class Engine:
     async def _load(self, url, session, render, full, base=None) -> Page:
         page = replace(base, slices=list(base.slices), warnings=list(base.warnings), links=list(base.links)) if base else await self._read(url, session, render, not full)
         if page.locked and session and session.allows(url) and await self.fetcher.login(session):
-            page = await self._read(url, session, render, not full)
+            page = await self._read(url, session, render, not full, again=True)
         if full:
             await self._append_next_pages(page, session)
             if note := thread_note(page):
@@ -89,8 +97,49 @@ class Engine:
             self._note_changes((url, session.key if session else ""), page)
         return page
 
-    async def _read(self, url, session, render, quick=False) -> Page:
+    async def _get(self, url: str, session=None) -> Reply:
+        """One download serves everyone who wants the document at that moment, and a large one is kept for a few minutes."""
+        key = (url, session.key if session and session.allows(url) else "")
+        if (kept := self.kept.get(key)) and time.monotonic() - kept[0] < 300:
+            return kept[1]
+        task = self.getting.get(key)
+        if task is None:
+            task = self.getting[key] = asyncio.create_task(self._download(url, session))
+            task.add_done_callback(lambda t: (self.getting.pop(key, None), t.cancelled() or t.exception()))
+        reply = await asyncio.shield(task)
+        if reply.status == 200 and len(reply.body) > 200_000:
+            self.kept[key] = (time.monotonic(), reply)
+            while sum(len(r.body) for _, r in self.kept.values()) > 150_000_000:
+                del self.kept[next(iter(self.kept))]
+        return reply
+
+    async def _download(self, url: str, session=None) -> Reply:
+        if not PERMANENT.match(url):
+            return await self.fetcher.get(url, session)
+        file = SHELF / hashlib.sha256(url.encode()).hexdigest()[:32]
+        try:
+            if time.time() - file.stat().st_mtime < 30 * 86400:
+                head, _, body = (await asyncio.to_thread(file.read_bytes)).partition(b"\n")
+                about = json.loads(head)
+                if about["url"] == url and about["size"] == len(body):
+                    return Reply(url, 200, {"content-type": about["type"]}, body)
+        except (OSError, ValueError, KeyError):
+            pass
         reply = await self.fetcher.get(url, session)
+        if reply.status == 200 and reply.body:
+            def keep():
+                SHELF.mkdir(parents=True, exist_ok=True)
+                part = file.with_suffix(f".{os.getpid()}")
+                part.write_bytes(json.dumps({"url": url, "type": reply.ctype, "size": len(reply.body)}).encode() + b"\n" + reply.body)
+                part.replace(file)
+            try:
+                await asyncio.to_thread(keep)
+            except OSError:
+                pass
+        return reply
+
+    async def _read(self, url, session, render, quick=False, again=False) -> Page:
+        reply = await (self.fetcher.get(url, session) if again else self._get(url, session))
         if reply.status in (403, 429, 503) and (reply.status != 503 or CHALLENGE.search(reply.text()[:4000])):
             page = await self._parse(reply)
             if not page.locked:
@@ -181,23 +230,32 @@ class Engine:
             outline.append(s)
         if best:  # after an exact table match, before everything else
             outline.insert(1 if ".rows." in outline[0].id and not also else 0, best)
+        if items := item_rows(page, query):
+            outline = [items] + [s for s in outline if s.id != items.id]
         if links := related_links(page, query):
             outline.append(links)
-        warnings = list(page.warnings)
         if len(ranked) > MAX_OUTLINE:
-            warnings.append({"code": "other", "detail": f"Showing the {MAX_OUTLINE} best-matching slices of {len(ranked)}. Inspect again with other words to see others."})
+            outline.append(rest_of(page, chosen))
+        warnings = list(page.warnings)
         return {"outline": [{"slice_id": s.id, "kind": s.kind, "title": s.title, "tokens": s.tokens} for s in outline],
                 "warnings": warnings}
 
     async def open(self, url: str, slice_id: str, account=None) -> dict:
         page = await self.load(url, account, max_age=180, full=True)
-        s = related_links(page, "") if slice_id == "links" else get_slice(page, slice_id)
+        s = related_links(page, "") if slice_id == "links" else rest_of(page, []) if slice_id == "contents" else get_slice(page, slice_id)
         if s is None:
             if page.locked:
                 return {"error": {"code": "blocked", "message": "This page needs a login."}}
             return {"error": {"code": "not_found", "message": "No such slice. Inspect the page again for current ids."}}
         content = s.content.encode()[:250_000].decode("utf-8", "ignore")
         return {"slice_id": slice_id, "kind": s.kind, "content": content, "date": page.date, "warnings": page.warnings}
+
+
+def rest_of(page: Page, shown: list[Slice]) -> Slice:
+    """A long page has more slices than an outline should list, so the last entry leads to all of them."""
+    lines = [f"{s.id} | {clip(s.title, 90)}" for s in page.slices]
+    n = len(lines) - len(shown)
+    return Slice("contents", "section", f"{n} more slices, which match these words less well: open for their ids and titles", "\n".join(lines[:1500]))
 
 
 def related_links(page: Page, query: str) -> Slice | None:
