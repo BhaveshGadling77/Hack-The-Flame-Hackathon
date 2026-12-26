@@ -63,7 +63,7 @@ class Finder:
             return {"results": []}
 
         order = _prerank(hits, query, role_words)
-        pages = await self._read(order[:24 if search_url else 16], account, max(start + 9.5, time.monotonic() + 5))
+        pages = await self._read(order[:24 if search_url else 16], account, max(start + 9.5, time.monotonic() + 5), CASE.search(query))
         extra = self._follow(pages, hits, query, search_url)
         if extra and time.monotonic() - start < 11:
             pages |= await self._read(extra, account, max(start + 14, time.monotonic() + 2.5))
@@ -133,7 +133,7 @@ class Finder:
             t.cancel()
         return [h for hits in got for h in hits]
 
-    async def _read(self, hits, account, deadline) -> dict[str, Page]:
+    async def _read(self, hits, account, deadline, case=None) -> dict[str, Page]:
         async def one(h, render):
             return h.url, await self.engine.load(h.url, account, render=render)
         tasks = [asyncio.create_task(one(h, i < 5)) for i, h in enumerate(hits)]
@@ -142,13 +142,15 @@ class Finder:
         self.shut -= {h.url for h in hits}
         done, late = set(), set(tasks)
         best, grace = set(tasks[:6]), None
+        # The court's own copy of the case asked about is the answer itself, so it is worth waiting for.
+        own = {t for h, t in zip(hits[:6], tasks) if case and COURT.search(host(h.url)) and case[1].lower() in f"{h.title} {h.snippet}".lower()}
         while late and (left := deadline - time.monotonic()) > 0:
             # Once most pages are in, give the stragglers a moment, not the whole time limit.
             # The most promising pages get a longer moment: losing one of those can cost the answer.
             if grace is None and len(done) >= len(tasks) * 0.7:
                 grace = time.monotonic()
             if grace is not None:
-                left = min(left, grace + (3.5 if best & late else 1.2) - time.monotonic())
+                left = min(left, grace + (6 if own & late else 3.5 if best & late else 1.2) - time.monotonic())
                 if left <= 0:
                     break
             fresh, late = await asyncio.wait(late, timeout=left, return_when=asyncio.FIRST_COMPLETED)
@@ -204,7 +206,8 @@ class Finder:
         for_role = [x * coverage(q, d) for x, d in zip(for_role, docs)]  # suiting the job only counts on pages about the question
         top, role_top = max(rel) or 1, max(for_role) or 1
         names = words(" ".join(_names(query)))
-        copies = _copies(cards)
+        case = CASE.search(query)
+        copies = _copies(cards, case)
         dates = sorted(c["date"] for c in cards if c["date"])
 
         for i, c in enumerate(cards):
@@ -227,6 +230,11 @@ class Finder:
             score = 0.15 * coverage(q, words(c["title"])) + 0.3 * about + 0.25 * owner - 0.12 * (page is None) + 0.45 * rel[i] / top + 0.25 * cov + 0.35 * trust + 0.1 / (1 + h.rank / 3)
             if names:
                 score += 0.15 * coverage(names, words(c["title"]))
+            if case and all(n.lower() in c["title"].lower() for n in case.groups()):
+                score += 0.3
+            elif case and (titled := CASE.search(c["title"])):
+                score -= 0.35
+                why.append(f"about another case, {clip(titled[0], 60)}")
             if role_words:
                 score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
             score += (0.25 if WANTS_TEST.search(query) else 0.05) * tested - 0.25 * (listicle or paid)
@@ -365,14 +373,16 @@ def _owner(url: str) -> str:
     return name if name.endswith(TEST_SITES) else ".".join(name.split(".")[-2:])
 
 
-def _copies(cards) -> dict[int, str]:
+def _copies(cards, case=None) -> dict[int, str]:
     """Pages that share long runs of text. The earliest, or else the first found, counts as the original."""
     grams = []
     for c in cards:
         w = re.findall(r"\w+", c["body"].lower())[:4000]
         grams.append({tuple(w[i:i + 6]) for i in range(len(w) - 5)})
-    # Whoever publishes officially is the original; otherwise the earliest is.
-    order = sorted(range(len(cards)), key=lambda i: (not OFFICIAL.search(host(cards[i]["hit"].url)), cards[i]["date"] or "9999", i))
+    # A court's own copy of the case asked about is the original, whatever date a copy shows.
+    # Otherwise the earliest is, and on the same day whoever publishes officially.
+    own = [bool(case and COURT.search(host(c["hit"].url)) and all(n.lower() in c["title"].lower() for n in case.groups())) for c in cards]
+    order = sorted(range(len(cards)), key=lambda i: (not own[i], cards[i]["date"] or "9999", not OFFICIAL.search(host(cards[i]["hit"].url)), i))
     picks = [_picks(c["body"]) for c in cards]
     lists = {i for i, c in enumerate(cards) if LISTICLE.search(c["title"])}
     out = {}
