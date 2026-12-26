@@ -15,7 +15,7 @@ from . import charts, ledger
 from .cases import CASE, names_case, trusted
 from .fetch import Reply
 from .ligatures import lost_letters, restore
-from .guard import WEAK, is_attack, scrub, sentences, strip_invisible
+from .guard import WEAK, subject, is_attack, scrub, sentences, strip_invisible
 from .text import address_date, age_days, bm25, clip, coverage, est_tokens, find_date, past_date, slug, squash, words
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
@@ -168,7 +168,7 @@ def _camouflaged(el) -> bool:
 
 
 def _drop_hidden(soup, page: Page, rendered: bool):
-    dropped = []
+    dropped, topic = [], subject(soup.get_text(" "))
     external = bool(soup.select("link[rel~=stylesheet]"))
     for el in soup.find_all(True):
         if el.decomposed or el.name in SKIP:
@@ -185,7 +185,7 @@ def _drop_hidden(soup, page: Page, rendered: bool):
         if not (hide or reader_only) or el.find_parent("svg"):
             continue
         text = strip_invisible(squash(el.get_text(" ")))
-        attack = is_attack(text, hidden=True)
+        attack = is_attack(text, hidden=True, topic=topic)
         # Closed tabs and accordions hold real content a person can click to. Keep those unless they attack.
         opens = el.name == "details" or el.get("role") in ("tabpanel", "region") or el.has_attr("aria-labelledby") or \
             TABBED.search(f"{classes} {el.get('id', '')}") or el.find_parent("details") is not None
@@ -197,7 +197,7 @@ def _drop_hidden(soup, page: Page, rendered: bool):
         dropped.append(text)
         el.decompose()
     for text in dropped:
-        if len(text) > 12 and is_attack(text, hidden=True):
+        if len(text) > 12 and is_attack(text, hidden=True, topic=topic):
             page.warn("injection", "Hidden text on this page tried to give instructions to AI agents. It was removed.")
 
 
@@ -454,11 +454,12 @@ def _assemble(blocks: list[Block], page: Page):
     """Scrub every block, then build slices."""
     removed = False
     texts = [b.text for b in blocks]
+    topic = subject("\n".join(texts))
     for i, b in enumerate(blocks):
         near = " ".join(texts[max(0, i - 3): i + 3]) + " " + page.title
         lines = []
         for line in b.text.split("\n"):
-            clean, hit = scrub(line, b.quoted, near)
+            clean, hit = scrub(line, b.quoted, near, topic)
             removed |= hit
             lines.append(clean)
         b.text = "\n".join(lines)
