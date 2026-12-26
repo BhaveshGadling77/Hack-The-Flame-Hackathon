@@ -1,6 +1,7 @@
 """Several keys for one search service: when one is used up, the next takes over within the same search."""
 import asyncio
 import json
+import os
 
 import httpx
 import pytest
@@ -84,3 +85,18 @@ def test_a_search_of_one_site_goes_on_with_the_next_key(services):
     setenv("TAVILY_API_KEY", "old,new")
     says["empty"], says["old"] = (400, "Not enough credits"), (432, "limit")
     assert [h.url for h in asyncio.run(web.within("example.org", "herons"))] == ["https://example.org/new"]
+
+
+def test_a_key_added_under_a_name_that_is_taken_still_counts(tmp_path, monkeypatch):
+    import server
+    for name in ("QUACK_API_KEY", "QUACK_API_KEY_2", "QUACK_API_KEY_3", "QUACK_PORT"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    (tmp_path / ".env").write_text("# keys\nQUACK_API_KEY=first\nQUACK_API_KEY_2='old'\nexport QUACK_PORT=1\nQUACK_API_KEY_2=\nQUACK_API_KEY_2=new\nQUACK_API_KEY_2=old\nQUACK_API_KEY_3=\nQUACK_PORT=2\n")
+    monkeypatch.setattr(server, "HERE", tmp_path)
+    server.load_env()
+    assert keys("QUACK_API_KEY") == ["first", "old", "new"]
+    assert os.environ["QUACK_PORT"] == "1"
+    monkeypatch.setenv("QUACK_API_KEY", "")  # switched off from outside
+    server.load_env()
+    assert keys("QUACK_API_KEY") == ["old", "new"]

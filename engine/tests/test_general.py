@@ -2,7 +2,7 @@
 from flame import jobs, laureates, versions
 from flame.find import Finder, Hit, _manuals, _names, _role
 from flame.text import words
-from flame.page import Page, Slice, _memo, _signpost, as_tables, best_passages, get_slice
+from flame.page import FITS, Page, Slice, _memo, _signpost, answering_table, as_tables, best_passages, get_slice
 
 
 def test_rows_go_out_as_a_table_with_a_header_rule():
@@ -247,6 +247,21 @@ def test_a_name_at_the_start_is_a_name():
     assert _names("Pricing of boats") == []
 
 
+def test_the_page_on_what_a_job_asks_first_comes_first_whatever_the_search_listed_first():
+    engineer, officer = jobs.job(_role("engineering")[0]), jobs.job(_role("security")[0])
+    assert jobs.later_need(engineer, "Configure memory limits for boats | Quack Boats") == 0
+    assert jobs.later_need(engineer, "Quack Boats Quotas and Limits") == 0  # all of it at once
+    assert 0 < jobs.later_need(engineer, "Configure timeout limits | Quack Boats") < jobs.later_need(engineer, "Configure CPU limits | Quack Boats")
+    assert jobs.later_need(officer, "Data encryption at rest - Quack Boats") == jobs.later_need(officer, "Security design overview | Quack Boats") == 0
+    assert jobs.later_need(officer, "Access control with IAM | Quack Boats") > 0
+    assert jobs.later_need(None, "Configure CPU limits") == 0
+    sizes = "CPUs | Memory required\n1 vCPU | Up to 4 GiB\n2 vCPU | Up to 8 GiB\n4 vCPU | Up to 16 GiB\n8 vCPU | Up to 32 GiB"
+    said = "Each boat is limited to 1 vCPU and 512 MiB of memory. You can change this limit."
+    cpu = _sea("https://docs.quack.com/boats/configuring/cpu-limits", "Configure CPU limits for boats | Quack Boats", said, sizes)
+    memory = _sea("https://docs.quack.com/boats/configuring/memory-limits", "Configure memory limits for boats | Quack Boats", said, sizes)
+    assert _first("Quack Boats", "engineering", cpu, memory)[0] == _first("Quack Boats", "engineering", memory, cpu)[0] == memory.url
+
+
 def test_the_main_site_comes_before_its_regional_twin():
     prices = "Quack Boats has 1 million free trips a month. After that a trip costs $0.20 per million. You pay only for what you use. " * 3
     twin = _sea("https://www.quack.eu/boats/pricing/", "Quack Boats Pricing", prices.replace("$", "€"))
@@ -299,3 +314,16 @@ def test_on_a_products_own_page_its_name_tells_no_passage_apart():
     page = _sea("https://docs.quack.com/cloud/security", "Security | Quack Cloud", "Quack Cloud security. " + name, "Kinds. " + name * 3, wall, "Harbour. " + name * 4, "Boats. " + name * 4)
     page.slices = [Slice(id=f"s{i}", kind="section", title=t, content=s.content + (" The keeper sweeps the pier in the evening." * 12)) for i, (t, s) in enumerate(zip(("Security", "Kinds", "Walls", "Harbour", "Boats"), page.slices), 1)]
     assert "enforced by a hypervisor" in best_passages(page, "Quack Cloud", _role("security")[0]).content
+
+
+def test_a_copy_of_the_page_with_the_row_is_no_reason_to_send_more():
+    kinds = "Name | Storage Size | Description | Range\nsmallint | 2 bytes | small-range integer | -32768 to +32767\nnumeric | variable | exact | up to 131072 digits\nreal | 4 bytes | inexact | 6 decimal digits precision\ndouble precision | 8 bytes | inexact | 15 decimal digits precision"
+    said = "Numeric types consist of two-, four- and eight-byte integers, four- and eight-byte floating-point numbers, and selectable-precision decimals. The table lists the available types and how much storage each of them needs. " * 3
+
+    def page(url, title):
+        return Page(url=url, status=200, title=title, slices=[Slice("s1", "section", "Numeric Types", said), Slice("t1-kinds", "table", "Numeric Types", kinds)])
+    own = page("https://www.quackbase.org/docs/18/numeric.html", "Quackbase: Documentation: 18: 8.1. Numeric Types")
+    copy = page("https://access.pondwater.com/quackbase18/numeric.html", "Quackbase 18")
+    asked = "Quackbase 18 numeric types table storage size range real double precision"
+    assert answering_table(copy, asked)[0] > answering_table(own, asked)[0] + 1.5 and answering_table(own, asked)[0] > FITS
+    assert _first(asked, "", copy, own) == [own.url]

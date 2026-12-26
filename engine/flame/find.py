@@ -13,7 +13,7 @@ from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
 from .guard import is_attack, scrub
-from .jobs import BESIDE, has_facts, its_page, job, subject
+from .jobs import BESIDE, has_facts, its_page, job, later_need, subject
 from .laureates import look_up as laureates
 from . import contents, registries, roles, timeline, versions
 from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
@@ -501,6 +501,7 @@ class Finder:
             if need and owner:  # the maker's own page on what this job is about
                 on_it = its_page(need, h.url, c["title"], names)
                 score += 1.1 * on_it - 0.4 * bool(BESIDE.search(h.url)) + 1.0 * (on_it > 0.4 and page is not None) * has_facts(need, page.text if page else "")
+                score -= 0.3 * later_need(need, c["title"])  # of two pages as good as each other, the one on what is asked first, not the one a search happened to list first
             if role_words:
                 # What the maker's own page has for a known job was just looked up in it. How often it uses the job's words says little more.
                 score += (0.25 if need and need.facts and owner else 0.65) * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
@@ -676,7 +677,8 @@ class Finder:
             cards = [c for c in cards if not c["date"] or age_days(c["date"]) <= days]
         if cards and cards[0]["fit"] >= FITS:  # the rows asked about are found, so only pages that have them too add anything
             exact = [c for c in cards if c["fit"] >= FITS]
-            named = sorted((c for c in exact if c["vouched"] and c["fit"] > max(x["fit"] for x in exact) - 1.5), key=lambda c: (*_beside(c["title"], whole), -c["fit"]))
+            closest = max((c["fit"] for c in exact if not c["copy"]), default=0)  # a copy of the page is no reason to doubt the page
+            named = sorted((c for c in exact if c["vouched"] and c["fit"] > closest - 1.5), key=lambda c: (*_beside(c["title"], whole), -c["fit"]))
             if named:  # a page people can cite has the row. What an agent reads should be a small part of the page, not several times the row.
                 cards, most = named[:1] + [c for c in exact if c is not named[0]], 1 if len(named[0]["page"].text) < 36_000 else 2
             else:

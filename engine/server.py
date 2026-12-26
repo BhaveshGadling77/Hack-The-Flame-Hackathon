@@ -33,11 +33,14 @@ def allow_open_files(wanted=4096):
 
 
 def load_env():
-    path = HERE / ".env"
+    """Settings from .env; what is set outside counts first. A search key added under a name that is already taken is kept as well."""
+    path, found = HERE / ".env", {}
     for line in path.read_text().splitlines() if path.exists() else []:
         key, eq, value = line.strip().partition("=")
-        if eq and not key.startswith("#"):
-            os.environ.setdefault(key.removeprefix("export ").strip(), value.strip().strip("\"'"))
+        if eq and not key.startswith("#") and (value := value.strip().strip("\"'")):
+            found.setdefault(key.removeprefix("export ").strip(), []).append(value)
+    for key, values in found.items():
+        os.environ.setdefault(key, ",".join(dict.fromkeys(values)) if "_API_KEY" in key else values[0])
 
 
 class BadRequest(Exception):

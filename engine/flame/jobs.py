@@ -85,6 +85,15 @@ def its_page(j: Job | None, url: str, title: str, names: list[str]) -> float:
     return named ** 2 * (0.55 + 0.45 * bool(j.page.search(main))) * max(0.3, 1 - 0.17 * len(extra)) * (0.5 if _of_another(title, names, words(site), kind) else 1)
 
 
+def later_need(j: Job | None, title: str) -> float:
+    """0 to 1: how far down this job's list the one thing a page is about comes. "Configure CPU limits" is for an engineer too, but memory
+    is what they ask about first. A page on all of it ("Quotas and limits") is not set back."""
+    main = re.split(r" [-|–—] | \| ", title)[0]
+    if not j or not any(h.search(j.page.sub(" ", main)) for h in j.heads):
+        return 0.0
+    return 1 - 1 / (1 + next(k for k, h in enumerate(j.heads) if h.search(main)))
+
+
 def _of_another(title: str, names: list[str], site: list[str], kind: set[str]) -> bool:
     """ "Quotas | Quack Boats Ferry" is about the ferry, not about Quack Boats, unless the title names Quack Boats by itself as well."""
     parts = [words(p) for p in re.split(r" [-|–—·•] ", title)]
