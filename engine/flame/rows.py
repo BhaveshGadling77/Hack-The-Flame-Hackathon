@@ -10,6 +10,7 @@ SHORT = {k: re.compile(v, re.I) for k, v in {
     "pf": r"\bpf\b|\bpoints for\b", "pa": r"\bpa\b|\bpoints against\b", "pld": r"\bpld\b|\b(?:games|matches) played\b", "mp": r"\bmatches played\b", "gp": r"\bgames played\b",
     "w": r"\bw\b|\bwins\b|\bwon\b", "l": r"\bl\b|\bloss(?:es)?\b|\blost\b", "d": r"\bd\b|\bdraws?\b|\bdrawn\b", "pct": r"\bpercent", "pop.": r"\bpopulation\b", "pop": r"\bpopulation\b",
 }.items()}
+SCORES = ("gf", "ga", "gd", "pts", "pf", "pa", "pld")  # asked for by such a name, a table without that column is not the one
 PART = re.compile(r"\b(?:group|pool|heat|round of|qualif\w*|preliminary|knockout|bracket|changes?|reallocat\w*|by sport|by day|leaders?|playoffs?|squads?|references|external links|see also)\b", re.I)
 WHOLE = re.compile(r"\b(?:overall|final|full|entire|complete|all rounds|whole|tournament|total)\b", re.I)
 RANKS = set(words("standings ranking table list results"))  # different names for the same thing
@@ -36,6 +37,7 @@ def named_rows(tables: list[tuple[str, str]], query: str, page_title: str = "") 
     asked, q = _plain(query), set(words(query))
     cased = bool(re.search(r"[A-Z]", query))
     known = set(words(page_title))
+    scores = [SHORT[k] for k in SCORES if SHORT[k].search(query)]
     best = None
     for n, (title, content) in enumerate(tables):
         lines = content.split("\n")
@@ -74,6 +76,7 @@ def named_rows(tables: list[tuple[str, str]], query: str, page_title: str = "") 
         titled = set(re.findall(r"\b(?:1[89]|20)\d\d\b", page_title))
         score += 0.6 * bool(years & titled) - 0.8 * bool(years and not years & titled and max(shown, default="") > max(years))  # a table that runs to 2021 is about 2021
         score += 0.8 * bool(years & shown) - 1.0 * bool(years and shown and not years & shown) - 1.5 * bool(years and titled and not years & titled)
+        score -= 2 * any(not any(k.search(c) for c in columns) for k in scores)
         if best is None or score > best[0]:
             best = (score, n, sorted(hits.values())[:8])
     return best
