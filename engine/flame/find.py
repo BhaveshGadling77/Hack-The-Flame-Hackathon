@@ -42,7 +42,8 @@ FIRSTHAND = re.compile(
 # A site's forum, mailing list or user pages are its visitors speaking, not its owner.
 VISITORS = re.compile(r"/(?:message-id|pipermail|mailman\d?|mailing-?lists?|list-archives?|forums?|community|discuss(?:ions?)?|questions?|threads?|issues|users?|t)/|//(?:forums?|community|discuss|lists?|groups|answers|users?)\.", re.I)
 OWN_SITE = "Official website"
-JOBS = re.compile(r"//(?:[\w-]+\.)*(?:indeed|glassdoor|ziprecruiter|monster|naukri|simplyhired|jooble|talent)\.\w+|linkedin\.com/jobs|/(?:jobs?|careers?|vacanc(?:y|ies))/|\bjob (?:description|posting|opening)s?\b|\bnow hiring\b", re.I)
+JOBS = re.compile(r"//(?:[\w-]+\.)*(?:indeed|glassdoor|ziprecruiter|monster|naukri|simplyhired|jooble|talent)\.\w+|linkedin\.com/jobs|/(?:jobs?|careers?|vacanc(?:y|ies))/|\bjob[-_ ](?:desc(?:ription)?|posting|opening)s?(?![a-z])|\bnow hiring\b", re.I)
+JOB_TERMS = re.compile(r"\b(?:job (?:description|summary|title|type)|position (?:title|summary|overview)|reports to|essential (?:duties|functions)|(?:minimum|preferred|required) qualifications|equal opportunity employer|salary range|how to apply|the job for you)\b", re.I)
 SEARCH_PAGE = re.compile(r"[?&](?:s|search|keyword|search_query)=[^&]+|/search(?:/|\?|$)", re.I)
 QUIZ = re.compile(r"//(?:www\.)?(?:huggingface\.co/datasets|kaggle\.com/(?:datasets|code|competitions))/", re.I)
 OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|gob)\.[a-z]{2}$")
@@ -302,7 +303,7 @@ class Finder:
             elif case and (titled := CASE.search(c["title"])):
                 score -= 0.35
                 why.append(f"about another case, {clip(titled[0], 60)}")
-            if JOBS.search(f"{h.url} {c['title']}") and not re.search(r"\b(?:jobs?|hiring|vacanc|careers?|salar|recruit)", query, re.I):
+            if (JOBS.search(f"{h.url} {c['title']}") or len({m.lower() for m in JOB_TERMS.findall(c["body"][:8000])}) >= 3) and not re.search(r"\b(?:jobs?|hiring|vacanc|careers?|salar|recruit)", query, re.I):
                 score -= 0.5
                 why.append("a job advert")
             if role_words:

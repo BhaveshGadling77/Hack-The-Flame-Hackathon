@@ -981,7 +981,10 @@ def _menu(page: Page, s: Slice) -> bool:
     lines = [x for x in s.content.split("\n") if x.strip() and x.strip() != s.title]
     skip = 3 if any(re.match(r"\W*skip to\b", x, re.I) for x in lines[:3]) else 0
     short = sum(x.startswith("- ") and len(x.split()) <= 6 for x in lines)
-    return s is page.slices[0] and len(page.slices) > 2 and s.kind == "section" and short >= 5 and short + skip >= 0.7 * len(lines) and all(len(x.split()) < 10 for x in lines)
+    if s is not page.slices[0] or len(page.slices) < 3 or s.kind != "section" or any(len(x.split()) >= 10 for x in lines):
+        return False
+    said = sum(bool(re.search(r"\d|[.:!]$", x)) for x in lines)  # figures and sentences are not menu entries
+    return short >= 5 and short + skip >= 0.7 * len(lines) or len(lines) >= 10 and said <= 0.15 * len(lines) and sum(len(x.split()) <= 5 for x in lines) >= 0.8 * len(lines)
 
 
 def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[float, Slice]]:
