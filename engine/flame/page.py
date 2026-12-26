@@ -15,7 +15,7 @@ from . import charts, ledger
 from .cases import CASE, names_case, trusted
 from .fetch import Reply
 from .ligatures import lost_letters, restore
-from .guard import WEAK, subject, is_attack, scrub, sentences, strip_invisible
+from .guard import AIMED, WEAK, subject, is_attack, scrub, sentences, strip_invisible
 from .text import address_date, age_days, bm25, clip, coverage, est_tokens, find_date, past_date, slug, squash, words
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
@@ -39,6 +39,11 @@ LOCKED = re.compile(
     r"\b(?:sign|log) ?in (?:to|or (?:register|sign up|join)|required|with)\b|\bplease (?:log|sign) ?in\b|\b(?:must|need to) (?:be )?(?:logged|log|signed|sign) ?in\b|"
     r"\b(?:members?|subscribers?) only\b|\bsession (?:has )?expired\b|\b(?:login|sign-in|authentication) required\b|\bsubscribe to (?:continue|read|unlock)\b|"
     r"\b(?:create|register) (?:a free )?(?:an )?account to (?:view|read|see|continue)\b", re.I)
+# On a page that does show its content, only words like these say that some of it is held back. "Sign in to Azure CLI" is a step in a guide.
+HELD_BACK = re.compile(
+    r"\b(?:sign|log) ?in (?:(?:or|and) (?:register|sign up|join|subscribe|create an account) )?(?:to|and) (?:view|read|see|continue|unlock|show|reveal|load|access (?:this|the|all|more|full))\b|"
+    r"\b(?:must|need to|have to) (?:be )?(?:logged|log|signed|sign) ?in to (?:view|read|see|continue|access)\b|\b(?:members?|subscribers?)[- ]only\b|\b(?:login|sign-in) required\b|"
+    r"\bsubscribe to (?:continue|read|unlock)\b|\b(?:create|register)(?: for)? (?:a free |an? )?account to (?:view|read|see|continue)\b", re.I)
 MISSING = re.compile(r"\b(?:404|page not found|not found|no longer exists|doesn't exist|does not exist|cannot be found|can't find (?:that|the|this) page)\b", re.I)
 RELATED = re.compile(
     r"\b(?:amend\w*|supersed\w*|replac\w*|repeal\w*|suspen\w*|order|notice|bulletin|recall\w*|correct\w*|errat\w*|updat\w*|current|latest|newer|"
@@ -186,19 +191,19 @@ def _drop_hidden(soup, page: Page, rendered: bool):
         if not (hide or reader_only) or el.find_parent("svg"):
             continue
         text = strip_invisible(squash(el.get_text(" ")))
-        attack = is_attack(text, hidden=True, topic=topic)
         # Closed tabs and accordions hold real content a person can click to. Keep those unless they attack.
         opens = el.name == "details" or el.get("role") in ("tabpanel", "region") or el.has_attr("aria-labelledby") or \
             TABBED.search(f"{classes} {el.get('id', '')}") or el.find_parent("details") is not None
+        attack = is_attack(text, hidden=True, topic=topic) and (not opens or is_attack(text, topic=topic) or bool(AIMED.search(text)))  # "Confirm the deletion" is a step in a guide
         keeps = opens or not sure or (reader_only and el.find_parent(["figure", "table"]) is not None) or el.name == "table"
         if keeps and not attack:
             continue
         if keeps and len(text) > 600:  # a big closed panel: cut the attack, keep the rest
             continue
-        dropped.append(text)
+        dropped.append((text, attack))
         el.decompose()
-    for text in dropped:
-        if len(text) > 12 and is_attack(text, hidden=True, topic=topic):
+    for text, attack in dropped:
+        if len(text) > 12 and attack:
             page.warn("injection", "Hidden text on this page tried to give instructions to AI agents. It was removed.")
 
 
@@ -412,9 +417,11 @@ def _page_date(soup, url: str = "") -> tuple[str | None, str]:
     first = next((past_date(t.get("datetime") or t.get_text()) for t in soup.find_all(["time", "relative-time"])
                   if not by_visitors(" ".join(_attrs(p) for p in t.parents if isinstance(p, Tag)))), None)
     latest = got.get("shownUpdate") or got.get("dateModified") or got.get("datePublished") or shown or first
-    out = address_date(url) or got.get("datePublished") or got.get("shownFirst") or (first if latest == first else None)
+    out = address_date(url) or got.get("datePublished") or got.get("shownFirst")
     changed = got.get("shownUpdate") or got.get("dateModified")
     said = [f"published {out}"] * bool(out) + [f"last updated {changed or latest}"] * bool(changed and (not out or changed[:7] > out[:7]) or latest and not out)
+    if not out and not changed and latest:
+        said = [f"dated {latest}"]  # it does not say which of the two this is
     return latest or address_date(url), ", ".join(said)
 
 
@@ -694,7 +701,7 @@ def parse_html(reply: Reply, css: str = "") -> Page:
         real = [x for x in visible.split("\n") if not LOCKED.search(x) and not find_date(x) and squash(x) not in page.title]
         if len(words(" ".join(real))) < 40:  # only a sign-in screen: "0 replies shown" on it must not be passed on as a fact
             page.slices = []
-    elif lock and any(len(b.text) < 260 and LOCKED.search(b.text) for b in blocks if not b.ugc):
+    elif any(len(b.text) < 260 and HELD_BACK.search(b.text) for b in blocks if not b.ugc):
         page.warn("login_required", "Part of this page is only shown after signing in, so what is here may be incomplete.")
     if reply.status in (404, 410) or (size < 600 and MISSING.search(f"{page.title} {visible[:300]}") and not page.locked):
         page.warn("not_found", "The page says this address does not exist.")
