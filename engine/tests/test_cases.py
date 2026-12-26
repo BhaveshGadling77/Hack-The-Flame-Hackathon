@@ -72,3 +72,20 @@ def test_the_answer_comes_from_the_court_and_not_from_the_dissent():
     assert "We hold that a paper boat is a vessel" in best.content
     assert best.content.find("We hold that") < (best.content + "Dissenting opinion").find("Dissenting opinion")
     assert any("Dissenting opinion: MALLARD" in s.title for s in page.slices)
+
+
+def test_a_rule_followed_by_its_sources_is_still_the_courts_own():
+    from flame.cases import own_words
+    rule = "First, the statute must have a pond-related purpose; second, its main effect must neither help nor harm ducks, Board of Ponds v. Drake, 392 U. S. 236, 243 (1968);"
+    listed = "See Quack v. Drake, 970 F.2d 501 (9th Cir. 1991); Teal v. Mallard, 12 F.3d 44 (2d Cir. 1993)."
+    assert own_words("A pond belongs to its ducks.") == 1 > own_words(rule) > 0.5 > own_words(listed) == 0
+
+
+def test_the_whole_name_of_a_case_is_no_part_of_the_legal_question():
+    from flame.page import Page, Slice, best_passages
+    talk = "See Anglo-Drake Anti-Pollution Committee v. Quack, 70 F. 3d 1045 (CA9 1995). The Anglo-Drake Anti-Pollution Committee complained about the Committee of ponds and its many reports."
+    point = "The pond warden retains discretion to decide whether to bring drainage proceedings against a nest at all."
+    fill = [Slice(f"s{i}", "section", f"Page {i}", f"Counsel for the parties filed paper number {i} on a rainy morning, and the clerk wrote it down in the usual book. " * 6) for i in range(3, 9)]
+    page = Page("https://law.test/1", "Quack v. Anglo-Drake Anti-Pollution Committee", slices=[Slice("s1", "section", "Page 1", talk), *fill[:3], Slice("s2", "section", "Page 9", point), *fill[3:]])
+    best = best_passages(page, "Quack v. Anglo-Drake Anti-Pollution Committee, 525 U.S. 471 (1999) warden retains discretion bring drainage proceedings")
+    assert point in best.content and best.content.index(point) < (best.content.find("many reports") % 10**6)

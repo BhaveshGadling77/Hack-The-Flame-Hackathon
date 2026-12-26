@@ -1613,7 +1613,8 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
     asked = query
     if (case := CASE.search(query)) and names_case(page.title, case):
         # Inside the judgment itself the parties are named on every page, so only the legal question tells passages apart.
-        topic = re.sub(r"\([^)]*\d{4}\)|\b\d+ [A-Z][\w. ]{1,14}? \d+\b", " ", query.replace(case[0], " "))
+        whole = re.search(re.escape(case[0]) + r"(?:[^,;?]{0,90}|[^;?]{0,40}),?\s*(?=\d+ [A-Z][\w. ]{1,14}? \d+\b)", query)  # "Duck v. Anglo-Drake Pond Committee, 525 U.S. 471", up to the volume
+        topic = re.sub(r"\([^)]*\d{4}\)|\b\d+ [A-Z][\w. ]{1,14}? \d+\b", " ", query.replace(whole[0] if whole else case[0], " "))
         query = topic if len(set(words(topic))) >= 3 else query
     newest = bool(re.search(r"\b(?:newest|latest|current|most recent|LTS)\b", asked, re.I))
     looks_back = newest and not also and bool(LOOK_BACK.search(asked)) and bool(re.search(r"\breleas\w+|\bversions?\b|\bseries\b", asked, re.I))

@@ -192,9 +192,16 @@ def separate_opinion(text: str, after: str = "") -> str:
     return f"{kind}: {re.sub(r'(?i)^m[a-z]{1,2}[.!]? ', '', re.sub(r'\s+', ' ', m[1]))}"
 
 
+NAMED_CASE = r"(?:\b[A-Z][\w.&'’-]*,?\s+(?:(?:of|the|for|and|&|ex rel\.?|de|in|on|[A-Z][\w.&'’-]*),?\s+){0,9}v\.\s+[^,;]{2,70},\s*)?"
+SIGNAL = r"(?:\b(?:[Ss]ee|[Cc]f|[Aa]ccord|[Cc]ompare|[Qq]uoting|[Cc]iting|[Aa]lso|[Ee]\. ?g)\b[.,]*\s*)*"
+
+
 def own_words(text: str) -> float:
-    """1 for a court's own sentences, 0 for a list of other cases. A rule followed by the cases it comes from is still a rule."""
+    """1 for a court's own sentences, 0 for a list of other cases. A rule followed by the cases it comes from is still a rule, only not as clearly its own."""
     if not CITED.search(text):
         return 1.0
-    own = sum(len(s.split()) for s in re.split(r"(?<=[a-z)”\"]{2}[.;])\s+|(?<=\d[.;])\s+(?=[A-Z])", text) if not CITED.search(s) and not re.match(r"\W*(?:see|cf|accord|but see|compare|e\. ?g|quoting|citing)\b", s, re.I))
-    return min(1.0, own / 16) if own > 4 else 0.0
+    said = re.sub(rf"{SIGNAL}{NAMED_CASE}(?:{CITED.pattern})(?:,\s*[\d-]+)*(?:\s*\([^)]{{2,60}}\))?", " \x00 ", text)
+    count = lambda s: len(re.findall(r"\b[a-z]{2,}\b", s))
+    parts = [(count(s), "\x00" in s) for s in re.split(r"(?<=[.;])\s+", said)]
+    alone, with_source = sum(n for n, cited in parts if n > 4 and not cited), sum(n for n, _ in parts if n > 4)
+    return max(min(1.0, alone / 12), min(0.7, with_source / 17))

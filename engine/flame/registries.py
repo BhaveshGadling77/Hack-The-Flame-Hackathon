@@ -49,7 +49,8 @@ def fitting(query: str, entries) -> list[tuple[float, str, str]]:
         score = sum(weigh[w] for w in asked & t) * (0.4 + 0.6 * coverage(list(t), list(asked))) + 0.5 * sum(weigh[w] for w in asked & g - t)
         named = max((x.count(" ") + 1 for x in _called(title, group) if f" {x} " in plain), default=0)  # its very name is in the question
         known = short & set(re.findall(r"\b[A-Z][A-Z0-9]+\b", f"{title} {group}"))
-        score += 3 * named + 2.5 * bool(known) + 10 * (coverage(words(name[1]), list(t | g)) ** 2 if name else 0)
+        itself = bool(name) and _plain(name[1]).removesuffix("s") in {_plain(x).removesuffix(" registry").removesuffix("s") for x in (title, group)}  # "protocol numbers", not the numbers of some protocol
+        score += 3 * named + 8 * itself + 2.5 * bool(known) + 10 * (coverage(words(name[1]), list(t | g)) ** 2 if name else 0)
         if named or len(asked & (t | g) - PLAIN) + len(known) > 1:
             out.append((score, url, f"{group}: {title}" if group and group.lower() not in title.lower() else title))
     return sorted(out, key=lambda x: -x[0])
