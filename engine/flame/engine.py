@@ -10,7 +10,7 @@ from urllib.parse import urldefrag, urljoin
 
 from .fetch import Blocked, Fetcher, host, netloc
 from .guard import scrub
-from .page import RELATED, Page, Slice, best_passages, focused_rows, get_slice, is_pdf, parse, rank_slices
+from .page import RELATED, Page, Slice, best_passages, focused_rows, get_slice, is_pdf, parse, rank_slices, thread_note
 from .text import clip, coverage, words
 
 CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|unusual traffic|captcha", re.I)
@@ -84,6 +84,8 @@ class Engine:
             page = await self._read(url, session, render, not full)
         if full:
             await self._append_next_pages(page, session)
+            if note := thread_note(page):
+                page.warn("other", note)
             self._note_changes((url, session.key if session else ""), page)
         return page
 
