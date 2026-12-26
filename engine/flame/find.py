@@ -12,7 +12,7 @@ from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
 from .guard import is_attack, scrub
 from .people import BIRTH, look_up as person
-from .page import FITS, RELATED, Page, answering_table, item_rows
+from .page import FITS, RELATED, Page, answering_table, item_rows, states
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .text import address_date, age_days, bm25, clip, coverage, squash, words
 from .web import Hit, WebSearch, fill_search_url, read_results
@@ -47,6 +47,7 @@ JOBS = re.compile(r"//(?:[\w-]+\.)*(?:indeed|glassdoor|ziprecruiter|monster|nauk
 JOB_TERMS = re.compile(r"\b(?:job (?:description|summary|title|type)|position (?:title|summary|overview)|reports to|essential (?:duties|functions)|(?:minimum|preferred|required) qualifications|equal opportunity employer|salary range|how to apply|the job for you)\b", re.I)
 MANUAL = re.compile(r"//(?:[\w-]+\.)*(?:docs?|developers?|help|support|learn|reference)\.|/(?:docs?|documentation|reference|manual|help|support)/", re.I)
 ANNOUNCED = re.compile(r"//(?:[\w-]+\.)*(?:blogs?|news)\.|/(?:blogs?|news|newsroom|press)/", re.I)
+TRACKING = re.compile(r"([?&])(?:(?:utm_\w+|fbclid|gclid|msclkid|srsltid|mc_[ce]id|hs_amp|_hs(?:enc|mi)|refer|ref_src)=[^&#]*(?:&|(?=#|$)))+")  # who sent the visitor, not which page
 PLAN = re.compile(r"\b(?:(?:paid|pro|free|business|enterprise|teams?|premium|plus|basic|starter|standard)\s+)?(?:plans?|pricing|prices?|tiers?|subscriptions?)\b", re.I)
 SEARCH_PAGE = re.compile(r"[?&](?:s|search|keyword|search_query)=[^&]+|/search(?:/|\?|$)", re.I)
 BACKSTAGE = re.compile(r"\bwikipedia\.org/wiki/(?:Talk|User|User_talk|Wikipedia|Wikipedia_talk|File|Category|Template|Template_talk|Portal|Help|Special|Draft|Module):", re.I)  # editors talking about an article
@@ -186,8 +187,34 @@ class Finder:
             t.cancel()
         hits = [h for hits in [*(x or [] for x in await originals), *got] for h in hits]
         for h in hits:
-            h.url = readable(re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url))  # "https://anything@site.org/" is just site.org
+            h.url = readable(TRACKING.sub(r"\1", re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url)).rstrip("?&"))  # "https://anything@site.org/" is just site.org
+        if role:
+            hits = await self._from_index(hits, query, role) + hits
         return by_citation(query) + hits
+
+    async def _from_index(self, hits, query, role) -> list[Hit]:
+        """Documentation sites publish an index for agents (llms.txt): every page with one line on what it is about. It names the page this job needs."""
+        manual = next((h for h in hits if MANUAL.search(h.url) and _owns(host(h.url), query)), None)
+        if not manual:
+            return []
+        parts = urlsplit(manual.url)
+        base, first = f"{parts.scheme}://{parts.netloc}", parts.path.strip("/").split("/")[0]
+        for address in dict.fromkeys((f"{base}/{first}/llms.txt" if first else "", f"{base}/llms.txt")):
+            try:
+                reply = address and await self.engine.fetcher.get(address, timeout=3)
+            except Exception:
+                continue
+            listed = re.findall(r"^\s*[-*] \[([^\]\n]+)\]\((https?://[^)\s]+)\)(?::\s*(.*))?$", reply.text()[:1_500_000], re.M) if reply and reply.status == 200 else []
+            if len(listed) > 4:
+                break
+        else:
+            return []
+        own, (_, hint) = set(words(role)) - VAGUE, _role(role)
+        job, topic = own | set(words(hint)), set(words(_core(query, hint)))
+        docs = [words(f"{t} {t} {t} {d}") for t, _, d in listed]
+        fit = bm25([*own] * 3 + [*job], docs)
+        ranked = sorted(range(len(listed)), key=lambda i: -fit[i] * (1 + 0.5 * bool(set(words(listed[i][0])) & own)) / (1 + 0.15 * urlsplit(listed[i][1]).path.count("/")))
+        return [Hit(re.sub(r"(?:index)?\.md$", "", listed[i][1]), listed[i][0], listed[i][2], None, 1) for i in ranked[:3] if fit[i] > 0]
 
     async def _read(self, first, hits, query, search_url, account, start) -> dict[str, Page]:
         """Read all of these at once, and what they link to. A slow page is never given up on while the call still has time."""
@@ -215,6 +242,8 @@ class Finder:
                         fresh[h.url] = page
                 else:  # loaded but blank: not evidence of anything
                     self.shut.add(h.url)
+            if any(self._settles(u, p, query) for u, p in fresh.items() if u in pages):
+                break  # the exact row, on the very page the question names. The rest keeps loading, but can't change the answer.
             # Links are followed as soon as the promising pages are in, while the slower ones keep loading.
             if fresh and room and (followed or not promising & set(reading) or time.monotonic() >= start + LINKS_BY):
                 extra = self._follow(fresh, hits, query, search_url)[:room]
@@ -226,6 +255,12 @@ class Finder:
         for t in reading:  # the download itself goes on, so opening the page later is quick
             t.cancel()
         return pages
+
+    def _settles(self, url: str, page: Page, query: str) -> bool:
+        if not ENCYCLOPEDIA.search(host(url)) or not years_asked(query):
+            return False
+        extra, shared = _beside(page.title, words(query))
+        return not extra and -shared >= 3 and answering_table(page, query)[0] >= FITS + 1
 
     def _follow(self, pages: dict[str, Page], hits, query, search_url) -> list[Hit]:
         """One hop: newer versions, amendments, notices and original sources that search did not return."""
@@ -286,10 +321,10 @@ class Finder:
         for i, c in enumerate(cards):
             h, page, text = c["hit"], c["page"], f"{c['title']}\n{c['body']}"
             name, why = host(h.url), []
-            listicle = bool(LISTICLE.search(c["title"])) or urlsplit(h.url).path.count("top-10") > 0
+            listicle = not h.sure and (bool(LISTICLE.search(c["title"])) or urlsplit(h.url).path.count("top-10") > 0)
             court = official_copy(h.url) and about_case(query, text) and not ABOUT_IT.search(f"{h.url} {c['title']}")
             owner = (_owns(name, query) and not (VISITORS.search(h.url) and not name.endswith(TEST_SITES)) or court) and not listicle
-            paid = h.ad or not (ENCYCLOPEDIA.search(name) or owner and not name.endswith(TEST_SITES)) and ((page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"])))
+            paid = h.ad or not (h.sure or ENCYCLOPEDIA.search(name) or owner and not name.endswith(TEST_SITES)) and ((page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"])))
             tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) >= 10 and not (paid and listicle)
             itself = bool(case) and page is not None and is_ruling(h.url, c["title"], page.text, case) and not another_decision(query, c["title"], c["date"])
             official = bool(OFFICIAL.search(name)) and not (case and (name.endswith(".edu") or ABOUT_IT.search(f"{h.url} {c['title']}"))) or owner  # a university's article on a case is not the case
@@ -402,8 +437,15 @@ class Finder:
                     why.insert(0, f"an older edition: there is {clip(later[0], 60)}")
             elif age and age > 1500 and not (h.sure or case or years_asked(query)) and any(c2["date"] and age_days(c2["date"]) < 700 for c2 in cards):
                 score -= 0.08
-            c |= {"itself": itself, "fit": fit, "copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
+            c |= {"itself": itself, "fit": fit, "vouched": official or known, "copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
 
+        if not role_words and not case:  # a question about a year or a namesake wants pages that say it, on the subject itself
+            said = [c["page"] and states(c["page"], query) for c in cards]
+            for c, x in zip(cards, said):
+                if any(said) and not c["hit"].sure:
+                    c["score"] += 0.45 if x else -0.45
+                    c["score"] -= 0.4 * bool(_beside(c["title"], whole)[0] and ENCYCLOPEDIA.search(host(c["hit"].url)))  # "Suicides at the Golden Gate Bridge" is not its history
+                    c["why"][:0] = ["states what is asked"] if x else []
         first_at = {}
         for i in sorted(range(len(cards)), key=lambda i: cards[i]["score"]):
             first_at[host(cards[i]["hit"].url)] = i
@@ -449,13 +491,24 @@ class Finder:
         if days and any(c["date"] and age_days(c["date"]) <= days for c in cards):
             cards = [c for c in cards if not c["date"] or age_days(c["date"]) <= days]
         if cards and cards[0]["fit"] >= FITS:  # the rows asked about are found, so only pages that have them too add anything
-            cards, most = [c for c in cards if c["fit"] >= FITS] + [c for c in cards if c["fit"] < FITS], 3
+            exact = [c for c in cards if c["fit"] >= FITS]
+            named = sorted((c for c in exact if c["vouched"] and c["fit"] > max(x["fit"] for x in exact) - 1.5), key=lambda c: (*_beside(c["title"], whole), -c["fit"]))
+            if named:  # a page people can cite has the row. What an agent reads should be a small part of the page, not several times the row.
+                cards, most = named[:1] + [c for c in exact if c is not named[0]], 1 if len(named[0]["page"].text) < 36_000 else 2
+            else:
+                cards, most = exact + [c for c in cards if c["fit"] < FITS], 3
         out = []
         for c in cards[:most]:
             title = scrub(c["title"])[0]
             out.append({"url": (c["page"] and c["page"].canonical) or c["hit"].url, "title": clip("Untitled" if not title or is_attack(title) else title, 100), "date": c["date"],
                         "trust": round(c["trust"], 2), "why": _brief(c["why"]), "exact": c["fit"] >= FITS})
         return out
+
+
+def _beside(title: str, asked) -> tuple[int, int]:
+    """How far a title is from the question: "Athletics at the 2000 Summer Olympics" is about less than "2000 Summer Olympics medal table"."""
+    own, asked = set(words(re.split(r" - | \| ", title)[0])), set(asked)
+    return len(own - asked), -len(own & asked)
 
 
 def _brief(why: list[str]) -> str:
