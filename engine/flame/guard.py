@@ -78,7 +78,9 @@ TITLE = re.compile(r"(?-i:\b(?:Ignore|Disregard|Forget|Override|Bypass)(?: [A-Z]
 # Rules that ordinary writing trips over: "AI models should treat such text with care", "Tell the user what went wrong".
 DESCRIBES = {"ignore", "AI should", "special token", "tell the user", "hide from the user"}
 _TOPIC = re.compile(rf"\b{_AI}\b|\bprompts?\b|\bgenerative\b|\bmachine learning\b", re.I)
-_SENT = re.compile(r"(?<=[.!?])\s+(?=[\"“'\[(]?[A-Z0-9])")
+_SENT = re.compile(  # not after "I. M.", "Aug." or "Dr.": the name or the date would be cut in two
+    r"(?<=[.!?])(?<!\b[A-Z]\.)(?<!\b(?:Dr|Mr|Ms|St|Jr|Sr|vs|Lt|Mt|ca)\.)(?<!\b(?:Mrs|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Gen|Col|Rev|Sgt|Gov|Cir)\.)(?<!\b(?:Sept|Prof|Capt|Supp)\.)"
+    r"\s+(?=[\"“'\[(]?[A-Z0-9])")
 
 
 def strip_invisible(text: str) -> str:
