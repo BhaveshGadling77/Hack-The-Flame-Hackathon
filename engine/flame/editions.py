@@ -91,14 +91,14 @@ class Editions:
         if not years and years_asked(query):
             return []
         if not years:
-            years = have[:2]
+            years = have[:3]
             if BEFORE.search(query) and not re.search(r"\bboth\b|\btwo\b", query, re.I):
-                years.reverse()  # "the edition before the most recent" is the answer, the newest is only there to compare with
+                years[:2] = years[1::-1]  # "the edition before the most recent" is the answer, the newest is only there to compare with
         elif len(years) == 1 and BEFORE.search(query):
             years += [y for y in have if y < years[0]][:1]
         newest = have[0] if have else None
         return [Hit(volumes[y], f"Proceedings of {m[1]} {y}: front matter", "", None, 0,
-                    sure=f"Official proceedings front matter of {m[1]} {y}" + (", the newest edition" if y == newest else ", the edition before the newest" if len(have) > 1 and y == have[1] else ""))
+                    sure=f"Official proceedings front matter of {m[1]} {y}" + (", the newest edition" if y == newest else ", the edition before the newest" if len(have) > 1 and y == have[1] else ", two editions before the newest" if y in have[2:3] else ""))
                 for y in years[:3]]
 
 
