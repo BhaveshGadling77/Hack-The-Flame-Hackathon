@@ -13,7 +13,7 @@ from .filings import Filings
 from .guard import is_attack, scrub
 from .page import RELATED, Page
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
-from .text import address_date, age_days, bm25, clip, coverage, words
+from .text import address_date, age_days, bm25, clip, coverage, squash, words
 from .web import Hit, WebSearch, fill_search_url, read_results
 
 # What each kind of job usually needs from a page. The role's own words are always used too.
@@ -44,6 +44,9 @@ VISITORS = re.compile(r"/(?:message-id|pipermail|mailman\d?|mailing-?lists?|list
 OWN_SITE = "Official website"
 JOBS = re.compile(r"//(?:[\w-]+\.)*(?:indeed|glassdoor|ziprecruiter|monster|naukri|simplyhired|jooble|talent)\.\w+|linkedin\.com/jobs|/(?:jobs?|careers?|vacanc(?:y|ies))/|\bjob[-_ ](?:desc(?:ription)?|posting|opening)s?(?![a-z])|\bnow hiring\b", re.I)
 JOB_TERMS = re.compile(r"\b(?:job (?:description|summary|title|type)|position (?:title|summary|overview)|reports to|essential (?:duties|functions)|(?:minimum|preferred|required) qualifications|equal opportunity employer|salary range|how to apply|the job for you)\b", re.I)
+MANUAL = re.compile(r"//(?:[\w-]+\.)*(?:docs?|developers?|help|support|learn|reference)\.|/(?:docs?|documentation|reference|manual|help|support)/", re.I)
+ANNOUNCED = re.compile(r"//(?:[\w-]+\.)*(?:blogs?|news)\.|/(?:blogs?|news|newsroom|press)/", re.I)
+PLAN = re.compile(r"\b(?:(?:paid|pro|free|business|enterprise|teams?|premium|plus|basic|starter|standard)\s+)?(?:plans?|pricing|prices?|tiers?|subscriptions?)\b", re.I)
 SEARCH_PAGE = re.compile(r"[?&](?:s|search|keyword|search_query)=[^&]+|/search(?:/|\?|$)", re.I)
 QUIZ = re.compile(r"//(?:www\.)?(?:huggingface\.co/datasets|kaggle\.com/(?:datasets|code|competitions))/", re.I)
 OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|gob)\.[a-z]{2}$")
@@ -144,6 +147,8 @@ class Finder:
         asks = [query]
         if role:
             asks = [f"{query} {role}"] + ([f"{query} {' '.join(hint.split()[:3])}"] if hint else []) + asks
+            if hint and (core := _core(query, hint)) != query:
+                asks.append(f"{core} {' '.join(hint.split()[:2])}")
         elif len(query) > 70:
             asks.append(" ".join(w for w in re.findall(r"[\w'.-]+", query) if words(w))[:200])
         if case := CASE.search(query):  # a named case: look for the ruling, not just papers citing it
@@ -237,7 +242,7 @@ class Finder:
     # -------------------------------------------------------- ranking
 
     def _rank(self, hits, pages, query, role, role_words, days) -> list[dict]:
-        q = words(query)
+        q, whole = words(_core(query, _role(role)[1]) if role else query), words(query)
         cards = []
         for h in hits:
             page = pages.get(h.url)
@@ -270,10 +275,10 @@ class Finder:
             h, page, text = c["hit"], c["page"], f"{c['title']}\n{c['body']}"
             name, why = host(h.url), []
             listicle = bool(LISTICLE.search(c["title"])) or urlsplit(h.url).path.count("top-10") > 0
-            paid = h.ad or not ENCYCLOPEDIA.search(name) and ((page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"])))
-            tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) >= 10 and not (paid and listicle)
             court = official_copy(h.url) and about_case(query, text)
             owner = (_owns(name, query) and not (VISITORS.search(h.url) and not name.endswith(TEST_SITES)) or court) and not listicle
+            paid = h.ad or not (ENCYCLOPEDIA.search(name) or owner and not name.endswith(TEST_SITES)) and ((page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"])))
+            tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) >= 10 and not (paid and listicle)
             official = bool(OFFICIAL.search(name)) and not (case and name.endswith(".edu")) or owner  # a university's article on a case is not the case
             library = bool(case) and not official and trusted(h.url) and names_case(text[:1500], case)
             primary = not official and bool(PRIMARY.search(name.replace("-", " ")))  # where a rule itself is published, not talk about it
@@ -306,6 +311,8 @@ class Finder:
             if (JOBS.search(f"{h.url} {c['title']}") or len({m.lower() for m in JOB_TERMS.findall(c["body"][:8000])}) >= 3) and not re.search(r"\b(?:jobs?|hiring|vacanc|careers?|salar|recruit)", query, re.I):
                 score -= 0.5
                 why.append("a job advert")
+            if role_words and owner:  # someone at work needs how it is now, which is in the manual, not in what was once announced
+                score += 0.15 * bool(MANUAL.search(h.url)) - 0.2 * bool(ANNOUNCED.search(h.url))
             if role_words:
                 score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
             if known and page and (about == 1 or not names and cov >= 0.7):
@@ -318,7 +325,7 @@ class Finder:
                 why.append(h.sure)
             if names and about == 1 and page and not h.sure:
                 why.append("is about the subject named, not just a mention")
-            why.append(f"Covers {round(cov * 100)}% of the query terms" if page else
+            why.append(f"Covers {round(coverage(whole, c['doc']) * 100)}% of the query terms" if page else
                        "The page could not be read, so this is not checked" if shut else "Large document, still loading" if h.sure else "Not opened; judged on its search snippet")
             score *= 1 if h.sure and not shut else 0.4 if shut else 0.8 if page is None else 1  # only pages we read can earn full marks
             if role_words and for_role[i] > 0.5 * role_top:
@@ -441,6 +448,12 @@ def _role(role) -> tuple[list[str], str]:
     return own * 2 + words(hint), hint
 
 
+def _core(query: str, hint: str) -> str:
+    """The subject alone. An engineer or a security officer asking about "the paid plan" does not need its price."""
+    core = squash(PLAN.sub(" ", query))
+    return core if hint and not re.search(r"\bpric", hint) and words(core) else query
+
+
 def _dedupe(hits: list[Hit]) -> list[Hit]:
     best: dict[str, Hit] = {}
     for h in hits:
@@ -489,9 +502,25 @@ def _names(query: str) -> list[str]:
     return out
 
 
+# Products whose maker's address does not carry their name.
+MAKERS = {name: sites.split() for names, sites in {
+    "aws ec2 s3 dynamodb cloudfront sagemaker redshift": "aws.amazon.com", "azure windows excel sharepoint onedrive powershell": "microsoft.com",
+    "gcp bigquery": "cloud.google.com", "firebase chromium": "google.com", "gemini": "google.com google.dev", "android": "android.com", "copilot": "microsoft.com github.com",
+    "iphone ipad ios macos ipados watchos xcode": "apple.com", "chatgpt gpt": "openai.com", "claude": "claude.com anthropic.com", "jira confluence trello": "atlassian.com",
+    "photoshop acrobat firefly": "adobe.com", "java": "oracle.com openjdk.org dev.java", "jdk": "oracle.com openjdk.org", "npm": "npmjs.com", "cuda": "nvidia.com",
+    "whatsapp instagram": "meta.com facebook.com", "k8s": "kubernetes.io", "r2": "cloudflare.com", "firefox": "mozilla.org",
+}.items() for name in names.split()}
+
+
 def _owns(name: str, query: str) -> bool:
     """The site carries the very name being asked about: cloudflare.com for Cloudflare, not mobilekitchens.com for a mobile kitchen."""
+    if any(name == site or name.endswith(f".{site}") for w in re.findall(r"[a-z0-9]+", query.lower()) for site in MAKERS.get(w, ())):
+        return True
+    if not name.endswith(TEST_SITES) and any(name == d or name.endswith(f".{d}") for d in re.findall(r"\b[a-z0-9-]+\.(?:com|org|net|io|dev|ai|app|co|sh)\b", query.lower())):
+        return True  # "Fly.io pricing": the address itself is the name
     labels = name.removesuffix(TEST_SITES).split(".")
+    if len(labels) > 1 and len(labels[-2]) == 3 and not name.endswith(TEST_SITES) and re.search(rf"\b{re.escape(labels[-2].upper())}\b", query):
+        return True  # IBM, SAP, UPS: short names count when written as names
     parts = labels[-1].split("-") if name.endswith(TEST_SITES) else labels[-2:-1]
     named = {w.lower() for w in _names(query)}
     first = re.match(r"\W*(\w+)", query)
