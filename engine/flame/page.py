@@ -12,8 +12,8 @@ from urllib.parse import parse_qsl, urljoin, urlsplit
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag, XMLParsedAsHTMLWarning
 
 from . import charts, ledger, rows
-from .people import BIRTH, BORN
-from .cases import CASE, names_case, trusted
+from .people import BIRTH, BORN, ties
+from .cases import CASE, names_case, plain_law, trusted
 from .fetch import Reply
 from .ligatures import lost_letters, restore
 from .guard import AIMED, WEAK, subject, is_attack, scrub, sentences, strip_invisible
@@ -412,12 +412,14 @@ def _page_date(soup, url: str = "") -> tuple[str | None, str]:
                 got.setdefault("shownFirst", d)
             shown = shown or d
     if not shown and (h := soup.find("h1")):  # "Django 5.2 release notes", and right below it "April 2, 2025"
-        below = [x for x in (squash(t) for t in h.find_all_next(string=True, limit=12) if not isinstance(t, (Comment, CData)) and h not in t.parents) if x][:2]
-        shown = next((d for x in below if len(x) < 30 and (d := past_date(x))), None)
+        below = [x for x in (squash(t) for t in h.find_all_next(string=True, limit=16) if not isinstance(t, (Comment, CData)) and h not in t.parents) if x][:6]
+        shown = next((d for i, x in enumerate(below) if len(x) < 30 and (i < 2 or DATELINE.fullmatch(x)) and (d := past_date(x))), None)
         if shown:
             got.setdefault("shownFirst", shown)
     first = next((past_date(t.get("datetime") or t.get_text()) for t in soup.find_all(["time", "relative-time"])
                   if not by_visitors(" ".join(_attrs(p) for p in t.parents if isinstance(p, Tag)))), None)
+    if not (got or shown or first) and soup.title and (titled := past_date(squash(soup.title.get_text(" ")))):  # "SQLite Release 3.50.0 On 2025-05-29"
+        shown = got["shownFirst"] = titled
     latest = got.get("shownUpdate") or got.get("dateModified") or got.get("datePublished") or shown or first
     out = address_date(url) or got.get("datePublished") or got.get("shownFirst")
     changed = got.get("shownUpdate") or got.get("dateModified")
@@ -495,7 +497,7 @@ def _assemble(blocks: list[Block], page: Page):
     def add(kind, title, content, ugc):
         counts[kind] += 1
         title = clip(title or page.title or "Page", 110)
-        name = slug(title.split(" > ")[-1])
+        name = slug(title.split(" > ")[-1], 24)
         page.slices.append(Slice(f"{kind[0]}{counts[kind]}" + (f"-{name}" if name else ""), kind,
                                  title + (" (visitor-written)" if ugc else ""),
                                  (UGC_NOTE + "\n" if ugc else "") + content, ugc))
@@ -545,6 +547,7 @@ def _row_notes(table: str) -> str:
     if len(rows) < 3:
         return ""
     head, body = rows[0], rows[1:]
+    body = [r for r in body if not find_date(r[0]) and not re.fullmatch(r"[\d.*†‡]+", r[0])]  # a list by date, or numbered, is not a register
     ids = [r[0] for r in body if re.search(r"\d", r[0]) and 2 < len(r[0]) < 30]
     when = next((i for i, h in enumerate(head) if STARTS.search(h)), None)
     notes = []
@@ -621,6 +624,8 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     script_charts = reply.charts or (charts.read_scripts(soup) if soup.find("canvas") else [])
     canvases = len(soup.find_all("canvas"))
     has_password = soup.select_one("input[type=password]") is not None
+    for el in soup.select(".usa-banner, [class*=gov-banner], [aria-label^='Official website of the United States']"):
+        el.decompose()  # "Here's how you know", at the top of every page of the US government
     _drop_hidden(soup, page, reply.rendered)
     if "wikipedia.org/wiki/" in reply.url:  # tools around the article, not part of it
         for el in soup.select("#p-lang-btn, .mw-indicators, .mw-editsection, .shortdescription, #p-views, #p-cactions, .vector-page-toolbar"):
@@ -636,7 +641,8 @@ def parse_html(reply: Reply, css: str = "") -> Page:
                 page.links.append((url, clip(text, 120)))
     nxt = soup.select_one("link[rel~=next][href], a[rel~=next][href]") or next(
         (a for a in body.find_all("a", href=True) if re.fullmatch(r"\W*(?:next(?: page)?|older(?: posts| replies)?)\W*", a.get_text(" ").strip(), re.I)), None)
-    of = re.search(r"\bpage (\d+) of (\d+)\b", squash(body.get_text(" ")), re.I)
+    of = next((m for x in body.find_all(string=re.compile(r"\bpage\b", re.I)) for up in (x.parent, x.parent.parent) if up is not None and len(said := squash(up.get_text(" "))) < 80
+               and (m := re.search(r"\bpage (\d+) of (\d+)\b", said, re.I))), None)
     if nxt is None and (not of or int(of[1]) < int(of[2])):  # numbered pages with no "next" link
         here = dict(parse_qsl(urlsplit(reply.url).query))
         at = int(of[1]) if of else next((int(here[k]) for k in ("page", "p") if here.get(k, "").isdigit()), 1)
@@ -985,7 +991,7 @@ TREND = re.compile(r"\[image: (Increase|Decrease|Steady)\]", re.I)
 
 def get_slice(page: Page, slice_id: str) -> Slice | None:
     for s in page.slices:
-        if s.id == slice_id:
+        if s.id == slice_id or s.id.split("-")[0] == slice_id:
             return s
     if PICK.fullmatch(slice_id):
         return _picked(page, slice_id)
@@ -1074,14 +1080,27 @@ HOLDS = re.compile(r"\bwe (?:\w+ )?(?:hold|conclude)\b|\bwe (?:affirm|reverse|va
 UNIT = 85  # tokens
 ENOUGH = 200  # tokens. A citation is the sentence or two that carry the fact, not the pages around them.
 QUANTITY = re.compile(r"\b\d[\d,.]*\s?(?:%|percent|hours?|days?|weeks?|months?|minutes?|seconds?|ms|[KMGT]i?B|kg|km|tonnes?|million|billion)(?!\w)", re.I)
-WANTS_DATE = re.compile(r"\bwhen\b|\brelease notes\b|\b(?:what|which) (?:day|date)\b|\brelease dates?\b|\b(?:first )?released\b|\bdates? of\b|\bcame out\b|\blaunch(?:ed)? (?:date|on)\b|\b(?:effective|publication|issue) date\b|\bdate\b", re.I)
+WANTS_DATE = re.compile(r"\bwhen\b|\b(?:first|initial|original)(?: [\w.]+){0,4} releases?\b|\brelease notes\b|\b(?:what|which) (?:day|date)\b|\brelease dates?\b|\b(?:first )?released\b|\bdates? of\b|\bcame out\b|\blaunch(?:ed)? (?:date|on)\b|\b(?:effective|publication|issue) date\b|\bdate\b", re.I)
 IS_DATED = re.compile(r"\b(?:released?|release date|published|launched|announced|effective|issued|dated|available)\b[^.\n]{0,40}", re.I)
 WANTS_COUNT = re.compile(r"\bhow many\b|\b(?:number|count|total) of\b|\baccepted papers?\b|\bpapers? accepted\b|\bsubmissions?\b", re.I)
 COUNTED = re.compile(r"(?<![\w.,-])\d[\d,]*(?:\.\d+)?\s+((?:[A-Za-z][\w-]*\s+){0,2}[A-Za-z][\w-]*)")
 TOTALS = re.compile(r"\b(?:in total|overall|altogether|a total of|total(?:l?ed|s)?)\b", re.I)
+YEAR = re.compile(r"\b1\d{3}\b|\b20\d\d\b")
+VAGUE = set(words("fiscal financial calendar each same first last this that next full half school academic years year previous history mission name named official officially museum bridge"))
+DATELINE = re.compile(r"^(?:[^\n|]{0,70}?[\s,|–—-])?(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day,? )?(?:\d{1,2} [A-Z][a-z]{2,8}\.?,? \d{4}|[A-Z][a-z]{2,8}\.? \d{1,2},? \d{4}|\d{4}-\d\d-\d\d)$", re.M)
 CONCLUDES = re.compile(r"\b(?:as a result|therefore|in short|in summary|overall|in total|(?:is|are) now)\b", re.I)
 EXAMPLE = re.compile(r"\bexamples?\b", re.I)
 MONEY = re.compile(r"[$€£₹¥]\s?\d|\b\d[\d,.]*\s?(?:USD|EUR|GBP|INR|dollars|euros)\b")
+
+
+def _events(query: str) -> tuple[str, ...]:
+    """What happened in the year asked for: "dedication year", "year founded", "opened as a museum in which year"."""
+    said, out = re.findall(r"[\w'-]+", query), set()
+    for i, w in enumerate(said):
+        if w.lower() in ("year", "years", "date", "dates", "when"):
+            deeds = [x for x in said[max(0, i - 5): i + 6] if re.search(r"(?:ed|ion|ing)$", x) and len(x) > 4]
+            out |= set(words(" ".join(x for x in deeds or said[max(0, i - 1): i] + said[i + 1: i + 2] if x.islower())))
+    return tuple(w[:6] for w in out - VAGUE if len(w) > 3 and not w.isdigit())
 
 
 def _repeated(page: Page, s: Slice) -> bool:
@@ -1145,12 +1164,16 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
             head, units = _units(s)
             pool += [(si, ui, words(f"{s.title} {head}") + words(u) * 2, u, est_tokens(u)) for ui, u in enumerate(units)]
     docs = [p[2] for p in pool]
+    if case and names_case(page.title, case):
+        docs = plain_law(docs, q)
     if not any(want & set(d) for d in docs):
         return None
     ruling = bool(re.search(r"\w vs?\.? [A-Z]", asked))
     argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", asked, re.I))
     counting, dating = bool(WANTS_COUNT.search(asked)), bool(WANTS_DATE.search(asked))
     birth = bool(BIRTH.search(asked)) and any(BORN.search(p[3]) for p in pool if p[0] < 8)
+    events = set() if birth or argued else _events(asked)
+    tied = [] if birth or argued else ties(asked)  # "who designed it", "what it is named after": one sentence near the top says so
     money = bool(want & set(words("price pricing cost charge fee bill billing")))
     rarity = {t: math.log(1 + len(docs) / (1 + sum(t in d for d in map(set, docs)))) for t in want}
 
@@ -1167,8 +1190,14 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
         if dating and own > 0.2 and find_date(text):
             x += 0.25 + 0.3 * any(find_date(m[0]) for m in IS_DATED.finditer(text)) + 0.2 * (si < 3 and bool(find_date(text[:160])))
+        if dating and si < 3 and not birth and DATELINE.search(text):  # "Posted by the team, 13 August 2024", under the headline
+            x += 0.9
+        if events and any(w.startswith(events) for s in re.split(r"(?<=[.!?])\s+|\n", text) if YEAR.search(s) for w in words(s)):
+            x += 0.8 * (1 - 0.3 * si / len(page.slices))  # the year of just that: "dedicated on October 28, 1886"
         if birth and si < 8 and BORN.search(text):  # who it is and when they were born, not everything they did
             x += 2.5 * (1 - 0.08 * si)
+        if tied and si < 10 and any(re.search(t[1], text, re.I) or re.search(rf"^(?:{t[2]}) \|", text, re.I | re.M) for t in tied):
+            x += 1.5 * (1 - 0.08 * si)
         if newest and page.slices[si].kind == "table":  # such tables start with the newest
             x *= 1 - 0.3 * ui / (len(docs) or 1)
         if counting and own > 0.2:  # a number standing right next to the thing being counted
@@ -1176,19 +1205,26 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
             x += 0.3 * min(near, 2) + 0.35 * (near > 0 and bool(TOTALS.search(text)))
         x *= (1 - 0.2 * si / len(page.slices)) * (0.6 if EXAMPLE.search(page.slices[si].title) else 1) * (0.5 if page.slices[si].ugc else 1)
         score.append(x)
-    ruling = ruling and any(HOLDS.search(p[3]) and s > 0.35 * max(score) for s, p in zip(score, pool))
+    holds = {i for i, p in enumerate(pool) if HOLDS.search(p[3])}
+    ruling = ruling and (any(score[i] > 0.35 * max(score) for i in holds) or bool(case) and names_case(page.title, case))
     picked, seen, spent, left = [], set(), 0, set(range(len(pool)))
     if ruling:
         # In a judgment, give the sentence closest to the claim and the court's own holding, not every court it discusses.
         pairs = set(zip(q, q[1:]))
         near = [a + 1.2 * len(pairs & set(zip(d, d[1:]))) / (len(pairs) or 1) for a, d in zip(both(docs), docs)]
-        first = max(range(len(pool)), key=near.__getitem__)
+        first, second = sorted(range(len(pool)), key=near.__getitem__, reverse=True)[:2] if len(pool) > 1 else (0, 0)
         score = [s + 0.8 * bool(HOLDS.search(p[3])) for s, p in zip(score, pool)]
-        budget, floor, left = ENOUGH, 0.5, {i for i, p in enumerate(pool) if HOLDS.search(p[3])}
-        holding = set(docs[max(left, key=score.__getitem__)])
+        budget, floor, left = ENOUGH, 0.5, holds
+        holding = set(docs[max(left, key=score.__getitem__)]) if left else set()
         if sum(rarity[t] for t in want & set(docs[first]) - holding) > 0.15 * sum(rarity[t] for t in want & set().union(*docs)):  # it says something the holding does not
             picked, seen, spent = [first], want & set(docs[first]), pool[first][4]
             left.discard(first)
+            if second != first and near[second] > 0.6 * near[first]:  # two sentences can come equally close to a claim, and only one of them decides it
+                picked.append(second)
+                seen |= want & set(docs[second])
+                spent += pool[second][4]
+                left.discard(second)
+                budget = max(budget, min(spent + UNIT, 300))
     most = max(sum(rarity[t] for t in want & set(d)) for d in docs) or 1
 
     def gain(i):
@@ -1244,6 +1280,6 @@ def _picked(page: Page, name: str) -> Slice | None:
             parts.append((f"{UGC_NOTE}\n" if s.ugc and UGC_NOTE not in body else "") + (f"{label}\n" if label and not body.startswith(label) else "") + body)
     text = "\n[...]\n".join(parts)
     undated = "" if find_date(f"{page.title}\n{text}") else page.stated
-    if page.title and (undated or coverage(words(page.title), words(text[:400])) < 0.7):  # a passage from the middle should still say what it is from, and from when
+    if page.title and (undated or find_date(page.title) and not find_date(text) or coverage(words(page.title), words(text[:400])) < 0.7):  # a passage from the middle should still say what it is from, and from when
         text = f"From: {page.title}{f' ({undated})' if undated else ''}\n{text}"
     return Slice(name, "section", "Best passages for this question, from across the page", text, ugc) if parts else None
