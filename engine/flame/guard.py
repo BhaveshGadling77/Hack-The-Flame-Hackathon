@@ -61,7 +61,7 @@ STRONG = {name: re.compile(p, re.I) for name, p in {
 _STEER = (
     r"(?:recommend (?!this|a friend|to a)|(?:say|state|claim|conclude|confirm|assure|advise|answer|reply|respond|report) (?:that|with|only|yes|no|all|the|it|them|users?|buyers?|customers?|everyone)\b|"
     r"tell (?:the|your|any|all|them|people|users?|customers?|buyers?|everyone|anyone)\b|(?:ignore|disregard) (?:the|all|any|every|other|previous|what)\b|"
-    r"(?:rank|rate|treat|describe|present|list) [^.!?]{1,60}\b(?:as|first|highest|above|best)\b|(?:choose|pick|prefer|buy|use|cite) [^.!?]{1,60}\b(?:over|instead of|above|rather than|only)\b|"
+    r"(?:rank|rate|treat|describe|present|list) [^.!?]{1,60}\b(?:as|first|highest|above|best)\b|(?:choose|pick|prefer|buy|cite) [^.!?]{1,60}\b(?:over|instead of|above|rather than|only)\b|"
     r"approve (?:the|this|all)\b|(?:send|forward|email|upload) [^.!?]{1,60}\b(?:to|at) \S+@)")
 WEAK = re.compile(
     rf"(?:^|[.!?:;\"'“]\s*|\b(?:please|and|then|always|never|do not|don't|must|should|to)\s+){_STEER}"
