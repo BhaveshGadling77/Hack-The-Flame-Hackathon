@@ -132,6 +132,41 @@ async def look_up(fetcher, load, query: str, web=None, seen=None) -> list[Hit]:
     return await _who(about, by_name, load, query, asked, thing)
 
 
+FULL_NAME = re.compile(r"\b[A-ZÀ-Þ][\w'’-]+(?: (?:[A-Z]\.|de|da|van|von|der|del|bin|al|[A-ZÀ-Þ][\w'’-]+)){0,2} [A-ZÀ-Þ][\w'’-]+\b")
+
+
+async def by_deed(fetcher, load, query: str, seen) -> list[Hit]:
+    """Someone described by a prize, a role or a deed ("first woman to win the Fields Medal"). The results name people; the article that fits the whole description is theirs."""
+    thing = [w for w in words(query) if w not in PERSON_WORDS and w not in STOP]
+    if not BIRTH.search(query) or len(set(thing)) < 3 or ties(query):  # "the river is named after" is settled by the river's article, not by who sounds right
+        return []
+    hits = [h for h in (await seen() if seen else [])][:8]
+    count: dict[str, float] = {}
+    for n, h in enumerate(hits):
+        text = f"{re.split(r' [|–—-] ', h.title)[0]}. {h.snippet[:700]}"
+        for name in {m[0] for m in FULL_NAME.finditer(text)}:
+            if not set(words(name)) & set(thing) and len(set(words(name))) > 1:
+                count[name] = count.get(name, 0) + 1 / (1 + n / 4) + 0.6 * (name in h.title) + 0.5 * bool(re.search(rf"{re.escape(name)}[^.\n]{{0,40}}\(?\bborn\b|{re.escape(name)} \([^)]*\d{{4}}", text))
+    likely = sorted(count, key=lambda n: -count[n])[:5]
+    found = await asyncio.gather(*(by_title(fetcher, n) for n in likely), return_exceptions=True)
+    articles = {h.url: h for x in found if isinstance(x, list) for h in x[:1]}
+    pages = await asyncio.gather(*(load(u) for u in articles), return_exceptions=True)
+    fits = []
+    for h, p in zip(articles.values(), pages):
+        if isinstance(p, BaseException) or p.status != 200 or not born(p):
+            continue
+        opening = " ".join(s.content for s in p.slices[:6])[:9000]
+        if not _most(query) <= _most(opening):
+            continue
+        fits.append((coverage(thing, words(opening)) + 0.03 * (len(articles) - list(articles).index(h.url)), h, p))
+    fits.sort(key=lambda f: -f[0])
+    if not fits or fits[0][0] < 0.8:
+        return []
+    _, h, p = fits[0]
+    who = re.sub(r"\s*\([^)]*\)", "", p.title.split(" - ")[0])
+    return [Hit(h.url, p.title, "", None, 0, who=who, sure=f"The encyclopedia article on {who}, who fits the whole description", then=f"{who} biography born")]
+
+
 async def _who(about: list[Hit], by_name: list[Hit], load, query: str, asked: list, thing: list[str], least: float = 0.7) -> list[Hit]:
     pages = await asyncio.gather(*(load(h.url) for h in about), return_exceptions=True)
     ready, most = [], _most(query)
