@@ -1152,6 +1152,7 @@ def as_tables(text: str) -> str:
         else:
             wide = max(map(len, rows))
             rows = [r + [""] * (wide - len(r)) for r in rows]
+            rows = rows[:1] + [r for r in rows[1:] if r != rows[0]]  # passages from one table each bring its column names
             if wide == 2 and re.search(r"\d", rows[0][1]):  # facts by name, without column names: "Born | 26 April 1917"
                 rows.insert(0, ["", ""])
             lines = [f"| {' | '.join(r)} |" for r in rows]
@@ -1459,6 +1460,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
     asked_for = not also and _asked_for(page, query)  # the sections whose very name is in the question
     if small and not also and not any(asked_for) and (len(page.slices) < 2 or CASE.search(query) or not (_events(query) or ties(query) or BIRTH.search(query))):
         return None
+    brief = budget
     budget = budget or (620 if also else ENOUGH)  # a job usually needs more than one fact
     floor = 0.33 if also else 0.4
     asked = query
@@ -1594,22 +1596,43 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
             seen |= want & set(docs[i])
             spent += pool[i][4]
     if need := job(list(also)):  # first one statement of each kind this job looks for, as far as the page has them
-        budget = max(budget, 700)
+        budget = brief or 900
         # On a product's own page its name tells no statement apart, however often one repeats it.
         known = coverage(q, words(re.sub(r"[-_/.]+", " ", f"{page.title} {page.url}"))) == 1
         named = bm25(q, docs) if known else [0] * len(docs)
         most_named = max(named, default=0) or 1
         worked = [bool(EXAMPLE.search(page.slices[p[0]].title) or SUM_DONE.search(p[3])) for p in pool]
-        for fact, head in zip(need.facts, need.heads):
-            has = [i for i in left if fact.search(flat[i]) and not page.slices[pool[i][0]].ugc]
-            if has and not any(fact.search(flat[i]) for i in picked):
-                i = max(has, key=lambda i: (score[i] + 0.25 * len(fact.findall(flat[i])[:4])) * (0.4 if worked[i] else 1) - 0.45 * named[i] / most_named + 0.6 * bool(head.search(leaves[pool[i][0]])))
-                if spent + pool[i][4] <= budget:
-                    picked.append(i)
-                    must.add(i)
-                    left.discard(i)
-                    seen |= want & set(docs[i])
-                    spent += pool[i][4]
+        code = [_sample(p[3]) for p in pool]
+        called = [bool(w) and w <= set(q) for w in (set(words(x)) - set(also) for x in leaves)]  # the section called what the product is called, not one on its companions
+        clear = lambda i: not page.slices[pool[i][0]].ugc and not code[i]
+        def points(i, fact, head):
+            return (score[i] + 0.25 * len(fact.findall(flat[i])[:4])) * (0.4 if worked[i] else 1) - 0.45 * named[i] / most_named + 0.8 * bool(head.search(leaves[pool[i][0]])) + 0.4 * called[pool[i][0]]
+
+        def take(units):
+            nonlocal spent, seen
+            picked.extend(units)
+            must.update(units)
+            left.difference_update(units)
+            seen |= want & set().union(*(docs[i] for i in units))
+            spent += sum(pool[i][4] for i in units)
+        for again in (False, True):  # the best statement of every kind, then a second one from another section: the one named after the product, if there is one
+            about = []
+            for fact, head in zip(need.facts, need.heads):
+                told = [i for i in picked if fact.search(flat[i])]
+                has = [i for i in left if fact.search(flat[i]) and clear(i) and not (again and (worked[i] or pool[i][0] in {pool[j][0] for j in told}))]
+                own = [i for i in has if called[pool[i][0]]] if again and not any(called[pool[j][0]] for j in told) else []
+                if has := own or (has if len(told) <= again else []):
+                    i = max(has, key=lambda i: points(i, fact, head))
+                    if spent + pool[i][4] <= (brief or (700 if again else budget)):
+                        take([i])
+                        if head.search(leaves[pool[i][0]]) or need.page.search(leaves[pool[i][0]]):
+                            about.append(pool[i][0])
+            for si in dict.fromkeys(about):  # a short section that is just about such a fact goes out whole: its other sentences say what it means and when it holds
+                rest = [i for i in left if pool[i][0] == si and clear(i) and not worked[i]]
+                if rest and not brief and (called[si] or not again) and page.slices[si].kind == "section" and page.slices[si].tokens <= 400 and spent + sum(pool[i][4] for i in rest) <= (700 if again else budget):
+                    take(rest)
+        if picked:
+            left = set()  # anything else only sounds related
     while left:
         i = max(left, key=gain)
         if picked and gain(i) < floor * score[picked[0]]:
@@ -1649,7 +1672,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
     best_there = max(score[i] for i in picked if pool[i][0] == main)
     alone = not any(pool[i][0] != main and (i in must or score[i] >= best_there) for i in picked)  # a short sentence elsewhere can be the answer
     if not ruling and alone and inside > 0.8 * spent and page.slices[main].tokens <= spent * 1.3:
-        return page.slices[main] if events or tied or birth or dating else None  # one ordinary slice already does the job
+        return page.slices[main] if also or events or tied or birth or dating else None  # one ordinary slice already does the job
     leaf = [] if also else words(re.sub(r"^\W*[\dA-Z.]+\s+", "", page.slices[main].title.split(" > ")[-1]))
     if not (ruling or counting or events or tied or birth) and len(set(leaf)) >= 2 and coverage(leaf, q) >= 0.75 and page.slices[main].tokens <= 450 and not page.slices[main].ugc:
         rest = {si: us for si, us in chosen.items() if si != main}  # and it may take the place of half sentences from elsewhere

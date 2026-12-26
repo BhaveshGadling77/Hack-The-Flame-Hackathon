@@ -57,6 +57,7 @@ class Engine:
         self.finishing: set[asyncio.Task] = set()
         self.given: dict[tuple, float] = {}  # when /inspect or /open last handed out this page
         self.beside: set[tuple] = set()  # (url, query) of results listed after a page that has the very rows asked about
+        self.leading: set[tuple] = set()  # (url, query) of first results for a role. The others are second choices, so they are kept short
         self.who: dict[str, str] = {}  # question -> the person it describes, once found
         self.asked: dict[tuple, list[str]] = {}  # (url, query) -> what the role that was given this result cares about
         # Reading a page is pure computation. In other processes it can't stall the requests that arrive meanwhile.
@@ -310,9 +311,10 @@ class Engine:
             page.warn("not_found", "The page says this address does not exist.")
         also = self.asked.get((page.url, query)) or self.asked.get((urldefrag(url.strip())[0], query)) or []
         beside, who = (page.url, query) in self.beside, self.who.get(query, "")
-        query = subject(query, also)
+        asked, query = query, subject(query, also)
         ranked = [s for _, s in rank_slices(page, query, also)]
-        best = best_passages(page, query, also, 90 if beside else 0, who)
+        second = also and not {(page.url, asked), (urldefrag(url.strip())[0], asked)} & self.leading
+        best = best_passages(page, query, also, 90 if beside else 400 if second else 0, who)
         chosen = ranked[:MAX_OUTLINE]
         outline = []
         for s in chosen:

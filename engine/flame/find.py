@@ -118,10 +118,12 @@ class Finder:
                 self.engine.asked.setdefault((r["url"], query), role_words)
             if results:
                 self.engine.asked[(results[0]["url"], query)] = role_words
+                self.engine.leading.add((results[0]["url"], query))
             while len(self.engine.asked) > 2000:
                 del self.engine.asked[next(iter(self.engine.asked))]
         if len(self.engine.beside) > 5000:
             self.engine.beside.clear()
+            self.engine.leading.clear()
         self.engine.beside |= {(r["url"], query) for r in results if not r.pop("exact") and any_exact}
         for r in results[:3]:  # these are opened next, so have them ready
             self._prepare(r["url"], account)
