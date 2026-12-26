@@ -20,6 +20,7 @@ from .text import clip, coverage, find_date, words
 
 CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|unusual traffic|captcha", re.I)
 MAX_OUTLINE = 24  # without a question: what is on the page
+SMALL = 8  # a page with no more slices than this is listed in full
 NEXT_BEST = 2  # with one: this many slices after the answer. Everything an agent is sent costs it tokens, and the last entry leads to the rest.
 SAME_MOMENT = 1.5  # seconds
 # Official documents that never change once published. They are kept on disk, so a slow archive is only waited for once.
@@ -285,10 +286,12 @@ class Engine:
                 outline.append(focus)
             outline.append(s)
         if best:  # after an exact table match, before everything else
+            outline = [s for s in outline if s.id != best.id] or [best]
             outline.insert(1 if ".rows." in outline[0].id and not also and not fact_box(page, outline[0]) else 0, best)
+            outline = list({s.id: s for s in outline}.values())
         if items := item_rows(page, query):
             outline = [items] + [s for s in outline if s.id != items.id]
-        if words(query) and outline:
+        if words(query) and outline and len(page.slices) > SMALL:
             outline = nearest(page, outline, 2 * NEXT_BEST if also else NEXT_BEST)
         if links := related_links(page, query):
             outline.append(links)
