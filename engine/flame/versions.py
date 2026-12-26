@@ -4,12 +4,14 @@ import re
 NAMED = re.compile(r"\b([A-Z][A-Za-z+#.]*[A-Za-z+#])\s+(?:v(?:ersion )?\s?)?(\d{1,2}(?:\.\d+){0,2})\b(?!\s*(?:%|million|billion|bytes?|[KMG]i?B\b))")
 NOT_SOFTWARE = {"section", "article", "chapter", "page", "part", "rfc", "pep", "form", "group", "type", "level", "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
                 "season", "round", "phase", "stage", "title", "act", "table", "figure", "iso", "ecma", "http", "tls", "week", "day", "grade", "step", "wcag", "top", "war", "world", "bcp", "std", "note", "the", "in", "of"}
+IN_WORDS = re.compile(r"(?:([\w.+#-]+)\s+)?\b(?:(?i:version|release) |v)(\d{1,2}(?:\.\d+){0,2})\b")  # "in version 2.1", "the v3 API"
+STANDARDS = {"http", "https", "tls", "ssl", "wcag", "usb", "ip", "html", "css", "oauth", "bluetooth", "iso", "rfc", "unicode", "level"}  # these have versions too, but no manual per version
 SEGMENT = re.compile(r"(?<=/)(v?)(\d{1,2}(?:\.\d+){0,2}|current|latest|stable|devel|dev|main|master)(?=/)")
 
 
 def asked(query: str) -> str:
     """"18" for "PostgreSQL 18 numeric types"."""
-    return next((m[2] for m in NAMED.finditer(query) if m[1].lower() not in NOT_SOFTWARE), "")
+    return next((m[2] for m in NAMED.finditer(query) if m[1].lower() not in NOT_SOFTWARE), "") or next((m[2] for m in IN_WORDS.finditer(query) if (m[1] or "").lower() not in STANDARDS), "")
 
 
 def differs(a: str, b: str) -> bool:

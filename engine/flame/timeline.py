@@ -32,10 +32,20 @@ def statement(q: list[str], body: str) -> tuple[str, int]:
     return best, len({x for x in said if x != best and alike(x, best)})
 
 
+def _lasting(text: str) -> list[str]:
+    """Its words without numbers and days."""
+    return words(CHANGING.sub(" ", re.sub(r"\S*\d\S*", " ", text)))
+
+
 def alike(a: str, b: str) -> bool:
     """The same sentence with other numbers: "The fee is 41 euros a week", "From July the fee is 46 euros a week"."""
-    x, y = (set(words(CHANGING.sub(" ", re.sub(r"\S*\d\S*", " ", s)))) for s in (a, b))
+    x, y = set(_lasting(a)), set(_lasting(b))
     return min(len(x), len(y)) >= 2 and len(x & y) >= 0.6 * min(len(x), len(y)) and len(x & y) >= 0.4 * max(len(x), len(y))
+
+
+def _figures(text: str) -> set[str]:
+    """The numbers it gives. Its days count only when it gives nothing else: "The pond opens on 3 May 2026"."""
+    return set(re.findall(r"\d(?:[\d.,:]*\d)?", re.sub(_DAY, " ", text))) or set(re.findall(_DAY, text))
 
 
 def begins(statement_: str, body: str) -> str:
@@ -44,10 +54,14 @@ def begins(statement_: str, body: str) -> str:
     return (find_date(found[1]) or "") if found else ""
 
 
+MANUAL = re.compile(r"(?:^|[/.])(?:docs?|documentation|manuals?|refman|reference|guides?|handbook|help|api|sdk)(?=[/.])", re.I)
+
+
 def _place(url: str) -> tuple[str, tuple]:
+    """The address without its version, and the version: docs.pond.org/3.0/limits. In /rooms/12/price or /notices/3 the number is something else."""
     path = re.sub(r"^https?://", "", url).rstrip("/") + "/"
     m = SEGMENT.search(path)
-    if not m or not m[2][:1].isdigit():
+    if not m or not m[2][:1].isdigit() or not (m[1] or "." in m[2] or MANUAL.search(path) and path[m.end():].strip("/")):
         return path, ()
     return path[: m.start()] + "*" + path[m.end():], tuple(map(int, m[2].split(".")))
 
@@ -65,6 +79,7 @@ def replaced(query: str, pages: list[tuple[str, str, str, str]]) -> dict[int, tu
     said = [statement(q, text) for *_, text in pages]
     since = [begins(s, text) or when or "" for (s, _), (_, _, when, text) in zip(said, pages)]
     single = [i for i, (s, others) in enumerate(said) if s and not others and pages[i][2] and i not in out]
+    fits = lambda i: coverage(_lasting(query), words(said[i][0]))
     site = lambda i: re.sub(r"^https?://([^/]+).*", r"\1", pages[i][0])
     for i in single:
         same = [j for j in single if j != i and site(j) == site(i) and alike(said[i][0], said[j][0])]
@@ -75,6 +90,6 @@ def replaced(query: str, pages: list[tuple[str, str, str, str]]) -> dict[int, tu
         if not now:
             continue
         best = max(now, key=lambda j: (since[j], pages[j][2]))
-        if best != i and said[i][0] != said[best][0]:
+        if best != i and _figures(said[i][0]) - _figures(said[best][0]) and fits(best) > fits(i) - 0.1:  # "1,000 writes a day" does not replace "100,000 requests a day" when requests are asked for
             out[i] = (best, f"only holds from {since[i]}" if since[i] > day else f"older: the one of {pages[best][2]} holds now")
     return out

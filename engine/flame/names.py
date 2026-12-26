@@ -15,6 +15,7 @@ import httpcore
 
 PORT = 53
 ASK_AGAIN = (0.08, 0.12, 0.2, 0.3, 0.5, 0.8, 1.5)  # seconds between repeats
+ONE_MORE = 0.6  # seconds without an answer before another connection is tried next to the first
 ORDINARY = re.compile(r"(?=.{4,250}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+(?!local$|localhost$|test$|internal$|lan$|home$|corp$)[a-z][a-z0-9-]*[a-z0-9]", re.I)
 
 
@@ -131,8 +132,19 @@ class Names:
                 line.close()
 
 
+def _drop(connecting):
+    """Give up on these connections, and close the ones that are made after all."""
+    def close(t):
+        if not t.cancelled() and not t.exception():
+            asyncio.ensure_future(t.result().aclose())
+    for t in connecting:
+        t.add_done_callback(close)
+        t.cancel()
+
+
 class Backend(httpcore.AsyncNetworkBackend):
-    """Opens connections to the address that was looked up and checked, so a name can't point elsewhere a moment later."""
+    """Opens connections to the address that was looked up and checked, so a name can't point elsewhere a moment later.
+    When the first packet gets lost, the system asks again after one second, then after three. So a second connection is started much sooner, as browsers do."""
 
     def __init__(self, inner: httpcore.AsyncNetworkBackend, names: Names):
         self.inner, self.names = inner, names
@@ -142,14 +154,31 @@ class Backend(httpcore.AsyncNetworkBackend):
             addresses = (await self.names.find(host))[:3]
         except (OSError, UnicodeError) as e:
             raise httpcore.ConnectError(str(e)) from e
-        for i, address in enumerate(addresses, 1):
+        if not addresses:
+            raise httpcore.ConnectError(f"No address for {host}")
+        now = asyncio.get_running_loop().time
+        end, order, trying, failed = now() + (timeout or 60), [*addresses, *addresses[:1] * (3 - len(addresses))], {}, None
+        while order or trying:
+            if order:
+                address = order.pop(0)
+                trying[asyncio.ensure_future(self.inner.connect_tcp(address, port, timeout=max(0.1, end - now()), local_address=local_address, socket_options=socket_options))] = address
             try:
-                patience = timeout if i == len(addresses) or timeout is None else min(timeout, 3)
-                return await self.inner.connect_tcp(address, port, timeout=patience, local_address=local_address, socket_options=socket_options)
-            except (httpcore.ConnectError, httpcore.ConnectTimeout):
-                if i == len(addresses):
-                    raise
-        raise httpcore.ConnectError(f"No address for {host}")
+                done, _ = await asyncio.wait(trying, timeout=min(ONE_MORE * len(trying), end - now()) if order else max(0, end - now()), return_when=asyncio.FIRST_COMPLETED)
+            except asyncio.CancelledError:
+                _drop(trying)
+                raise
+            for t in done:
+                address = trying.pop(t)
+                if not t.exception():
+                    _drop(trying)
+                    return t.result()
+                failed = t.exception()
+                if isinstance(failed, httpcore.ConnectError):  # it said no, so there is no point in asking the same address again
+                    order = [a for a in order if a != address]
+            if now() >= end:
+                break
+        _drop(trying)
+        raise failed or httpcore.ConnectTimeout(f"{host} does not answer")
 
     async def connect_unix_socket(self, path, timeout=None, socket_options=None):
         return await self.inner.connect_unix_socket(path, timeout=timeout, socket_options=socket_options)

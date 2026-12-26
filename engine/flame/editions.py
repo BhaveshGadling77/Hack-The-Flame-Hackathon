@@ -145,6 +145,14 @@ class Editions:
             self.volumes[venue] = {y: u for y, (_, u) in best.items()}
         return self.volumes[venue]
 
+    async def _usual_volumes(self, venue: str, years: list[int]) -> dict[int, str]:
+        """The same without the site's list, which does not always answer: the usual addresses that turn out to exist."""
+        this = date.today().year
+        urls = {y: f"{ANTHOLOGY}/{y}.{venue}-{'main' if venue in ('emnlp', 'coling', 'lrec') else '1' if venue in ('conll', 'wmt', 'semeval') else 'long'}.0.pdf"
+                for y in sorted({*years, *(y - 1 for y in years), *(range(this - 3, this + 1) if not years else ())}) if y >= 2020}
+        there = await gather_quietly(*(self.fetcher.get(u, timeout=8, method="HEAD") for u in urls.values()), patience=8)
+        return {y: u for (y, u), reply in zip(urls.items(), there) if reply is not None and reply.status == 200}
+
     async def look_up(self, query: str) -> list[Hit]:
         m = VENUE.search(query)
         if not m or not PAPERS.search(query):
@@ -152,7 +160,7 @@ class Editions:
         try:
             volumes = await self._main_volumes(m[1].lower())
         except Exception:
-            return []
+            volumes = await self._usual_volumes(m[1].lower(), years_asked(query))
         have = sorted((y for y in volumes if y <= date.today().year), reverse=True)
         years = [y for y in years_asked(query) if y in volumes]
         if not years and years_asked(query):

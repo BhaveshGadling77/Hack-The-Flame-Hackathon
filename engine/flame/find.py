@@ -343,6 +343,8 @@ class Finder:
                 begin(extra)
             if any(self._settles(u, p, query) for u, p in fresh.items() if u in pages):
                 break  # the exact row, on the very page the question names. The rest keeps loading, but can't change the answer.
+            if not looking and not any(h.sure for h in reading.values()) and len([h for h in hits if _certain(h, pages.get(h.url), query)]) > 1:
+                break  # only these will be shown, see _rank
             # Links are followed as soon as the promising pages are in, while the slower ones keep loading.
             if fresh and room and (followed or not promising & set(reading) or time.monotonic() >= start + LINKS_BY):
                 extra = self._follow(fresh, hits, query, search_url)[:room]
@@ -423,8 +425,8 @@ class Finder:
             body = "\n".join(own) if own else (page.text if page else "") or h.snippet
             if not h.sure and quotes_the_question(query, h.url, f"{h.snippet}\n{body}"):
                 continue  # a list of test questions with their answers is not a source for any of them
-            if page and "wikipedia.org/" in h.url and ("(disambiguation)" in title or re.search(r"\bmay (?:also )?refer to\b[^.\n]{0,30}:", body[:500])):
-                continue  # only a list of things that share a name
+            if page and _shared_name(h.url, title, body):
+                continue
             cards.append({"hit": h, "page": page, "title": title, "body": body, "doc": words(title) * 3 + words(h.snippet) + words(body)[:6000],
                           "date": (page.date if page else None) or h.date or address_date(h.url)})
         if not cards:
@@ -635,7 +637,7 @@ class Finder:
                     lead.append(best)
                     covered |= has(best)
             cards = lead + [c for c in cards if c not in lead]
-        settled = [c for c in cards if c["hit"].sure and c["page"] and not c["hit"].who and (not c["page"].filing or item_rows(c["page"], query))]
+        settled = [c for c in cards if _certain(c["hit"], c["page"], query)]
         if len(settled) > 1:  # the publisher's own pages for exactly this. Anything else is one more thing to read and to doubt.
             cards = settled
         elif settled and settled[0]["page"].filing:  # an annual report can keep its statements in an exhibit: the page that has the lines comes first
@@ -870,6 +872,16 @@ PUBLISHERS = [(re.compile(rf"\b(?:{names})\b"), site) for names, site in (
     ("Nobel", "nobelprize.org"), ("NeurIPS|NIPS", "neurips.cc"), ("ICML", "icml.cc"), ("ICLR", "iclr.cc"), ("CVPR|ICCV", "thecvf.com"), ("AAAI", "aaai.org"), ("KDD", "kdd.org"),
     ("Stack Overflow Developer Survey", "survey.stackoverflow.co"), ("OWASP", "owasp.org"), ("CWE", "cwe.mitre.org"), ("CISA", "cisa.gov"), ("TOP500", "top500.org"), ("TIOBE", "tiobe.com"),
     ("DORA|State of DevOps", "dora.dev"), ("Octoverse", "github.blog"), ("ISO \\d+", "iso.org"), ("IUCN|Red List", "iucnredlist.org"))]
+
+
+def _shared_name(url: str, title: str, body: str) -> bool:
+    """Only a list of things that share a name."""
+    return "wikipedia.org/" in url and ("(disambiguation)" in title or bool(re.search(r"\bmay (?:also )?refer to\b[^.\n]{0,30}:", body[:500])))
+
+
+def _certain(h: Hit, page, query: str) -> bool:
+    """Read, and looked up by name in the publisher's own index. Two of these are the answer: everything else is one more thing to read and to doubt."""
+    return bool(h.sure and page and not h.who and page.status not in (404, 410) and not _shared_name(h.url, page.title, page.text) and (not page.filing or item_rows(page, query)))
 
 
 def _kept_by(query: str) -> list[str]:

@@ -248,21 +248,22 @@ class Fetcher:
             raise RuntimeError("This site does not send files in parts.")
         return fetch
 
-    async def get(self, url: str, session: Session | None = None, timeout=None) -> Reply:
-        for attempt in (0, 1):
+    async def get(self, url: str, session: Session | None = None, timeout=None, method: str = "GET") -> Reply:
+        begun, cut, busy = time.monotonic(), 0, False
+        while True:
             try:
-                reply = await self.request("GET", url, session, timeout=timeout)
-            except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError):
-                if attempt:
+                reply = await self.request(method, url, session, timeout=timeout)
+            except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError) as e:  # an overloaded server cuts every second connection, and serves the next one
+                cut += 1
+                if cut > 3 or "No such host" in str(e) or time.monotonic() - begun > 9:
                     raise
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.2 * cut)
                 continue
-            if reply.status in (429, 500, 502, 503, 504) and not attempt:
-                wait = reply.headers.get("retry-after", "")
+            if reply.status in (429, 500, 502, 503, 504) and not busy:
+                busy, wait = True, reply.headers.get("retry-after", "")
                 await asyncio.sleep(min(float(wait), 3) if wait.isdigit() else 0.5)
                 continue
             return reply
-        return reply
 
     async def login(self, session: Session, way: str = "form") -> bool:
         """Sign in through the site's own form, once per account: by sending the form, or in a browser when a script or several steps are involved."""

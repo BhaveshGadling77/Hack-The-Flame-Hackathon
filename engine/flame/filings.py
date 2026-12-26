@@ -5,6 +5,7 @@ import os
 import re
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from .ledger import STATEMENTS, WHERE
 from .text import clip, find_date, squash
@@ -15,8 +16,25 @@ FORM = re.compile(r"\b(?:form\s+)?(10-?k|10-?q|20-?f|40-?f)\b(?:/a)?", re.I)
 ANNUAL = re.compile(r"\bannual report\b|\bfiscal(?: year)?\s*(?:19|20)\d\d\b|\bfy\s?'?\d\d(?:\d\d)?\b|\b(?:balance sheets?|(?:income|cash flow|financial) statements?|statements? of (?:financial position|operations|income|earnings|cash flows?))\b", re.I)
 QUARTER = re.compile(r"\bq([1-4])\b|\b(first|second|third|fourth)[- ]quarter\b", re.I)
 TAIL = re.compile(r"(?:[\s,]+(?:inc|incorporated|corp|corporation|co|company|companies|ltd|limited|plc|llc|lp|sa|nv|ag|se|the|group|holdings?|trust|&|and|/?new/?|/\w{2,3}/?|cl(?:ass)? [a-c]|com))+\.?$", re.I)
-COMMON = set("target block gap visa ball match key box snap best first general american national united global data energy capital financial open report total net change shell apple progressive "
-             "southern dollar public service state street western digital prudential principal annual form fiscal income equity assets cash year".split())
+# Companies whose name is an ordinary word. It must be all of the name that is written: "New York City" is not City Holding Co.
+COMMON = set("""target block gap visa ball match key box snap best first general american national united global data energy capital financial open report total net change shell apple progressive
+southern dollar public service state street western digital prudential principal annual form fiscal income equity assets cash year northern eastern city news equitable crown freedom wise crane nova elastic popular compass
+pool noble able bill nice spire exponent bullish pattern stride post people vertex porch banner buckle frontier inter happen interface enhanced deluxe opera hello scholastic gravity fossil honest star universal quantum root
+outdoor team fluent bark joint merlin glow here sound coffee latch aware sentinel reliability track fold genius stem founder angle click lithium highway decent fuse stratum awareness mountain orange canon cosmos authentic
+frequency perfect grab icon toast rocket strategy mosaic world bank federal reserve central international social security health university foundation institute college county committee council agency""".split())
+# Their letters are also somebody's ticker. In a question about a Form 10-K the company is meant, otherwise the institution.
+INSTITUTIONS = set("""WHO IMF WTO OECD UNDP IEA ILO FAO WFP UNEP ICRC MSF EIB EBRD ADB AFDB BIS FIFA IOC UEFA NBA NFL MIT NIH NSF NOAA EPA FAA FDA FTC FCC IRS SSA CMS DOE DOJ DHS VA ONS NHS BBC RBI ECB BOJ CDC FBI CIA NASA UNHCR UNICEF
+UNESCO SIPRI DEA TVA OCC ESA TSA FEMA USGS NIST FDIC WWF MLB NHL PBS NPR IPCC NATO OPEC WMO IAEA GAO CBO BLS BEA EIA USDA HHS HUD DOT GDP CPI NPA PPE ROE ROI R&D MD COGS SGA EBIT""".split())
+# Words that a question about a report is made of. Written with a capital they still name no company.
+OF_REPORTS = set("""per what whats how when which who whose where why according as in its it the a an of on for from at to and or by with based using see under did does do was were is are has had their this that
+consolidated balance balances sheet sheets statement statements income cash flow flows operations operating total net current noncurrent assets liabilities goodwill inventory inventories merchandise property plant
+equipment intangible intangibles long term short debt revenue revenues sales cost costs goods sold gross profit margin earnings loss losses comprehensive shareholders shareholder stockholders stockholder equity retained
+accounts receivable receivables payable deferred tax taxes form fiscal annual quarterly quarter report reports reported filing filings filed item items note notes part year years ended ending end sec edgar usd fy
+find give show compare compute calculate determine look get tell list cite quote check verify identify extract retrieve name explain summarize please
+research development selling general administrative expense expenses capital expenditures dividend dividends paid share shares diluted basic eps gaap million millions billion thousands financial position company companies
+january february march april may june july august september october november december us usa uk eu un america american pp ceo cfo ai it acl""".split())
+KNOWN_AS = {"google": "alphabet", "youtube": "alphabet", "facebook": "meta platforms", "square": "block", "raytheon": "rtx", "kellogg": "kellanova", "anthem": "elevance health", "disney": "walt disney", "lilly": "eli lilly",
+            "burger king": "restaurant brands international", "snapchat": "snap", "tiktok": "", "weight watchers": "ww international", "booking.com": "booking", "priceline": "booking", "square inc": "block"}
 CACHE = Path(__file__).parent.parent / "logs" / "sec-companies.json"
 
 
@@ -25,6 +43,28 @@ def _plain(name: str) -> str:
     while (short := TAIL.sub("", name).strip()) and short != name:
         name = short
     return name.replace("&", " and ").replace("  ", " ")
+
+
+def typed_names(query: str) -> list[list[str]]:
+    """The names in a question, each in the forms to look for: "Per Costco's FY2021 Form 10-K" -> [["costcos", "costco"]]."""
+    text = re.sub(r"\b(?:FY|Q)\s?['’]?\d+\b|(?<![\w-])\d[\d,.]*(?![\w-])", " | ", FORM.sub(" | ", query))
+    names, run = [], []
+    for w in [*re.findall(r"[^\s,;:()\"“”?!|/]+|[,;:()|?!/]", text), "|"]:
+        bare = re.sub(r"['’]s$", "", w.strip(".'’"))
+        if re.search(r"[A-Z]", w) and bare.lower().strip(".") not in OF_REPORTS:
+            run.append(w)
+            if not re.search(r"['’]s?$", w):  # with "'s" the name ends
+                continue
+        elif w in ("&", "and", "of") and run and run[-1] not in ("&", "and", "of"):  # "of Merck and of Pfizer" are two
+            run.append(w)
+            continue
+        while run and run[-1] in ("&", "and", "of"):
+            run.pop()
+        if run:
+            whole = " ".join(run)
+            names.append(list(dict.fromkeys(n for n in (_plain(whole), _plain(re.sub(r"['’]s$", "", whole))) if n)))  # McDonald's is McDonalds, Costco's is Costco
+        run = []
+    return names
 
 
 def _date_wanted(query: str) -> str | None:
@@ -91,26 +131,44 @@ class Filings:
             if " " in name or (name not in COMMON and len(name) > 3) or re.search(rf"\b{re.escape(name)}(?:'s|’s|,? (?:Inc|Corp|Co)\b)", query, re.I) and re.search(rf"\b{re.escape(name.capitalize())}\b", query) \
                     or re.match(rf"\W*(?:what (?:was|were|is) |per )?(?:the )?{re.escape(name.capitalize())}\b", query) or re.search(rf"\b{re.escape(name.upper())}\b", query):
                 return who
-        for m in re.finditer(r"\b[A-Z]{2,5}\b", query):
-            if m[0] in self.tickers and not FORM.fullmatch(m[0]) and m[0] not in ("FY", "PP", "SEC", "US", "USD", "CEO", "CFO", "EPS", "IT", "AI", "ACL"):
-                return self.tickers[m[0]]
-        lead = re.match(r"\W*(?:what (?:was|were|is) )?([A-Z][\w-]{3,})", re.sub(r"['’]s?\b", "", query))
-        if lead and lead[1].lower() not in COMMON:  # "Meta" for Meta Platforms, "Delta" for Delta Air Lines: the largest that starts so
-            return next((who for name, who in self.names.items() if name.startswith(f"{lead[1].lower()} ")), None)
+        by_ticker = lambda w: w in self.tickers and not FORM.fullmatch(w) and w.lower() not in OF_REPORTS and (FORM.search(query) or w not in INSTITUTIONS)
+        for forms in typed_names(query):
+            for form in forms if FORM.search(query) or forms[-1].upper() not in INSTITUTIONS else ():
+                if who := self._short_for(form, bool(re.search(rf"\b{re.escape(form.upper())}\b", query)) and by_ticker(form.upper())):
+                    return who
+        if who := next((self.tickers[m[0]] for m in re.finditer(r"\b[A-Z]{2,5}\b", query) if by_ticker(m[0])), None):
+            return who
+        leads = [forms[-1].split()[0] for forms in typed_names(query)] if FORM.search(query) else []  # "Meta Reality Labs operating loss, 10-K": only companies file one, so the first word names it
+        return next((who for w in leads if len(w) > 3 and (who := self._short_for(w, False))), None)
+
+    def _short_for(self, form: str, ticker: bool) -> tuple[int, str] | None:
+        """The largest company that people mean by this: Costco for Costco Wholesale, Disney for Walt Disney, AMD by its ticker."""
+        form = KNOWN_AS.get(form, form)
+        if len(form) < 2:
+            return None
+        if form in self.names:
+            return self.names[form]
+        if ticker:  # "ROSS" is somebody else than Ross
+            return self.tickers[form.upper()]
+        first, *more = form.split()
+        if not more and (form in COMMON or len(form) < 3):
+            return None
+        together = form.replace(" ", "")
+        for fits in (lambda n: n.startswith(f"{form} "), lambda n: len(together) > 6 and n.replace(" ", "").startswith(together), lambda n: len(form) > 4 and n.endswith(f" {form}"),
+                     lambda n: more and first not in COMMON and n.startswith(f"{first} ") and all(any(len(a) > 2 < len(b) and (a.startswith(b) or b.startswith(a)) for b in n.split()[1:]) for a in more)):  # Delta Airlines is listed as Delta Air Lines
+            if who := next((who for n, who in self.names.items() if fits(n)), None):
+                return who
         return None
 
     async def _by_typing(self, query: str) -> tuple[int, str] | None:
         """Companies that are no longer listed are missing from the list above, but not from the search box."""
-        query = re.sub(r"\b(?:FY|Q)?\s?\d+\b", " ", query)
-        lead = re.findall(r"[A-Z][\w&.'’-]*(?:\s+(?:&\s+)?[A-Z][\w&.'’-]*)*", re.sub(FORM, " ", query))
-        for name in lead[:2]:
-            name = re.sub(r"['’]s$", "", re.sub(r"\b(?:FY|Form|Per|What|How|SEC|Consolidated|Annual|Fiscal)\w*\b", " ", name)).strip()
-            if len(name) < 4 or _plain(name) in COMMON:
+        for name in [forms[-1] for forms in typed_names(query)][:2]:
+            if len(name) < 4 or name in COMMON:
                 continue
-            found = await self._json(f"https://efts.sec.gov/LATEST/search-index?keysTyped={name.replace('&', '%26').replace(' ', '%20')}", 6)
+            found = await self._json(f"https://efts.sec.gov/LATEST/search-index?keysTyped={quote(name)}", 6)
             for hit in found["hits"]["hits"][:3]:
                 entity = re.sub(r"\s*\(.*", "", hit["_source"]["entity"])
-                if f"{_plain(entity)} ".startswith(f"{_plain(name)} "):
+                if f"{_plain(entity)} ".startswith(f"{name} "):
                     return int(hit["_id"]), entity
         return None
 
