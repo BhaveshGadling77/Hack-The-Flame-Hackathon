@@ -14,7 +14,7 @@ from .filings import Filings
 from .guard import is_attack, scrub
 from .jobs import BESIDE, has_facts, its_page, job
 from .laureates import look_up as laureates
-from . import versions
+from . import contents, registries, versions
 from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
 from .page import FITS, RELATED, Page, _subject, answering_table, item_rows, states
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
@@ -59,6 +59,7 @@ PLAN = re.compile(r"\b(?:(?:paid|pro|free|business|enterprise|teams?|premium|plu
 SEARCH_PAGE = re.compile(r"[?&](?:s|search|keyword|search_query)=[^&]+|/search(?:/|\?|$)", re.I)
 BACKSTAGE = re.compile(r"\bwikipedia\.org/wiki/(?:Talk|User|User_talk|Wikipedia|Wikipedia_talk|File|Category|Template|Template_talk|Portal|Help|Special|Draft|Module):", re.I)  # editors talking about an article
 QUIZ = re.compile(r"//(?:www\.)?(?:huggingface\.co/datasets|kaggle\.com/(?:datasets|code|competitions))/", re.I)
+PRINTED = re.compile(r"\.pdf\b", re.I)
 OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|gob)\.[a-z]{2}$")
 
 
@@ -67,6 +68,7 @@ OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|g
 LINKS_BY, LAST_MOMENT = 8.0, 16.0
 
 
+GATE = re.compile(r"[/.?&](?:log-?in|sign-?in|sso|auth|consent|captcha|challenge)\b", re.I)  # a page that stands in the way of the one asked for
 MOST = 5  # results. An agent reads the first few, and pays for all of them.
 CAREFUL = re.compile(r"no longer current|needs a login|aimed at AI agents|different decision|about another case|job advert|older|latest|nothing newer|could not be read|not checked|repeats text|not a source|affiliate|undated|Not opened|still loading", re.I)
 
@@ -189,7 +191,9 @@ class Finder:
             return await laureates(self.engine.fetcher, query) or await person(self.engine.fetcher, load, query, self.web, seen) or await by_deed(self.engine.fetcher, load, query, seen)
 
         if not role and not case:
-            lookups += [encyclopedia(self.engine.fetcher, query, self.web), by_title(self.engine.fetcher, query), described(), standards(self.engine.fetcher, load, query, seen)]
+            lookups += [encyclopedia(self.engine.fetcher, query, self.web), by_title(self.engine.fetcher, query), described(), standards(self.engine.fetcher, load, query, seen), registries.look_up(self.engine.fetcher, query)]
+            if site := _kept_by(query):
+                lookups.append(self.web.within(site, query))
 
         more: list[asyncio.Task] = []
 
@@ -199,7 +203,8 @@ class Finder:
                 if h.sure:  # certain to be read, so start now instead of after the web search
                     self._prepare(h.url, full=False)
                 if h.then:  # the question never said this name, so its own search could not look for it
-                    self.engine.who[query] = h.who
+                    if h.who:
+                        self.engine.who[query] = h.who
                     more.append(asyncio.create_task(self.web.search(h.then, days)))
             return found
         originals = asyncio.create_task(gather_quietly(*map(begin, lookups), patience=9.5 if ties(query) else 8))
@@ -217,7 +222,7 @@ class Finder:
         named = [replace(h, rank=h.rank + 1) for t in more if t.done() and not t.exception() for h in t.result()[:8]]
         hits = [h for hits in [*looked_up, named, *got] for h in hits]
         for h in hits:
-            h.url = readable(TRACKING.sub(r"\1", re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url)).rstrip("?&"))  # "https://anything@site.org/" is just site.org
+            h.url = contents.in_english(readable(TRACKING.sub(r"\1", re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url)).rstrip("?&")), query)  # "https://anything@site.org/" is just site.org
         if role:
             hits = await self._from_index(hits, query, role) + hits
         if wanted := versions.asked(query):  # the manual of the version asked for, when the search only knew another one
@@ -227,28 +232,17 @@ class Finder:
         return by_citation(query) + hits
 
     async def _from_index(self, hits, query, role) -> list[Hit]:
-        """Documentation sites publish an index for agents (llms.txt): every page with one line on what it is about. It names the page this job needs."""
-        manual = next((h for h in hits if MANUAL.search(h.url) and _owns(host(h.url), query)), None)
-        if not manual:
+        """The pages that the maker's own manual lists for just what this job needs, whether or not a search returned them."""
+        names = words(" ".join(_names(query)))
+        manuals = sorted((h for h in hits if MANUAL.search(h.url) and _owns(host(h.url), query)), key=lambda h: h.rank - 9 * coverage(names, words(f"{h.title} {h.url}")))
+        if not manuals:
             return []
-        parts = urlsplit(manual.url)
-        base, first = f"{parts.scheme}://{parts.netloc}", parts.path.strip("/").split("/")[0]
-        for address in dict.fromkeys((f"{base}/{first}/llms.txt" if first else "", f"{base}/llms.txt")):
-            try:
-                reply = address and await self.engine.fetcher.get(address, timeout=3)
-            except Exception:
-                continue
-            listed = re.findall(r"^\s*[-*] \[([^\]\n]+)\]\((https?://[^)\s]+)\)(?::\s*(.*))?$", reply.text()[:1_500_000], re.M) if reply and reply.status == 200 else []
-            if len(listed) > 4:
-                break
-        else:
-            return []
-        own, (_, hint) = set(words(role)) - VAGUE, _role(role)
-        job, topic = own | set(words(hint)), set(words(_core(query, hint)))
-        docs = [words(f"{t} {t} {t} {d}") for t, _, d in listed]
-        fit = bm25([*own] * 3 + [*job], docs)
-        ranked = sorted(range(len(listed)), key=lambda i: -fit[i] * (1 + 0.5 * bool(set(words(listed[i][0])) & own)) / (1 + 0.15 * urlsplit(listed[i][1]).path.count("/")))
-        return [Hit(re.sub(r"(?:index)?\.md$", "", listed[i][1]), listed[i][0], listed[i][2], None, 1) for i in ranked[:3] if fit[i] > 0]
+        shelves = list({contents.folders(h.url)[0]: h.url for h in manuals[::-1]}.values())[::-1][:3]  # the best page of up to three manuals
+        folder, pages = next((x for x in await asyncio.gather(*(contents.pages_of(self.engine.fetcher, u) for u in shelves)) if x[1]), ("", []))
+        role_words, hint = _role(role)
+        whole_site = urlsplit(folder).path.count("/") < 3  # it lists other products as well
+        picks = contents.for_job(pages, job(role_words), set(words(role)) - VAGUE, set(words(hint)), names if whole_site else [])
+        return [Hit(u, title, clip(more, 300), None, 1) for u, title, more in picks]
 
     async def _read(self, first, hits, query, search_url, account, start, days_or_role=False) -> dict[str, Page]:
         """Read all of these at once, and what they link to. A slow page is never given up on while the call still has time."""
@@ -270,7 +264,9 @@ class Finder:
             for t in done:
                 came.append(h := reading.pop(t))
                 if t.cancelled() or t.exception():
-                    if not t.cancelled() and isinstance(t.exception(), Blocked):
+                    if not t.cancelled() and "No such host" in str(t.exception()):
+                        pages[h.url] = Page(h.url, status=404)  # a site that is gone is no source for anything
+                    elif not t.cancelled() and isinstance(t.exception(), Blocked):
                         self.shut.add(h.url)
                 elif not (page := t.result()).blank or page.locked or page.status in (404, 410):
                     pages[h.url] = page
@@ -376,7 +372,8 @@ class Finder:
         top, role_top = max(rel) or 1, max(for_role) or 1
         names = words(" ".join(_names(query)))
         case, need = CASE.search(query), job(role_words)
-        copies = {i: j for i, j in _copies(cards, case).items() if official_copy(cards[i]["hit"].url) or not trusted(cards[i]["hit"].url)}
+        makers = {i for i, c in enumerate(cards) if _owns(host(c["hit"].url), query) and not VISITORS.search(c["hit"].url) and not LISTICLE.search(c["title"])}
+        copies = {i: j for i, j in _copies(cards, case, makers).items() if official_copy(cards[i]["hit"].url) or not trusted(cards[i]["hit"].url)}
         copies = {i: j for i, j in copies.items() if not cards[i]["hit"].sure}
         originals = any(c["hit"].sure for c in cards)
         found, life = next((h for h in hits if h.who), None), bool(BIRTH.search(query))
@@ -392,7 +389,7 @@ class Finder:
             court = official_copy(h.url) and about_case(query, text) and not ABOUT_IT.search(f"{h.url} {c['title']}")
             owner = (_owns(name, query) and not (VISITORS.search(h.url) and not name.endswith(TEST_SITES)) or court or _owner(h.url) in own_sites) and not listicle
             paid = h.ad or not (h.sure or ENCYCLOPEDIA.search(name) or owner and not name.endswith(TEST_SITES)) and ((page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"])))
-            tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) >= 10 and not (paid and listicle)
+            tested = not h.sure and not ENCYCLOPEDIA.search(name) and bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) >= 10 and not (paid and listicle)
             itself = bool(case) and page is not None and is_ruling(h.url, c["title"], page.text, case) and not another_decision(query, c["title"], c["date"])
             official = bool(OFFICIAL.search(name)) and not (case and (name.endswith(".edu") or ABOUT_IT.search(f"{h.url} {c['title']}"))) or owner  # a university's article on a case is not the case
             library = bool(case) and not official and trusted(h.url) and names_case(text[:1500], case)
@@ -429,7 +426,7 @@ class Finder:
                 score -= 0.5
                 why.append("a job advert")
             if role_words and owner:  # someone at work needs how it is now, which is in the manual, not in what was once announced
-                score += 0.15 * bool(MANUAL.search(h.url)) - 0.2 * bool(ANNOUNCED.search(h.url))
+                score += 0.15 * bool(MANUAL.search(h.url)) - 0.2 * bool(ANNOUNCED.search(h.url)) - 0.6 * bool(PRINTED.search(h.url))  # nor in a printed copy of it
             if need and owner:  # the maker's own page on what this job is about
                 on_it = its_page(need, h.url, c["title"], names)
                 score += 1.1 * on_it - 0.4 * bool(BESIDE.search(h.url)) + 1.0 * (on_it > 0.4 and page is not None) * has_facts(need, page.text if page else "")
@@ -534,6 +531,9 @@ class Finder:
         at = [i for i, c in enumerate(cards) if c["hit"].sure and c["page"]]  # looked up in a set order: the release asked for, then its neighbour
         for i, c in zip(at, sorted((cards[i] for i in at), key=lambda c: order_found[id(c["hit"])])):
             cards[i] = c
+        if need and cards and PRINTED.search(cards[0]["hit"].url):  # the manual as it is today, before a paper that was once printed from it
+            live = next((i for i, c in enumerate(cards[1:4], 1) if c["owner"] and c["page"] and not PRINTED.search(c["hit"].url) and c["score"] > cards[0]["score"] - 0.8), 0)
+            cards.insert(0, cards.pop(live))
         if need and need.facts and len(cards) > 2 and cards[0]["page"]:  # what the first page lacks for this job, the next ones should have
             has = lambda c: {k for k, f in enumerate(need.facts) if c["page"] and f.search(c["page"].text)}
             rest = [c for c in cards[1:12] if c["score"] > 0.35 * cards[0]["score"] and c["owner"] and c["page"]]
@@ -572,6 +572,7 @@ class Finder:
             same |= {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/)", "", parts.path).rstrip("/"), parts.query)}
             same |= {(_owner(c["hit"].url), c["title"], c["body"][:1500])} if len(c["body"]) > 1500 else set()
             same |= {urldefrag(c["hit"].url)[0]} if len(c["body"]) > 1500 else set()
+            same |= {_address(c).rstrip("/")}
             same |= {urldefrag(c["page"].canonical)[0]} if c["page"] and c["page"].canonical else set()  # "2004 Athens Olympics" leads to the article "2004 Summer Olympics"
             if not same & seen:
                 kept.append(c)
@@ -590,9 +591,18 @@ class Finder:
         out = []
         for c in cards[:most]:
             title = scrub(c["title"])[0]
-            out.append({"url": urldefrag((c["page"] and c["page"].canonical) or c["hit"].url)[0], "title": clip("Untitled" if not title or is_attack(title) else title, 100), "date": c["date"],
+            out.append({"url": _address(c), "title": clip("Untitled" if not title or is_attack(title) else title, 100), "date": c["date"],
                         "trust": round(c["trust"], 2), "why": _brief(c["why"]), "exact": c["fit"] >= FITS})
         return out
+
+
+def _address(card) -> str:
+    """Where the page is, which is what to cite. "aws.com/lambda/pricing" only forwards to it."""
+    page, url = card["page"], urldefrag(card["hit"].url)[0]
+    if page and page.canonical:
+        return urldefrag(page.canonical)[0]
+    at = urldefrag(page.url)[0] if page and page.status == 200 and not page.locked else ""
+    return at if at.startswith("http") and at.rstrip("/") != url.rstrip("/") and not GATE.search(at) else url
 
 
 def _names_its_site(link: str, text: str) -> bool:
@@ -662,6 +672,8 @@ def _dedupe(hits: list[Hit]) -> list[Hit]:
         if key not in best:
             best[key] = h
         else:
+            if h.sure and not best[key].sure:
+                best[key] = best.pop(key)  # looked-up pages keep the order they were looked up in
             if best[key].url.endswith(".md"):
                 best[key].url = h.url
             best[key].rank = min(best[key].rank, h.rank)
@@ -716,9 +728,23 @@ MAKERS = {name: sites.split() for names, sites in {
     "whatsapp instagram": "meta.com facebook.com", "k8s": "kubernetes.io", "r2": "cloudflare.com", "firefox": "mozilla.org",
 }.items() for name in names.split()}
 
+# Who publishes a standard or a law, whatever others write about it. Their own words settle a question about it.
+KEEPERS = [(re.compile(rf"\b(?:{names})\b"), site) for names, site in (
+    ("W3C|WCAG|ARIA|SVG|XPath|XSLT|XQuery|RDF|SPARQL|SHACL|WebAuthn|WebRTC|CSS", "w3.org"),
+    ("ECMAScript|JavaScript|HTML5?|DOM|WebAssembly", "developer.mozilla.org"),
+    ("NIST|FIPS", "nist.gov"), ("Unicode|UTF-(?:8|16|32)", "unicode.org"), ("GDPR|(?:Digital (?:Services|Markets)|EU AI) Act", "europa.eu"),
+    (r"U\.?S\.? Constitution|(?:First|Second|Third|(?:[A-Z]\w+-)?(?:first|second|third|fifth|ninth)|[A-Z]\w+th) Amendment|\d+(?:st|nd|rd|th) Amendment", "constitution.congress.gov"),
+    (r"(?:UK|United Kingdom|British)\b.*\bAct (?:1[89]|20)\d\d|Act (?:1[89]|20)\d\d\b.*\b(?:UK|United Kingdom)", "legislation.gov.uk"))]
+
+
+def _kept_by(query: str) -> str:
+    return next((site for names, site in KEEPERS if names.search(query)), "")
+
 
 def _owns(name: str, query: str) -> bool:
     """The site carries the very name being asked about: cloudflare.com for Cloudflare, not mobilekitchens.com for a mobile kitchen."""
+    if (site := _kept_by(query)) and (name == site or name.endswith(f".{site}")):
+        return True
     if any(name == site or name.endswith(f".{site}") for w in re.findall(r"[a-z0-9]+", query.lower()) for site in MAKERS.get(w, ())):
         return True
     if not name.endswith(TEST_SITES) and any(name == d or name.endswith(f".{d}") for d in re.findall(r"\b[a-z0-9-]+\.(?:com|org|net|io|dev|ai|app|co|sh)\b", query.lower())):
@@ -748,8 +774,8 @@ def _owner(url: str) -> str:
     return name if name.endswith(TEST_SITES) else ".".join(name.split(".")[-2:])
 
 
-def _copies(cards, case=None) -> dict[int, str]:
-    """Pages that share long runs of text. The earliest, or else the first found, counts as the original."""
+def _copies(cards, case=None, makers=()) -> dict[int, str]:
+    """Pages that share long runs of text. The earliest, or else the first found, counts as the original, but what the maker of a thing says about it was never copied from others."""
     grams = []
     for c in cards:
         w = re.findall(r"\w+", c["body"].lower())[:4000]
@@ -758,7 +784,7 @@ def _copies(cards, case=None) -> dict[int, str]:
     # Otherwise the earliest is, and on the same day whoever publishes officially.
     own = [official_copy(c["hit"].url) and names_case(c["title"], case) for c in cards]
     wiki = [bool(ENCYCLOPEDIA.search(host(c["hit"].url))) for c in cards]  # always freshly edited, and what others copy from
-    order = sorted(range(len(cards)), key=lambda i: (not own[i], not wiki[i], own[i] and not archived(cards[i]["hit"].url), cards[i]["date"] or "9999", not OFFICIAL.search(host(cards[i]["hit"].url)), i))
+    order = sorted(range(len(cards)), key=lambda i: (not own[i], i not in makers, not wiki[i], own[i] and not archived(cards[i]["hit"].url), cards[i]["date"] or "9999", not OFFICIAL.search(host(cards[i]["hit"].url)), i))
     picks = [_picks(c["body"]) for c in cards]
     lists = {i for i, c in enumerate(cards) if LISTICLE.search(c["title"])}
     out = {}
