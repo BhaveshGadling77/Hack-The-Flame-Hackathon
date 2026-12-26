@@ -43,6 +43,8 @@ def named_rows(tables: list[tuple[str, str]], query: str, page_title: str = "") 
         if head is None or len(lines) - head < 3:
             continue
         columns, hits = [squash(MARKS.sub(" ", c)) for c in lines[head].split(" | ")], {}
+        if len(set(columns)) < 2:
+            continue  # a fact box: its first line is a caption, not column names
         for i, line in enumerate(lines[head + 1:]):
             key = _key(line.split(" | "))
             plain = _plain(key)
@@ -70,6 +72,7 @@ def named_rows(tables: list[tuple[str, str]], query: str, page_title: str = "") 
         score -= 1.2 * bool(part and not any(p in query.lower() for p in part))
         years, shown = set(re.findall(r"\b(?:1[89]|20)\d\d\b", query)), set(re.findall(r"\b(?:1[89]|20)\d\d\b", f"{page_title} {title} {lines[head]}"))
         titled = set(re.findall(r"\b(?:1[89]|20)\d\d\b", page_title))
+        score += 0.6 * bool(years & titled) - 0.8 * bool(years and not years & titled and max(shown, default="") > max(years))  # a table that runs to 2021 is about 2021
         score += 0.8 * bool(years & shown) - 1.0 * bool(years and shown and not years & shown) - 1.5 * bool(years and titled and not years & titled)
         if best is None or score > best[0]:
             best = (score, n, sorted(hits.values())[:8])
