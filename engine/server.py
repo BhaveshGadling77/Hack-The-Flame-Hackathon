@@ -61,8 +61,8 @@ def make_app() -> Starlette:
         load_env()
         state["engine"] = Engine()
         state["finder"] = Finder(state["engine"])
-        warm = asyncio.create_task(state["engine"].fetcher.browser())  # so the first dynamic page isn't slow
-        warm.add_done_callback(lambda t: t.cancelled() or t.exception())
+        for start in (state["engine"].fetcher.browser(), state["engine"].warm()):  # so the first request isn't slow
+            asyncio.create_task(start).add_done_callback(lambda t: t.cancelled() or t.exception())
         yield
         await state["engine"].close()
 
