@@ -35,7 +35,7 @@ JOBS = {
                    r"\b(?:time-?outs?|(?:execution|maximum) (?:time|duration)|run for up to)\b[^\n]{0,120}\d[\d,]*\s?(?:seconds?|minutes?|hours?|ms)\b",
                    r"\bv?CPUs?\b[^\n]{0,60}\b\d|\b\d+\s?v?CPUs?\b",
                    rf"\b(?:payload|item|object|file|package|body|image|message|record|request|response|deployment)\b[^\n]{{0,50}}\bsize\b[^\n]{{0,60}}\d|\bsize\b[^\n]{{0,30}}\b(?:item|object|file|package|payload)\b[^\n]{{0,60}}\d",
-                   r"\b(?:concurren\w+|requests? per|instances?|throughput|connections?)\b[^\n]{0,80}\b\d"),
+                   r"\b(?:concurren\w+|requests? per|instances?|throughput|connections?)\b[^\n]{0,80}\b\d|\b\d[\d,]*\s+(?:concurren\w+|requests? per|instances?|connections?)\b"),
     "terms": _job("terms data processing agreement", r"\b(?:terms|privacy|legal|agreement|DPA|SLA|compliance)\b"),
     "troubleshooting": _job("troubleshooting", r"\btroubleshoot\w*|\bknown issues\b|\bFAQs?\b"),
 }
@@ -47,6 +47,14 @@ BESIDE = re.compile(r"/marketplace/|/(?:blogs?|news(?:room)?|press|events?|webin
 def job(role_words: list[str]) -> Job | None:
     """The job behind the words that go with a role ("pricing cost price…" is finance)."""
     return next((j for key, j in JOBS.items() if set(words(key)) <= set(role_words)), None) if role_words else None
+
+
+def has_facts(j: Job | None, text: str) -> float:
+    """0 to 1: how much of what this job looks for a page states. What is listed first counts most."""
+    if not j or not j.facts:
+        return 0.0
+    weight = [1 / (1 + k) for k in range(len(j.facts))]
+    return sum(w for w, f in zip(weight, j.facts) if f.search(text)) / sum(weight)
 
 
 def its_page(j: Job | None, url: str, title: str, names: list[str]) -> float:

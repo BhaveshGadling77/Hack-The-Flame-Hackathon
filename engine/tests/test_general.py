@@ -137,3 +137,11 @@ def test_only_the_page_of_that_year_settles_a_question_about_a_year(monkeypatch)
     settles = lambda title: find.Finder._settles(None, "https://en.wikipedia.org/wiki/X", Page("https://en.wikipedia.org/wiki/X", title=title), "2014 Paper Boat World Cup final standings")
     assert settles("2014 Paper Boat World Cup - Wikipedia")
     assert not settles("Paper Boat World Cup - Wikipedia")
+
+
+def test_a_page_with_more_of_the_facts_a_job_needs_counts_for_more():
+    need = jobs.job(_role("engineering")[0])
+    instance = "Memory can be set up to 32 GiB. That needs 8 vCPU. A request may run for up to 60 minutes; the maximum time is 60 minutes."
+    project = "You can create 1,000 services per region, with 30 requests per second to the admin API."
+    assert jobs.has_facts(need, instance) > jobs.has_facts(need, project) > 0
+    assert jobs.has_facts(None, instance) == 0

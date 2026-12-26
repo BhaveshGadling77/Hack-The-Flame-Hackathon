@@ -12,7 +12,7 @@ from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
 from .guard import is_attack, scrub
-from .jobs import BESIDE, its_page, job
+from .jobs import BESIDE, has_facts, its_page, job
 from .laureates import look_up as laureates
 from . import versions
 from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
@@ -431,7 +431,8 @@ class Finder:
             if role_words and owner:  # someone at work needs how it is now, which is in the manual, not in what was once announced
                 score += 0.15 * bool(MANUAL.search(h.url)) - 0.2 * bool(ANNOUNCED.search(h.url))
             if need and owner:  # the maker's own page on what this job is about
-                score += 1.1 * its_page(need, h.url, c["title"], names) - 0.4 * bool(BESIDE.search(h.url))
+                on_it = its_page(need, h.url, c["title"], names)
+                score += 1.1 * on_it - 0.4 * bool(BESIDE.search(h.url)) + 0.6 * (on_it > 0.4 and page is not None) * has_facts(need, page.text if page else "")
             if role_words:
                 score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
             if known and page and (about == 1 or not names and cov >= 0.7):
