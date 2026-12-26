@@ -12,6 +12,7 @@ from urllib.parse import parse_qsl, urljoin, urlsplit
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag, XMLParsedAsHTMLWarning
 
 from . import charts, ledger, rows
+from .jobs import job
 from .people import BIRTH, BORN, born, ties, names_person
 from .cases import CASE, names_case, plain_law, trusted
 from .fetch import Reply
@@ -273,17 +274,25 @@ class Walker:
             elif name == "pre":
                 self.flush(**kw)
                 text = c.get_text().strip("\n")
-                if text.strip():
+                if len(FOOTER.findall(text)) > 2:
+                    self.blocks += _memo(text)
+                elif text.strip():
                     self.blocks.append(Block(f"```\n{text}\n```", ugc=is_ugc, quoted=True))
             elif name in ("del", "s", "strike"):
                 self.buf.append(f"~~{squash(c.get_text(' '))}~~")
             elif name == "sup" and c.get_text(strip=True):
                 self.buf.append(f"^{c.get_text(strip=True)}")
+            elif name == "a" and squash(c.get_text(" ")) in ("¶", "#", "§"):  # a link to the paragraph itself
+                continue
             elif name == "a":
                 self.link(c)
                 self.walk(c, is_ugc, quoted, is_alert)
-            elif name in BLOCK:
+            elif name == "dt" and 0 < len(squash(c.get_text(" "))) <= 60:
                 self.flush(**kw)
+                self.buf.append(squash(c.get_text(" ")).rstrip(":") + ": ")
+            elif name in BLOCK:
+                if not (name == "dd" and len(self.buf) == 1 and len(squash(c.get_text(" "))) <= 160):
+                    self.flush(**kw)
                 sub = {"ugc": is_ugc, "quoted": quoted or name == "blockquote", "alert": is_alert}
                 if name == "li":
                     self.buf.append("- ")
@@ -402,6 +411,8 @@ def _page_date(soup, url: str = "") -> tuple[str | None, str]:
             got.setdefault("dateModified", past_date(m.get("content")))
         elif re.search(r"publish|^date$|dc\.date|datepublished|citation_date", name):
             got.setdefault("datePublished", past_date(m.get("content")))
+    if (own := soup.select_one("time.published[datetime], time[itemprop=datePublished][datetime]")) and (month := re.fullmatch(r"((?:19|20)\d\d-(?:0[1-9]|1[0-2]))(-\d\d)?", own["datetime"].strip())):
+        got.setdefault("datePublished", past_date(month[1] + (month[2] or "-01")))
     text = squash((soup.body or soup).get_text(" "))
     shown = None
     for m in re.finditer(r"\b(last updated|updated|last modified|modified|revised|last reviewed|published|posted|dated|date|issued)\b(?: on| at)?\s*:?\s*(.{0,30})", text, re.I):
@@ -643,6 +654,11 @@ def parse_html(reply: Reply, css: str = "") -> Page:
         for el in soup.select("#p-lang-btn, .mw-indicators, .mw-editsection, .shortdescription, #p-views, #p-cactions, .vector-page-toolbar"):
             el.decompose()
     body = soup.body or soup
+    sheets = body.find_all("pre")
+    if len(sheets) > 3 and sum(bool(FOOTER.search(x.get_text())) for x in sheets) > 0.7 * len(sheets):  # one element for each printed page
+        sheets[0].string = "\n".join(x.get_text() for x in sheets)
+        for x in sheets[1:]:
+            x.decompose()
 
     for a in body.find_all("a", href=True):
         href = a["href"]
@@ -845,6 +861,43 @@ def _finish_pdf(reply: Reply, meta: dict, blocks: list[Block], quick: bool = Fal
     return page
 
 
+FOOTER = re.compile(r"^\S.*\[Page \d+\]\s*$", re.M)
+NUMBERED = re.compile(r"^(?:Appendix )?((?:\d+|[A-Z])(?:\.\d+)*)\.?\s{1,4}(\S.{1,90})$")
+
+
+def _memo(text: str) -> list[Block]:
+    """A document typed for a line printer: footers and running heads go, numbered headings and whole paragraphs stay."""
+    lines, was_footer = [], False
+    for x in text.replace("\f", "\n").split("\n"):
+        x = x.rstrip()
+        if FOOTER.match(x):
+            while lines and not lines[-1]:
+                lines.pop()
+            was_footer = True
+        elif was_footer and (not x or re.match(r"\S.*\b(?:19|20)\d\d$", x)):
+            continue  # blank lines and the running head of the next page
+        else:
+            if was_footer and lines and not re.search(r"[.:;?!)\"]$", lines[-1]) and re.match(r"\s+[a-z(]", x):
+                pass  # the paragraph goes on
+            elif was_footer:
+                lines.append("")
+            lines.append(x)
+            was_footer = False
+    out = []
+    for para in re.split(r"\n(?:\s*\n)+", "\n".join(lines)):
+        rows = para.split("\n")
+        if sum(bool(re.search(r"(?:\. ?){4,}", x)) for x in rows) > len(rows) / 2:
+            continue  # table of contents
+        if len(rows) <= 2 and not rows[0].startswith(" ") and len(joined := " ".join(x.strip() for x in rows)) < 100 and not joined.endswith((".", ",", ";")):
+            m = NUMBERED.match(joined)
+            out.append(Block(joined, 1 + (m[1].count(".") + 1 if m else 1), "heading"))
+        elif any(re.search(r"\S {3,}\S|[|+]--|--[|+]|\s=\s", x) for x in rows) or not re.search(r"[a-z]{3}", para):
+            out.append(Block("```\n" + para.strip("\n") + "\n```", quoted=True) if len(rows) > 1 else Block(para.strip()))
+        elif para.strip():
+            out.append(Block(re.sub(r"\s+", " ", para).strip()))
+    return out
+
+
 def _paragraphs(text: str) -> list[str]:
     """Join wrapped lines, so sentences stay whole and quotable."""
     out, cur = [], ""
@@ -902,6 +955,10 @@ def parse_other(reply: Reply) -> Page:
     elif "csv" in kind or page.title.endswith(".csv"):
         rows = [r for r in csv.reader(io.StringIO(text)) if any(r)]
         blocks = [Block("\n".join(" | ".join(c.replace("|", "/") for c in r) for r in rows), 1, "table", title=page.title)]
+    elif len(FOOTER.findall(text)) > 2:
+        blocks = _memo(text)
+        first = next((x for x in text.split("\n") if re.match(r" {6,}\S.{6,}[a-z]", x)), "").strip()
+        page.title = f"{m[0].replace('Request for Comments:', 'RFC')}: {first}" if (m := re.search(r"Request for Comments: *\d+", text[:1500])) and first else first or page.title
     else:
         blocks = []
         for para in re.split(r"\n\s*\n", text):
@@ -1002,6 +1059,33 @@ def _rows(lines, head, pick) -> str:
 
 
 TREND = re.compile(r"\[image: (Increase|Decrease|Steady)\]", re.I)
+
+
+def as_tables(text: str) -> str:
+    """Lines of cells ("real | 4 bytes") written as tables any reader can follow: with borders, and a rule under the column names."""
+    out, run, code = [], [], False
+
+    def close():
+        rows = [[c.strip() for c in x.split(" | ")] for x in (re.sub(r"^\| | \|$", "", y) for y in run)]
+        if len(rows) < 2:
+            out.extend(run)
+        else:
+            wide = max(map(len, rows))
+            rows = [r + [""] * (wide - len(r)) for r in rows]
+            if wide == 2 and re.search(r"\d", rows[0][1]):  # facts by name, without column names: "Born | 26 April 1917"
+                rows.insert(0, ["", ""])
+            lines = [f"| {' | '.join(r)} |" for r in rows]
+            out.extend([lines[0], "|" + "---|" * wide, *lines[1:]])
+        run.clear()
+    for line in text.split("\n"):
+        code ^= line.startswith("```")
+        if " | " in line and not code and not line.startswith(("| ", "|--", "From: ", "Source: ")):
+            run.append(line)
+        else:
+            close()
+            out.append(line)
+    close()
+    return "\n".join(out)
 
 
 def get_slice(page: Page, slice_id: str) -> Slice | None:
@@ -1171,6 +1255,14 @@ def _subject(query: str) -> list[str]:
     return words(next((n for n in names if len(words(n)) > 1), names[0] if names else query))
 
 
+def _signpost(text: str, headings: set[str]) -> bool:
+    """A table of contents, or the trail of pages above this one ("Python » PEP Index » PEP 585")."""
+    lines = [x.strip() for x in text.split("\n") if x.strip()]
+    items = [x[2:].strip() for x in lines if x.startswith("- ")]
+    known = sum(squash(x).lower() in headings for x in items)
+    return len(items) >= 2 and (known >= 0.6 * len(items) and len(items) >= 0.5 * len(lines) and known > 2 or sum(x.endswith(("»", "›", ">")) for x in items) >= len(items) / 2)
+
+
 def _repeated(page: Page, s: Slice) -> bool:
     """A table that its own section already shows."""
     rows = s.content.split("\n")[1:]
@@ -1214,6 +1306,21 @@ def _units(s: Slice) -> tuple[str, list[str]]:
     return head, out + [cur] if cur else out
 
 
+def _totals(pool, q: list[str]) -> list[int]:
+    """The passages with a sentence that gives a total of what is being counted, best first."""
+    said = {}
+    for i, (_, _, _, text, _) in enumerate(pool):
+        for x in sentences(text):
+            if TOTALS.search(x) and re.search(r"\d[\d,]*\d(?!\d*%)", YEAR.sub(" ", x)):
+                said[i] = max(said.get(i, 0), len(set(q) & set(words(x))))
+    most = max(said.values(), default=0)
+    return sorted((i for i, n in said.items() if n >= 3 and n >= most - 1), key=lambda i: -said[i])[:3]
+
+
+KIND_WORDS = set(words("accepted proposal enhancement official documentation document specification standard rfc pep section"))
+VERSION = re.compile(r"\b(?:versions?|v|since|in|from|until|with|starting with|before|after|(?-i:[A-Z][\w+#.]*))[\s:]{1,2}(?:Python |Node\S* |version )?v?\d+\.\d+", re.I)
+
+
 def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0, who: str = "") -> Slice | None:
     """One slice holding the passages that together answer the question, wherever on the page they are."""
     small = (sum(s.tokens for s in page.slices) < 900 or len(page.slices) < 3) and max((s.tokens for s in page.slices), default=0) <= ENOUGH + 40
@@ -1226,12 +1333,21 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         # Inside the judgment itself the parties are named on every page, so only the legal question tells passages apart.
         topic = re.sub(r"\([^)]*\d{4}\)|\b\d+ [A-Z][\w. ]{1,14}? \d+\b", " ", query.replace(case[0], " "))
         query = topic if len(set(words(topic))) >= 3 else query
-    q, want = words(query), set(words(query)) | set(also)
+    q = words(query)
+    if not also and not case and not (_events(asked) or ties(asked) or BIRTH.search(asked)):
+        own = set(words(re.split(r" \| ", page.title)[0]))
+        rest = [w for w in q if w not in own]  # inside the very document that the question names, its name tells no passage apart
+        if len(own & set(q)) >= 2 and coverage(list(own), q) >= 0.5 and len(set(rest)) >= 3:
+            q = rest
+    if not also and not case and len(rest := [w for w in q if w not in KIND_WORDS]) >= 2 and re.search(r"\b(?:RFC|PEP|proposal|standard|specification)\b", asked):
+        q = rest
+    want = set(q) | set(also)
+    headings = {squash(re.sub(r" \(\d+/\d+\): .*", "", s.title.split(" > ")[-1])).lower() for s in page.slices}
     pool = []  # (slice number, unit number, its words, its text, tokens)
     for si, s in enumerate(page.slices):
         if not MINOR.search(s.title) and not _repeated(page, s) and not _menu(page, s):
             head, units = _units(s)
-            pool += [(si, ui, words(f"{s.title} {head}") + words(u) * 2, u, est_tokens(u)) for ui, u in enumerate(units)]
+            pool += [(si, ui, words(f"{s.title} {head}") + words(u) * 2, u, est_tokens(u)) for ui, u in enumerate(units) if not _signpost(u, headings)]
     docs = [p[2] for p in pool]
     if case and names_case(page.title, case):
         docs = plain_law(docs, q)
@@ -1239,6 +1355,8 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         return None
     ruling = bool(re.search(r"\w vs?\.? [A-Z]", asked))
     argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", asked, re.I))
+    versions = bool(re.search(r"\bversions?\b|\b(?:introduced|added|available|removed|supported) (?:in|since)\b", asked, re.I))
+    titled = set(words(re.split(r" \| ", page.title)[0]))
     counting, dating = bool(WANTS_COUNT.search(asked)), bool(WANTS_DATE.search(asked))
     birth = bool(BIRTH.search(asked)) and any(BORN.search(p[3]) for p in pool if p[0] < 8)
     year = str(born(page) or "") if birth else ""  # their own, not their father's
@@ -1261,6 +1379,8 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         x = 0.65 * own + 0.35 * section[si] + 0.3 * len(names[si] & want) / (len(names[si]) or 1)
         x += 0.45 * (argued and own > 0.35 and bool(FINDING.search(text))) + 0.4 * (money and own > 0 and bool(MONEY.search(text)))
         x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
+        if versions and VERSION.search(text) and (own > 0.1 or len(titled & set(words(text))) > 1):  # "paper boats need version 3.9" on the page about paper boats
+            x += 0.5
         if dating and own > 0.2 and find_date(text):
             x += 0.25 + 0.3 * any(find_date(m[0]) for m in IS_DATED.finditer(text)) + 0.2 * (si < 3 and bool(find_date(text[:160])))
         if dating and si < 3 and not birth and DATELINE.search(text):  # "Posted by the team, 13 August 2024", under the headline
@@ -1307,6 +1427,19 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         crowd = sum(pool[j][0] == pool[i][0] for j in picked)  # a third passage from one section adds less than a first from another
         fact = money and bool(MONEY.search(pool[i][3])) and sum(bool(MONEY.search(pool[j][3])) for j in picked) < 3
         return (score[i] * (0.8 if fact or new else 0.5) + 0.6 * new) * (0.75 if crowd > 1 else 1)  # and a new part of the question beats more of the same
+    must = set()
+    if need := job(list(also)):  # first one statement of each kind this job looks for, as far as the page has them
+        budget = max(budget, 700)
+        for fact in need.facts:
+            has = [i for i in left if fact.search(pool[i][3]) and not page.slices[pool[i][0]].ugc]
+            if has and not any(fact.search(pool[i][3]) for i in picked):
+                i = max(has, key=lambda i: score[i] + 0.3 * len(fact.findall(pool[i][3])[:3]))
+                if spent + pool[i][4] <= budget:
+                    picked.append(i)
+                    must.add(i)
+                    left.discard(i)
+                    seen |= want & set(docs[i])
+                    spent += pool[i][4]
     while left:
         i = max(left, key=gain)
         if picked and gain(i) < floor * score[picked[0]]:
@@ -1319,17 +1452,39 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         picked.append(i)
         seen |= want & set(docs[i])
         spent += pool[i][4]
+    if versions and not ruling and not any(VERSION.search(pool[i][3]) for i in picked):  # asked for a version, so say one
+        stated = [i for i in left if VERSION.search(pool[i][3]) and score[i] > 0.4]
+        if stated:
+            must.add(max(stated, key=score.__getitem__))
+            picked.append(max(stated, key=score.__getitem__))
+            spent += pool[picked[-1]][4]
     for i in picked[:] if ruling else []:  # the reasoning straight after the holding
         if i + 1 < len(pool) and i + 1 not in picked and pool[i + 1][0] == pool[i][0] and spent + pool[i + 1][4] <= budget:
             picked.append(i + 1)
             spent += pool[i + 1][4]
+    if counting and not ruling:  # a report can give the same total twice, and not always the same number: "accepted 1700", "1,699 papers accepted"
+        again = [i for i in _totals(pool, q) if i not in picked]
+        if again:
+            told_in = [i for i in picked if i in set(_totals(pool, q))]
+            picked = (told_in or picked[:1]) + again[:2]
     chosen: dict[int, list[int]] = {}
     for i in picked:
         chosen.setdefault(pool[i][0], []).append(pool[i][1])
+    if not also and not ruling:
+        for si in chosen:
+            if page.slices[si].tokens <= (140 if birth or tied or events else 100) and page.slices[si].kind == "section":
+                chosen[si] = list(range(len(_units(page.slices[si])[1])))
     main = max(chosen, key=lambda si: sum(p[4] for i, p in enumerate(pool) if i in picked and p[0] == si))
     inside = sum(pool[i][4] for i in picked if pool[i][0] == main)
-    if not ruling and inside > 0.8 * spent and page.slices[main].tokens <= spent * 1.3:
+    best_there = max(score[i] for i in picked if pool[i][0] == main)
+    alone = not any(pool[i][0] != main and (i in must or score[i] >= best_there) for i in picked)  # a short sentence elsewhere can be the answer
+    if not ruling and alone and inside > 0.8 * spent and page.slices[main].tokens <= spent * 1.3:
         return page.slices[main] if events or tied or birth else None  # one ordinary slice already does the job
+    leaf = [] if also else words(re.sub(r"^\W*[\dA-Z.]+\s+", "", page.slices[main].title.split(" > ")[-1]))
+    if not (ruling or counting or events or tied or birth) and len(set(leaf)) >= 2 and coverage(leaf, q) >= 0.75 and page.slices[main].tokens <= 450 and not page.slices[main].ugc:
+        rest = {si: us for si, us in chosen.items() if si != main}  # and it may take the place of half sentences from elsewhere
+        if inside >= 0.4 * spent or not rest:
+            chosen = {main: list(range(len(_units(page.slices[main])[1])))}
     name = "best" + "".join(f".{page.slices[si].id.split('-')[0].replace('.', '_')}:{','.join(map(str, sorted(us)))}" for si, us in sorted(chosen.items()))
     return _picked(page, name) if len(name) <= 200 else None
 
@@ -1357,4 +1512,5 @@ def _picked(page: Page, name: str) -> Slice | None:
     undated = "" if find_date(page.title) or find_date(text) and (not year or year in text) else page.stated or page.date and f"dated {page.date}" or ""
     if page.title and (undated or find_date(page.title) and not find_date(text) or coverage(words(page.title), words(text[:400])) < 0.7):  # a passage from the middle should still say what it is from, and from when
         text = f"From: {page.title}{f' ({undated})' if undated else ''}\n{text}"
-    return Slice(name, "section", "Best passages for this question, from across the page", text, ugc) if parts else None
+    cells = sum(est_tokens(x) for x in text.split("\n") if " | " in x)
+    return Slice(name, "table" if cells > 0.5 * est_tokens(text) else "section", "Best passages for this question, from across the page", text, ugc) if parts else None

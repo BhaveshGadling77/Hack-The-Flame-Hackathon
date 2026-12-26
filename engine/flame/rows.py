@@ -50,7 +50,7 @@ def named_rows(tables: list[tuple[str, str]], query: str, page_title: str = "") 
             plain = _plain(key)
             if len(plain) < 5 or len(key) > 60 or plain not in asked or not re.search(r"\d", line):
                 continue
-            if set(words(key)) <= RANKS | {"total"} or key.lower() in STOP or cased and not re.search(rf"\b{re.escape(key.split()[0][:1].upper() + key.split()[0][1:])}", query):
+            if set(words(key)) <= RANKS | {"total"} or key.lower() in STOP or cased and key[:1].isupper() and not re.search(rf"\b{re.escape(key.split()[0][:1].upper() + key.split()[0][1:])}", query):
                 continue
             hits.setdefault(plain, i)
         if not hits:

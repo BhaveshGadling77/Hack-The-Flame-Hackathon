@@ -14,9 +14,9 @@ from urllib.parse import urldefrag, urljoin
 from .fetch import Blocked, Fetcher, Reply, host, netloc
 from .guard import scrub
 from .large import LargePdf
-from .page import RELATED, Page, Slice, best_passages, focused_rows, item_rows, get_slice, is_pdf, parse, rank_slices, thread_note
+from .page import RELATED, Page, Slice, as_tables, best_passages, focused_rows, item_rows, get_slice, is_pdf, parse, rank_slices, thread_note
 from .reference import ENCYCLOPEDIA
-from .text import clip, coverage, find_date, words
+from .text import clip, coverage, est_tokens, find_date, words
 
 CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|unusual traffic|captcha", re.I)
 MAX_OUTLINE = 24  # without a question: what is on the page
@@ -298,7 +298,7 @@ class Engine:
             outline.append(links)
         if len({s.id for s in ranked} - {s.id for s in outline}):
             outline.append(rest_of(page, outline))
-        return {"outline": [{"slice_id": s.id, "kind": s.kind, "title": clip(s.title, 80 if words(query) else 110), "tokens": s.tokens} for s in outline],
+        return {"outline": [{"slice_id": s.id, "kind": s.kind, "title": clip(s.title, 80 if words(query) else 110), "tokens": est_tokens(as_tables(s.content)) if " | " in s.content else s.tokens} for s in outline],
                 "warnings": list(page.warnings)}
 
     async def open(self, url: str, slice_id: str, account=None) -> dict:
@@ -309,7 +309,7 @@ class Engine:
                 return {"error": {"code": "blocked", "message": "This page needs a login."}}
             return {"error": {"code": "not_found", "message": "No such slice. Inspect the page again for current ids."}}
         said = f"From: {page.title}\n" if find_date(page.title) and not find_date(s.content) else ""  # "Release 3.50.0 On 2025-05-29" is said nowhere else
-        content = (said + s.content).encode()[:250_000].decode("utf-8", "ignore")
+        content = (said + as_tables(s.content)).encode()[:250_000].decode("utf-8", "ignore")
         return {"slice_id": slice_id, "kind": s.kind, "content": content, "date": page.date, "warnings": page.warnings}
 
 
