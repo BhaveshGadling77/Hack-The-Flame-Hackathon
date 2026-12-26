@@ -107,6 +107,12 @@ def read_results(reply) -> list[Hit]:
     return hits
 
 
+def keys(name: str) -> list[str]:
+    """Every key set for a service: NAME, NAME_2, NAME_3 and so on. One line can also hold several, with commas between them."""
+    lines = [os.environ.get(n, "") for n in (name, *(f"{name}_{i}" for i in range(2, 10)))]
+    return list(dict.fromkeys(k for line in lines for k in re.split(r"[\s,;]+", line) if k))
+
+
 class WebSearch:
     """Asks every provider that has a key, at the same time, and merges the lists. Keyless search is the fallback."""
 
@@ -116,22 +122,38 @@ class WebSearch:
         self.arrived: dict[str, list[Hit]] = {}  # what each search has brought so far, while slower services are still busy
         self.last_error = ""
         self.free_turn = asyncio.Lock()
-        self.refused: dict[str, float] = {}  # provider -> when it said the key is used up or not valid
+        self.resting: dict[tuple, float] = {}  # (provider, key) -> until when not to ask with it, because it is used up, not valid or too busy
 
     @property
     def providers(self):
-        env = os.environ
         table = [("YDC_API_KEY", self._you), ("BRAVE_API_KEY", self._brave), ("TAVILY_API_KEY", self._tavily),
                  ("EXA_API_KEY", self._exa), ("SERPER_API_KEY", self._serper)]
-        return [(f, env[k]) for k, f in table if env.get(k) and self._willing(f)]
+        return [(f, left) for name, f in table if (left := self._left(f, keys(name)))]
 
-    def _willing(self, ask) -> bool:
-        return time.monotonic() - self.refused.get(ask.__name__, -1e9) > 300
+    def _left(self, ask, secrets) -> list[str]:
+        """The keys that still work, in the order they are listed. The last ones are the reserve."""
+        return [k for k in secrets if time.monotonic() >= self.resting.get((ask.__name__, k), 0)]
 
-    def _failed(self, ask, e: Exception):
+    def _refused(self, ask, secret, e: Exception) -> bool:
+        """Note what went wrong. True if it was the key, so that another one may do better."""
         self.last_error = f"{ask.__name__.strip('_')}: {type(e).__name__}"  # no detail: it could contain a key
-        if getattr(getattr(e, "response", None), "status_code", 0) in (401, 402, 403, 432, 433):  # out of credit: asking again only costs time
-            self.refused[ask.__name__] = time.monotonic()
+        reply = getattr(e, "response", None)
+        status, said = getattr(reply, "status_code", 0), str(e) if reply is None else reply.text[:300]
+        spent = status in (401, 402, 403, 432, 433) or bool(re.search(r"not enough credits|limit exceeded", said, re.I))
+        if spent or status == 429:  # asking again with it only costs time
+            self.resting[(ask.__name__, secret)] = time.monotonic() + (300 if spent else 15)
+        return spent or status == 429
+
+    async def _ask(self, ask, secrets, patience, *what, **only) -> list:
+        """One service. When a key is used up, the next one takes over within the same call."""
+        end = time.monotonic() + patience
+        for secret in secrets:
+            try:
+                return await asyncio.wait_for(ask(*what, secret, **only), end - time.monotonic())
+            except Exception as e:
+                if not self._refused(ask, secret, e):
+                    break
+        return []
 
     async def search(self, query: str, days: int | None = None, main: bool = True) -> list[Hit]:
         """`main` is the question as it was asked. When the keyless service has to stand in, its slow single line is kept for those."""
@@ -140,12 +162,8 @@ class WebSearch:
         if key in self.memo:
             return self.memo[key]
 
-        async def ask(fn, secret, patience) -> list[Hit]:
-            try:
-                raw = await asyncio.wait_for(fn(query[:380], days, secret), patience)
-            except Exception as e:
-                self._failed(fn, e)
-                return []
+        async def ask(fn, secrets, patience) -> list[Hit]:
+            raw = await self._ask(fn, secrets, patience, query[:380], days)
             found = [Hit(one_address(u), squash(t or ""), squash(s or "")[:600], past_date(d), i)
                      for i, (u, t, s, d) in enumerate(raw) if str(u).startswith("http")]
             self.arrived.setdefault(query, []).extend(found)
@@ -153,10 +171,13 @@ class WebSearch:
 
         if len(self.arrived) > 500:
             self.arrived.clear()
-        stand_in = main and os.environ.get("YDC_API_KEY") and not self._willing(self._you)
-        lists = await asyncio.gather(*(ask(f, k, 4.5) for f, k in self.providers), *([ask(self._you_free, "", 7)] if stand_in else []))
+        free = self._left(self._you_free, [""])
+        stand_in = free and main and keys("YDC_API_KEY") and not self._left(self._you, keys("YDC_API_KEY"))
+        lists = await asyncio.gather(*(ask(f, k, 4.5) for f, k in self.providers), *([ask(self._you_free, free, 7)] if stand_in else []))
         hits = [h for found in reversed(lists) for h in found] if stand_in else [h for found in lists for h in found]
-        hits = hits or ([] if stand_in else await ask(self._you_free, "", 6))
+        hits = hits or ([] if stand_in or not free else await ask(self._you_free, free, 6))
+        if not hits and not free and not self.providers:
+            self.last_error = self.last_error or "every search service is out of credit"
         if hits:
             self.memo[key] = hits
         return hits
@@ -168,14 +189,11 @@ class WebSearch:
             return self.memo[key]
         for name, ask in (("SERPER_API_KEY", self._serper), ("YDC_API_KEY", self._you), ("BRAVE_API_KEY", self._brave), ("EXA_API_KEY", self._exa),
                           ("TAVILY_API_KEY", self._tavily), ("YDC_API_KEY", self._you_free)):
-            if not os.environ.get(name) or not self._willing(ask):
+            secrets = self._left(ask, [""] if ask == self._you_free else keys(name))
+            if not keys(name) or not secrets:
                 continue
             only = {"site": site} if ask in (self._exa, self._tavily) else {}
-            try:
-                raw = await asyncio.wait_for(ask(query[:330] if only else f"site:{site} {query[:330]}", None, os.environ[name], **only), 5 if ask == self._you_free else 4)
-            except Exception as e:
-                self._failed(ask, e)
-                continue
+            raw = await self._ask(ask, secrets, 5 if ask == self._you_free else 4, query[:330] if only else f"site:{site} {query[:330]}", None, **only)
             hits = [Hit(one_address(u), squash(t or ""), squash(s or "")[:600], past_date(d), i) for i, (u, t, s, d) in enumerate(raw) if netloc(str(u)).endswith(site)]
             if hits:
                 self.memo[key] = hits
