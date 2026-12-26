@@ -1558,10 +1558,14 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
             spent += pool[i][4]
     if need := job(list(also)):  # first one statement of each kind this job looks for, as far as the page has them
         budget = max(budget, 700)
+        # On a product's own page its name tells no statement apart, however often one repeats it.
+        known = coverage(q, words(re.sub(r"[-_/.]+", " ", f"{page.title} {page.url}"))) == 1
+        named = bm25(q, docs) if known else [0] * len(docs)
+        most_named = max(named, default=0) or 1
         for fact, head in zip(need.facts, need.heads):
             has = [i for i in left if fact.search(flat[i]) and not page.slices[pool[i][0]].ugc]
             if has and not any(fact.search(flat[i]) for i in picked):
-                i = max(has, key=lambda i: score[i] + 0.25 * len(fact.findall(flat[i])[:4]) + 0.6 * bool(head.search(leaves[pool[i][0]])))
+                i = max(has, key=lambda i: score[i] - 0.45 * named[i] / most_named + 0.25 * len(fact.findall(flat[i])[:4]) + 0.6 * bool(head.search(leaves[pool[i][0]])))
                 if spent + pool[i][4] <= budget:
                     picked.append(i)
                     must.add(i)

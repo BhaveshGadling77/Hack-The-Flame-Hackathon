@@ -16,6 +16,7 @@ from .guard import scrub
 from .large import LargePdf
 from .page import RELATED, Page, Slice, as_tables, best_passages, parse_plain_copy, focused_rows, item_rows, get_slice, is_pdf, moved_to, parse, rank_slices, thread_note
 from .reference import ENCYCLOPEDIA
+from .jobs import subject
 from .text import clip, coverage, est_tokens, find_date, words
 
 CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|unusual traffic|captcha", re.I)
@@ -292,8 +293,10 @@ class Engine:
         if page.status in (404, 410) and not any(w["code"] == "not_found" for w in page.warnings):
             page.warn("not_found", "The page says this address does not exist.")
         also = self.asked.get((page.url, query)) or self.asked.get((urldefrag(url.strip())[0], query)) or []
+        beside, who = (page.url, query) in self.beside, self.who.get(query, "")
+        query = subject(query, also)
         ranked = [s for _, s in rank_slices(page, query, also)]
-        best = best_passages(page, query, also, 90 if (page.url, query) in self.beside else 0, self.who.get(query, ""))
+        best = best_passages(page, query, also, 90 if beside else 0, who)
         chosen = ranked[:MAX_OUTLINE]
         outline = []
         for s in chosen:
