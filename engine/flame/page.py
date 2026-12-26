@@ -506,12 +506,17 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     raw = reply.text()
     soup = BeautifulSoup(raw, "lxml")
     title = soup.title.get_text(" ") if soup.title else ""
-    h1 = soup.find("h1")
+    h1 = soup.find("h1") or (soup.find(["h2", "h3", "h4"]) if not title else None)
+    for el in soup.select("a.page-label, .star-pagination"):  # printed page numbers inside sentences ("water*857mark") would spoil a quote
+        el.decompose()
     page.title = clip(scrub(squash(title) or (squash(h1.get_text(" ")) if h1 else ""), False, "")[0], 160)
     base = soup.find("base", href=True)
     base_url = urljoin(reply.url, base["href"]) if base else reply.url
     page.date = _page_date(soup)
     body = soup.body or soup
+    if not page.date and re.search(r"\bv\. ", page.title):  # a ruling: "Decided: August 5, 2008"
+        opening = "\n".join(x.strip() for x in body.get_text("\n")[:12000].split("\n") if x.strip())
+        page.date = next((d for m in STAMPED.finditer(opening) if (d := past_date(m[1]))), None)
     scripts = len(body.find_all("script")) + len(soup.select("head script[src]"))
     noscript = " ".join(n.get_text(" ") for n in soup.find_all("noscript"))
     shell = [d for d in soup.select("#root,#app,#__next,[data-reactroot],[aria-busy=true],[data-src],[data-endpoint]") if len(squash(d.get_text())) < 40]
