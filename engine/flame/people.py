@@ -21,6 +21,7 @@ TIES = [
     (r"\b(?:painter|painted|artist|sculptor|sculpted)\b", r"\b(?:painted|sculpted|made|created|designed)\b[^.]{0,40}?\bby\b|\b(?:painting|portrait|sculpture|statue|fresco|mural)\b[^.]{0,60}?\bby\b", r"artists?|sculptors?|painters?", "the artist"),
     (r"\bcompose(?:r|d)\b", r"\bcomposed\b[^.]{0,40}?\bby\b|\b(?:opera|symphony|ballet|music|concerto)\b[^.]{0,40}?\bby\b", r"composers?|music by|composed by", "its composer"),
     (r"\bdirect(?:or|ed)\b", r"\bdirected\b[^.]{0,40}?\bby\b", r"directed by|directors?", "its director"),
+    (r"\bchief engineer\b", r"\bchief engineer\b", r"chief engineers?", "its chief engineer"),
     (r"\b(?:builder|built by|engineer|engineered)\b", r"\b(?:built|engineered|constructed)\b[^.]{0,60}?\bby\b|\bchief engineer\b", r"builders?|built by|engineers?|structural engineer|contractors?", "its engineer"),
 ]
 BORN = re.compile(r"^\W*Born \||\bborn\b[^.\n]{0,60}\b\d{3,4}\b|\([^()\n]{0,160}?\b\d{3,4}\s*[–—-]\s*(?:c\. )?(?:[^()\n]{0,20}\b)?\d{3,4}[^()\n]{0,20}\)", re.M)
@@ -48,6 +49,9 @@ def ties(query: str) -> list[tuple]:
     return [t for t in TIES if re.search(t[0], query, re.I) and not (year and not re.search(r"\bwho\b|namesake|\bnamed (?:for|after)|(?:er|or)s?\b", re.search(t[0], query, re.I)[0], re.I))]
 
 
+AS = r"(?:\^\[\d+\])*,?(?: who)? (?:was|is|served as|acted as|worked as|became|as)(?: (?:the|its|an?))?(?: \w+){0,2} ?$"
+
+
 def _named_in(page, tie) -> list[tuple[str, str]]:
     """(address, name) of what the article links to where it says who that was, most direct statement first."""
     links = [(u, t) for u, t in page.links if "wikipedia.org/wiki/" in u and ":" not in u.split("/wiki/")[1] and re.search(r"[A-Z]", t[:1]) and len(t) > 3]
@@ -59,10 +63,29 @@ def _named_in(page, tie) -> list[tuple[str, str]]:
                 out += sorted(((0, value.find(t), u, t) for u, t in links if t in value), key=lambda x: x[1])
             for sentence in re.split(r"(?<=[a-z\])\"”]{2}[.!?])\s+(?=[A-Z])", line) if not bar else []:
                 if m := re.search(tie[1], sentence, re.I):
+                    if not m[0].lower().endswith("by"):  # "Joseph Strauss served as chief engineer, with Leon Moisseiff", but not "The hall in Paris was designed by"
+                        out += [(0.5, 0, u, t) for u, t in links if re.search(re.escape(t) + AS, sentence[:m.start()])]
                     out += sorted(((1, sentence.find(t, m.end()), u, t) for u, t in links if sentence.find(t, m.end()) >= 0), key=lambda x: x[1])
                 elif "named after" in tie[3] and (m := re.search(r",? (?:for|after) whom\b[^.]{0,60}\bnamed\b", sentence)):  # "Elihu Yale, for whom the university was named"
                     out += [(1, 0, u, t) for u, t in links if sentence[:m.start()].endswith(t)]
     return list(dict.fromkeys((u, t) for _, _, u, t in out))
+
+
+def _partners(page, firm: str) -> list[tuple[str, str]]:
+    """(address, name) of people the article ties to a firm: "William F. Lamb, of the architectural firm Shreve, Lamb and Harmon". It may say so far down."""
+    plain = lambda s: " ".join(re.sub(r"[,&+]|\band\b", " ", s).lower().split())
+    links = list(dict.fromkeys((u, t) for u, t in page.links if "wikipedia.org/wiki/" in u and ":" not in u.split("/wiki/")[1] and FULL_NAME.fullmatch(t)))
+    out = []
+    for s in page.slices:
+        for x in re.split(r"(?<=[a-z\])\"”]{2}[.!?])\s+(?=[A-Z])|\n", s.content) if plain(firm) in plain(s.content) else []:
+            if plain(firm) not in plain(x):
+                continue
+            for u, t in links:
+                if t in x and t != firm:
+                    own = words(t)[-1:] and words(t)[-1] in words(firm)
+                    of = re.search(re.escape(t) + r"(?:\^\[\d+\])*,? (?:\w+ ){0,3}?(?:of|from|at|with)\b", x)
+                    out += [(2 - bool(own) - bool(of), u, t)] if own or of else []
+    return list(dict.fromkeys((u, t) for _, u, t in sorted(out, key=lambda o: o[0])))
 
 
 def born(page) -> int:
@@ -115,8 +138,10 @@ async def look_up(fetcher, load, query: str, web=None, seen=None) -> list[Hit]:
     by_name = await by_title(fetcher, query)
     # "the original Brooklyn Bridge designer": the question names the thing, so its own article says who it was. No need to search.
     named_so = next((h for h in by_name if len(n := set(words(h.title.split(" - ")[0]))) > 1 and n <= set(words(query)) and coverage(thing, list(n)) >= 0.5), None)
-    if named_so and (found := await _who([named_so], by_name, load, query, asked, thing)):
+    if named_so and (found := await _who([named_so], by_name, load, query, asked, thing, within=True)):
         return found
+    name = named_so.title.split(" - ")[0] if named_so else ""
+    namesake = lambda h: name and re.match(re.escape(name) + r"(?: \(|, )", h.title) and not coverage(words(h.title[len(name):].split(" - ")[0]), words(query))  # one in Spokane
     wider = asyncio.ensure_future(search(fetcher, plain, web))
     by_results = await _by_results(fetcher, query, seen)
     # "The Fraser River is the longest river within British Columbia": an article that opens with the description is the one. Don't wait for a second search.
@@ -128,7 +153,7 @@ async def look_up(fetcher, load, query: str, web=None, seen=None) -> list[Hit]:
     about = sorted({h.url: h for h in [*by_name, *by_words]}.values(), key=lambda h: -fits(h))[:4]
     if by_words and by_words[0].url not in {h.url for h in about[:3]}:  # "longest river in British Columbia" never says "Fraser" itself
         about = [about[0], by_words[0], *about[1:3]]
-    about = list({h.url: h for h in [*about[:1], *by_results, *about[1:]]}.values())[:5]
+    about = [h for h in {h.url: h for h in [*about[:1], *by_results, *about[1:]]}.values() if not namesake(h)][:5]
     return await _who(about, by_name, load, query, asked, thing)
 
 
@@ -167,7 +192,7 @@ async def by_deed(fetcher, load, query: str, seen) -> list[Hit]:
     return [Hit(h.url, p.title, "", None, 0, who=who, sure=f"The encyclopedia article on {who}, who fits the whole description", then=f"{who} biography born")]
 
 
-async def _who(about: list[Hit], by_name: list[Hit], load, query: str, asked: list, thing: list[str], least: float = 0.7) -> list[Hit]:
+async def _who(about: list[Hit], by_name: list[Hit], load, query: str, asked: list, thing: list[str], least: float = 0.7, within: bool = False) -> list[Hit]:
     pages = await asyncio.gather(*(load(h.url) for h in about), return_exceptions=True)
     ready, most = [], _most(query)
     for h, p in zip(about, pages):
@@ -203,4 +228,13 @@ async def _who(about: list[Hit], by_name: list[Hit], load, query: str, asked: li
                 return [Hit(address, found.title, "", None, 0, who=who, sure=f"The article on {thing_name} names {name} as {tie[3]}", then=f"{who} biography born")]
             link = "named after" if "named after" in tie[3] else re.sub("^(?:its|the) ", "", tie[3])
             return [Hit(h.url, page.title, "", None, 0, who=who, sure=f"Says who {re.sub('^(?:its|the) ', 'the ', tie[3])} is: {name}", then=f"{thing_name} {link} {who}")]
+    if within:  # what the article names may be a firm. Who of them it was is said further down.
+        for h, page, tie, address, name, title in named[:3]:
+            people = [(u.split("#")[0], t) for u, t in _partners(page, name)[:3]]
+            for (u, t), p in zip(people, await asyncio.gather(*(load(u) for u, _ in people), return_exceptions=True)):
+                if not isinstance(p, BaseException) and p.status == 200 and born(p):
+                    who, thing_name = re.sub(r"\s*\([^)]*\)", "", p.title.split(" - ")[0]), page.title.split(" - ")[0]
+                    if BIRTH.search(query):
+                        return [Hit(u, p.title, "", None, 0, who=who, sure=f"The article on {thing_name} names {t}, of {name}, as {tie[3]}", then=f"{who} biography born")]
+                    return [Hit(h.url, page.title, "", None, 0, who=who, sure=f"Says who {re.sub('^(?:its|the) ', 'the ', tie[3])} is: {t}, of {name}", then=f"{thing_name} {re.sub('^(?:its|the) ', '', tie[3])} {who}")]
     return []

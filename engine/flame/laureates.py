@@ -58,7 +58,18 @@ def named(query: str, everyone: list[dict]) -> list[tuple[dict, dict]]:
     asked = {w for w in words(query) if w not in PLAIN and w not in years}
     asked |= {w for word, land in FROM.items() if word in query.lower() for w in words(land)}
     asked -= {w for word in FROM for w in words(word)}
-    begins = min((p["year"] for x in everyone for p in x["prizes"] if p.get("category") == field), default="") if re.search(r"\bfirst\b(?:[\s-]+\w+){0,2}?[\s-]+nobel\b|\b(?:very )?first\b[^,.]{0,20}\bprize\b", query, re.I) else ""
+    woman, man, group = bool(WOMAN.search(query)), bool(MAN.search(query)), bool(GROUP.search(query))
+    begins = ""
+    if re.search(r"\bfirst\b(?:[\s-]+\w+){0,2}?[\s-]+(?:nobel|laureate)\b|\b(?:very )?first\b[^,.]{0,30}\bprize\b", query, re.I):  # "the first woman", "the first Indian": first of those, not of all
+        lands = {land for word, land in FROM.items() if re.search(rf"\bfirst (?:\w+ )?{word}\b", query, re.I)}
+        pool = [(p["year"], i, x, p) for i, x in enumerate(everyone) if (woman == man or x.get("gender") == ("female" if woman else "male")) and (not group or x.get("gender") == "org") for p in x["prizes"] if not field or p.get("category") == field]
+        if lands:  # born there, and working there. Ronald Ross was born in India, but the first Indian laureate is somebody else.
+            native = [t for t in pool if any(l in (t[2].get("bornCountry") or "").lower() for l in lands)]
+            worked = [t for t in pool if any(l in str(a.get("country") or "").lower() for a in t[3].get("affiliations") or [] if isinstance(a, dict) for l in lands)]
+            if not native or worked and min(native)[1] != min(worked)[1] or not worked and any(isinstance(a, dict) and a.get("country") for a in min(native)[3].get("affiliations") or []):
+                return []
+            pool = native
+        begins = min(pool)[0] if pool else ""
     docs, people = [], bool(BIRTH.search(query))
     for x in everyone:
         if people and x.get("gender") == "org":
@@ -71,8 +82,9 @@ def named(query: str, everyone: list[dict]) -> list[tuple[dict, dict]]:
         return []
     seen = {t: sum(t in own or any(t in r for r in reasons) for _, _, own, reasons in docs) for t in asked}
     weigh = {t: math.log(1 + len(docs) / (0.5 + n)) for t, n in seen.items()}
+    if re.search(r"\bborn\b|\bbirth\s?place\b", query, re.I) and any(seen[t] and any(t in words(x.get("bornCity") or "") for x, *_ in docs) for t in asked):
+        weigh = {t: w if seen[t] else min(w, 2.0) for t, w in weigh.items()}  # "double helix" is not how the Foundation puts it, so it can't tell anybody apart. The birthplace can.
     whole = sum(weigh.values()) or 1
-    woman, man, group = bool(WOMAN.search(query)), bool(MAN.search(query)), bool(GROUP.search(query))
     found = []
     for x, prizes, own, reasons in docs:
         fit = sum(weigh[t] for t in asked & own.union(*reasons)) / whole
@@ -92,11 +104,35 @@ def named(query: str, everyone: list[dict]) -> list[tuple[dict, dict]]:
     return level if len(level) == 1 or len(same) == 1 and len(level) <= 4 else []
 
 
-async def look_up(fetcher, query: str) -> list[Hit]:
+def in_results(query: str, everyone: list[dict], hits: list[Hit]) -> list[tuple[dict, dict]]:
+    """The laureate that search results name, for a question that puts the prize in other words than the Foundation does."""
+    if not hits or not re.search(r"laureate|winner|recipient|\bwho\b|\bborn\b|\bbirth", query, re.I):
+        return []
+    field = next((f for f, said in FIELDS.items() if re.search(said, query, re.I)), "")
+    asked, woman, man = {w for w in words(query) if w not in PLAIN}, bool(WOMAN.search(query)), bool(MAN.search(query))
+    asked |= {w for word, land in FROM.items() if word in query.lower() for w in words(land)}
+    texts = [(1 / (1 + i / 4), f" {' '.join(re.findall(r'[^\W_]+', f'{h.title} . {h.snippet[:900]}'.lower()))} ") for i, h in enumerate(hits[:10])]
+    points = []
+    for x in everyone:
+        prizes = [p for p in x["prizes"] if not field or p.get("category") == field]
+        given, last = (re.findall(r"[^\W_]+", (x.get(k) or "").lower()) for k in ("firstname", "surname"))
+        if not prizes or not given or not last or woman != man and x.get("gender") != ("female" if woman else "male"):
+            continue
+        said = sum(w for w, t in texts if re.search(rf" {given[0]} (?:\w+ ){{0,2}}{' '.join(last)} ", t))
+        if said:
+            points.append((said + 2 * bool(asked & set(words(f"{x.get('bornCity') or ''} {x.get('bornCountry') or ''}"))), x, prizes[0]))
+    points.sort(key=lambda p: -p[0])
+    if not points or points[0][0] < 1 or len(points) > 1 and points[0][0] < 1.5 * points[1][0]:
+        return []
+    return [points[0][1:]]
+
+
+async def look_up(fetcher, query: str, seen=None) -> list[Hit]:
     """For each laureate meant: the Nobel Foundation's own page on them and their encyclopedia article."""
     if not ASKS.search(query):
         return []
-    meant = named(query, await _everyone(fetcher))
+    everyone = await _everyone(fetcher)
+    meant = named(query, everyone) or in_results(query, everyone, await seen() if seen else [])
 
     async def pages(x, prize) -> list[Hit]:
         field, year = prize["category"], prize["year"]
