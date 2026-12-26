@@ -432,7 +432,7 @@ class Finder:
                 score += 0.15 * bool(MANUAL.search(h.url)) - 0.2 * bool(ANNOUNCED.search(h.url))
             if need and owner:  # the maker's own page on what this job is about
                 on_it = its_page(need, h.url, c["title"], names)
-                score += 1.1 * on_it - 0.4 * bool(BESIDE.search(h.url)) + 0.6 * (on_it > 0.4 and page is not None) * has_facts(need, page.text if page else "")
+                score += 1.1 * on_it - 0.4 * bool(BESIDE.search(h.url)) + 1.0 * (on_it > 0.4 and page is not None) * has_facts(need, page.text if page else "")
             if role_words:
                 score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
             if known and page and (about == 1 or not names and cov >= 0.7):
@@ -657,7 +657,7 @@ def _dedupe(hits: list[Hit]) -> list[Hit]:
             continue  # some site's own list of search results, not a page about anything
         if BACKSTAGE.search(h.url):
             continue
-        key = re.sub(r"^https?://(?:www\.)?|[?&]utm_[^&]*|/(?:index\.(?:md|html?))?$", "", h.url.split("#")[0])
+        key = re.sub(r"^https?://(?:www\.)?|[?&]utm_[^&]*|/(?:index\.(?:md|html?))?$|(?<=\w)\.(?:md|html?)$", "", h.url.split("#")[0])
         key = re.sub(r"(?<=[^/])/(?:id|da|de|es|fr|nl|it|pt|pl|sv|fi|no|tr|ru|ja|ko|zh|ar|vi|cs|hu|ro|uk|hi)(?:-[a-z]{2})?(?=/)", "", key, flags=re.I) if f"{key.split('/')[0]}/en" not in key else key
         if key not in best:
             best[key] = h

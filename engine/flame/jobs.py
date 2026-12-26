@@ -39,7 +39,7 @@ JOBS = {
     "terms": _job("terms data processing agreement", r"\b(?:terms|privacy|legal|agreement|DPA|SLA|compliance)\b"),
     "troubleshooting": _job("troubleshooting", r"\btroubleshoot\w*|\bknown issues\b|\bFAQs?\b"),
 }
-PLAIN = set(words("overview guide design concepts documentation docs introduction general service services details understanding about configure default maximum resource usage using in your"))
+PLAIN = set(words("overview guide design concepts documentation docs introduction general service services details understanding about configure default maximum resource usage using in your data rest transit"))
 # On a maker's own site: what it sells through others, tells the press or shows off with.
 BESIDE = re.compile(r"/marketplace/|/(?:blogs?|news(?:room)?|press|events?|webinars?|partners?|customers?|case-stud\w*|success-stor\w*|solutions|about-\w+|whats?-?new|community|forums?|training|certification)(?:/|$)|//(?:[\w-]+\.)*(?:blogs?|marketplace|community|forums?|events|partners?|training|repost)\.", re.I)
 
