@@ -5,13 +5,14 @@ import asyncio
 import re
 from urllib.parse import unquote
 
-from .reference import by_title, look_up as search
+from .reference import article, by_title, is_article, look_up as search
+from .guard import sentences
 from .text import STOP, coverage, words
 from .web import Hit
 
 # How a question describes the person, how an article's sentences say it, and what its fact box calls it.
 TIES = [
-    (r"\bnamesakes?\b|\bnamed (?:for|after|in hono)|\b(?:gave|giving|lent) (?:his|her|their|its) names?\b|\beponym|\borigin of (?:the )?name\b", r"\bnam(?:ed|ing|e|es)\b[^.]{0,40}?\b(?:after|for|in (?:the )?(?:hono(?:u)?r|memory) of)\b|\btakes its name from\b|\bin hono(?:u)?r of\b", r"named (?:after|for|by)|namesake|etymology|eponym", "the person it is named after"),
+    (r"\bnamesakes?\b|\bnamed (?:for|after|in hono)|\b(?:gave|giving|lent) (?:his|her|their|its) names?\b|\beponym|\borigin of (?:the )?name\b", r"\b(?:re)?nam(?:ed|ing|e|es)\b[^.]{0,40}?\b(?:after|for|in (?:the )?(?:hono(?:u)?r|memory) of)\b|\btakes its name from\b|\b(?:called|christened|known as|referred to as)\b[^.]{0,60}?\bafter\b|\bin hono(?:u)?r of\b", r"named (?:after|for|by)|namesake|etymology|eponym", "the person it is named after"),
     (r"\bdesign(?:ed|er|ers)?\b|\barchitects?\b", r"\bdesign(?:ed|s)?\b[^.]{0,60}?\bby\b|\bdesigner\b|\barchitect\b", r"architects?|designers?|designed by|architect\(s\)", "its designer"),
     (r"\bfounde[dr]s?\b|\bestablished by\b", r"\b(?:founded|established|created)\b[^.]{0,60}?\bby\b|\bfounder\b", r"founders?|founded by|founder\(s\)", "its founder"),
     (r"\binvent(?:ed|or|ors)\b", r"\binvented\b[^.]{0,60}?\bby\b|\binventor\b|\binvention of\b", r"inventors?|invented by", "its inventor"),
@@ -25,7 +26,21 @@ TIES = [
 BORN = re.compile(r"^\W*Born \||\bborn\b[^.\n]{0,60}\b\d{3,4}\b|\([^()\n]{0,160}?\b\d{3,4}\s*[–—-]\s*(?:c\. )?(?:[^()\n]{0,20}\b)?\d{3,4}[^()\n]{0,20}\)", re.M)
 BIRTH = re.compile(r"\bbirth(?:\s?(?:years?|dates?|days?|places?))?\b|\bborn\b|\bbiograph\w*|\bhow old\b", re.I)
 PERSON_WORDS = set(words("biography birth year date born when what who person life early history name named namesake original origin design designer architect engineer explorer founder inventor author artist "
-                         "astronomer astrophysicist scientist physicist composer director painter sculptor officially gave his her their him whom after for"))
+                         "astronomer astrophysicist scientist physicist composer director painter sculptor surveyor mathematician navigator president administrator benefactor "
+                         "officially gave his her their him whom after for"))
+
+
+MOST = re.compile(r"\b(?:long|high|larg|bigg|tall|old|deep|small|fast|busi|wid|great|earli|short|heavi|low|young)est\b", re.I)
+SAME_MOST = ({"largest", "biggest", "greatest"}, {"highest", "tallest"}, {"oldest", "earliest"})
+
+
+def names_person(who: str, text: str) -> bool:
+    """ "John A. Roebling" is "John Augustus Roebling", but not "Emily Warren Roebling"."""
+    name = [w for w in re.findall(r"[^\W\d_]+", who.lower()) if w not in ("jr", "sr", "ii", "iii", "sir", "dr")]
+    said = re.findall(r"[^\W\d_]+", text.lower())
+    if not name or name[-1] not in said:
+        return False
+    return len(name) == 1 or (name[0] in said if len(name[0]) > 1 else any(w.startswith(name[0]) for w in said if w != name[-1]))
 
 
 def ties(query: str) -> list[tuple]:
@@ -45,6 +60,8 @@ def _named_in(page, tie) -> list[tuple[str, str]]:
             for sentence in re.split(r"(?<=[a-z\])\"”]{2}[.!?])\s+(?=[A-Z])", line) if not bar else []:
                 if m := re.search(tie[1], sentence, re.I):
                     out += sorted(((1, sentence.find(t, m.end()), u, t) for u, t in links if sentence.find(t, m.end()) >= 0), key=lambda x: x[1])
+                elif "named after" in tie[3] and (m := re.search(r",? (?:for|after) whom\b[^.]{0,60}\bnamed\b", sentence)):  # "Elihu Yale, for whom the university was named"
+                    out += [(1, 0, u, t) for u, t in links if sentence[:m.start()].endswith(t)]
     return list(dict.fromkeys((u, t) for _, _, u, t in out))
 
 
@@ -59,7 +76,36 @@ def born(page) -> int:
     return 0
 
 
-async def look_up(fetcher, load, query: str, web=None) -> list[Hit]:
+def _called(query: str, hits: list[Hit]) -> list[str]:
+    """What the thing described is called, read off search results: "longest river entirely within British Columbia" -> "Fraser River"."""
+    asked = {w for w in words(query) if w not in PERSON_WORDS and w not in STOP}
+    kinds = {w for w in re.findall(r"\b[a-z][a-z'-]{3,}\b", query) if set(words(w)) & asked}
+    kinds |= {"mount"} if "mountain" in kinds else set()  # "Mount Everest"
+    score: dict[str, float] = {}
+    for h in hits[:20]:
+        for said in {s for part in (h.title, h.snippet) for s in re.split(r"(?<=[a-z\])\"”]{2}[.!?])\s+|\s[|–—:-]+\s|: |\n|\.\.\.", part)}:
+            for kind in kinds:
+                noun = re.escape(kind.capitalize())
+                for m in re.finditer(rf"\b((?:[A-ZÀ-Þ][\w'’-]+ ){{1,3}}{noun}|{noun} (?:[A-ZÀ-Þ][\w'’-]+\b ?){{1,2}})(?!\w)", said):
+                    name = re.sub(r"^(?:(?:The|A|An|In|On|At|Of|To|From|Our|This|That|Why|How|What|When|Where|Who|About|Discover|Explore|And|But|Its?|Is) )+", "", m[1].strip())
+                    if len(name.split()) > 1:
+                        score[name] = score.get(name, 0) + 0.2 + coverage(list(asked), words(said)) ** 2
+    return sorted(score, key=lambda n: -score[n])[:5]
+
+
+def _most(text: str) -> set[str]:
+    said = {m.lower() for m in MOST.findall(text)}
+    return said.union(*(same for same in SAME_MOST if same & said))
+
+
+async def _by_results(fetcher, query: str, seen) -> list[Hit]:
+    hits = await seen() if seen else []
+    names = _called(query, hits)
+    there = await asyncio.gather(*(is_article(fetcher, n) for n in names))
+    return [Hit(article(n), f"{n} - Wikipedia", "", None, i) for i, n in enumerate([n for n, ok in zip(names, there) if ok][:2])]
+
+
+async def look_up(fetcher, load, query: str, web=None, seen=None) -> list[Hit]:
     """The article of the person the question describes, and the article that says who it is."""
     asked = ties(query)
     thing = [w for w in words(query) if w not in PERSON_WORDS and w not in STOP]
@@ -71,33 +117,42 @@ async def look_up(fetcher, load, query: str, web=None) -> list[Hit]:
     named_so = next((h for h in by_name if len(n := set(words(h.title.split(" - ")[0]))) > 1 and n <= set(words(query)) and coverage(thing, list(n)) >= 0.5), None)
     if named_so and (found := await _who([named_so], by_name, load, query, asked, thing)):
         return found
-    by_words = await search(fetcher, plain, web)
+    wider = asyncio.ensure_future(search(fetcher, plain, web))
+    by_results = await _by_results(fetcher, query, seen)
+    # "The Fraser River is the longest river within British Columbia": an article that opens with the description is the one. Don't wait for a second search.
+    if by_results and (found := await _who(by_results, by_name, load, query, asked, thing, least=0.9)):
+        wider.cancel()
+        return found
+    by_words = await wider
     fits = lambda h: coverage(thing, words(h.title)) + 0.5 * coverage(words(h.title.split(" - ")[0]), thing) - 0.05 * h.rank
     about = sorted({h.url: h for h in [*by_name, *by_words]}.values(), key=lambda h: -fits(h))[:4]
     if by_words and by_words[0].url not in {h.url for h in about[:3]}:  # "longest river in British Columbia" never says "Fraser" itself
         about = [about[0], by_words[0], *about[1:3]]
+    about = list({h.url: h for h in [*about[:1], *by_results, *about[1:]]}.values())[:5]
     return await _who(about, by_name, load, query, asked, thing)
 
 
-async def _who(about: list[Hit], by_name: list[Hit], load, query: str, asked: list, thing: list[str]) -> list[Hit]:
+async def _who(about: list[Hit], by_name: list[Hit], load, query: str, asked: list, thing: list[str], least: float = 0.7) -> list[Hit]:
     pages = await asyncio.gather(*(load(h.url) for h in about), return_exceptions=True)
-    ready = []
+    ready, most = [], _most(query)
     for h, p in zip(about, pages):
         if isinstance(p, BaseException) or p.status != 200:
             continue
-        name = words(p.title.split(" - ")[0])
-        fit = coverage(thing, name + words(" ".join(s.content for s in p.slices[:4])[:4000])) + 0.5 * coverage(name, thing) + 0.3 * coverage(thing, name)
+        name, opening = words(p.title.split(" - ")[0]), " ".join(s.content for s in p.slices[:4])[:4000]
+        # One sentence that says it all: "the longest river within British Columbia". A river that is not said to be the longest is some other river.
+        said = max((coverage(thing, name + words(x)) * (1 if not most or most & _most(x) else 0.5) for x in sentences(opening)), default=0)
+        fit = 0.4 * coverage(thing, name + words(opening)) + 0.6 * said + 0.5 * coverage(name, thing) + 0.3 * coverage(thing, name)
         fit += 0.6 * (h in by_name and set(words(h.title.split(" - ")[0])) == set(thing))  # the very name asked about, even if the article is called something longer
-        if fit >= 0.75:
+        if fit >= least:
             ready.append((fit, h, p))
     named = []  # (article, page, how they are tied, address, name, article's title)
-    for _, h, page in sorted(ready, key=lambda r: -r[0])[:3]:
+    for _, h, page in sorted(ready, key=lambda r: -r[0]):
         for tie in asked:
             for address, name in _named_in(page, tie)[:6]:
                 title = unquote(address.split("/wiki/")[1]).split("#")[0].split("?")[0].replace("_", " ")
                 if "redlink=1" not in address:
                     named.append((h, page, tie, address.split("#")[0], name, title))
-    tried = list(dict.fromkeys(n[3] for n in named))[:4]
+    tried = list(dict.fromkeys(n[3] for n in named))[:8]
     reading = {a: asyncio.ensure_future(load(a)) for a in tried}
     for h, page, tie, address, name, title in named:  # the most direct statement first, without waiting for the others
         if address not in reading:
@@ -110,6 +165,7 @@ async def _who(about: list[Hit], by_name: list[Hit], load, query: str, asked: li
             thing_name = page.title.split(" - ")[0]
             who = re.sub(r"\s*\([^)]*\)", "", title)
             if BIRTH.search(query):  # the life of the person, and not once more the page about the thing
-                return [Hit(address, found.title, "", None, 0, who=who, sure=f"The article on {thing_name} names {name} as {tie[3]}")]
-            return [Hit(h.url, page.title, "", None, 0, who=who, sure=f"Says who {re.sub('^(?:its|the) ', 'the ', tie[3])} is: {name}")]
+                return [Hit(address, found.title, "", None, 0, who=who, sure=f"The article on {thing_name} names {name} as {tie[3]}", then=f"{who} biography born")]
+            link = "named after" if "named after" in tie[3] else re.sub("^(?:its|the) ", "", tie[3])
+            return [Hit(h.url, page.title, "", None, 0, who=who, sure=f"Says who {re.sub('^(?:its|the) ', 'the ', tie[3])} is: {name}", then=f"{thing_name} {link} {who}")]
     return []
