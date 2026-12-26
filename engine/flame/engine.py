@@ -55,6 +55,7 @@ class Engine:
         self.finishing: set[asyncio.Task] = set()
         self.given: dict[tuple, float] = {}  # when /inspect or /open last handed out this page
         self.beside: set[tuple] = set()  # (url, query) of results listed after a page that has the very rows asked about
+        self.who: dict[str, str] = {}  # question -> the person it describes, once found
         self.asked: dict[tuple, list[str]] = {}  # (url, query) -> what the role that was given this result cares about
         # Reading a page is pure computation. In other processes it can't stall the requests that arrive meanwhile.
         self.workers = ProcessPoolExecutor(WORKERS, initializer=_follow_parent)
@@ -278,7 +279,7 @@ class Engine:
             page.warn("not_found", "The page says this address does not exist.")
         also = self.asked.get((page.url, query)) or self.asked.get((urldefrag(url.strip())[0], query)) or []
         ranked = [s for _, s in rank_slices(page, query, also)]
-        best = best_passages(page, query, also, 90 if (page.url, query) in self.beside else 0)
+        best = best_passages(page, query, also, 90 if (page.url, query) in self.beside else 0, self.who.get(query, ""))
         chosen = ranked[:MAX_OUTLINE]
         outline = []
         for s in chosen:

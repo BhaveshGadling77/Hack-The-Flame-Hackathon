@@ -2,6 +2,7 @@
 import asyncio
 import re
 import time
+from dataclasses import replace
 from urllib.parse import urldefrag, urlsplit
 
 from .cases import ABOUT_IT, CASE, another_decision, archived, by_citation, cited_report, is_ruling, names_case, official_copy, readable, trusted, worth_reading_first
@@ -11,8 +12,8 @@ from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
 from .guard import is_attack, scrub
-from .people import BIRTH, look_up as person
-from .page import FITS, RELATED, Page, answering_table, item_rows, states
+from .people import BIRTH, born, look_up as person, names_person, ties
+from .page import FITS, RELATED, Page, _subject, answering_table, item_rows, states
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .text import address_date, age_days, bm25, clip, coverage, squash, words
 from .web import Hit, WebSearch, fill_search_url, read_results
@@ -43,6 +44,8 @@ FIRSTHAND = re.compile(
 # A site's forum, mailing list or user pages are its visitors speaking, not its owner.
 VISITORS = re.compile(r"/(?:message-id|pipermail|mailman\d?|mailing-?lists?|list-archives?|forums?|community|discuss(?:ions?)?|questions?|threads?|issues|users?|t)/|//(?:forums?|community|discuss|lists?|groups|answers|users?)\.", re.I)
 OWN_SITE = "Official website"
+HISTORY = re.compile(r"\b(?:history|about|our story|origins?|timeline|chronology|key dates|milestones|facts|heritage|overview|background)\b", re.I)
+NOT_A_PAGE = re.compile(r"\.(?:png|jpe?g|gif|webp|css|js|zip|svg|mp[34])$|/(?:login|logout|signup|search|cart|shop|tickets?|donate|careers?|jobs)\b", re.I)
 JOBS = re.compile(r"//(?:[\w-]+\.)*(?:indeed|glassdoor|ziprecruiter|monster|naukri|simplyhired|jooble|talent)\.\w+|linkedin\.com/jobs|/(?:jobs?|careers?|vacanc(?:y|ies))/|\bjob[-_ ](?:desc(?:ription)?|posting|opening)s?(?![a-z])|\bnow hiring\b", re.I)
 JOB_TERMS = re.compile(r"\b(?:job (?:description|summary|title|type)|position (?:title|summary|overview)|reports to|essential (?:duties|functions)|(?:minimum|preferred|required) qualifications|equal opportunity employer|salary range|how to apply|the job for you)\b", re.I)
 MANUAL = re.compile(r"//(?:[\w-]+\.)*(?:docs?|developers?|help|support|learn|reference)\.|/(?:docs?|documentation|reference|manual|help|support)/", re.I)
@@ -95,7 +98,7 @@ class Finder:
         if so_far is not None:  # if the call runs out of time, this is still an answer
             so_far[:] = [{"url": h.url, "title": clip(scrub(h.title)[0] or "Untitled", 160), "date": h.date, "trust": 0.5,
                           "why": clip(h.sure or "Found by search, but there was no time to read it.", 300)} for h in order[:6]]
-        pages = await self._read(order[:24 if search_url else 16], hits, query, search_url, account, start)
+        pages = await self._read(order[:24 if search_url else 16], hits, query, search_url, account, start, bool(days or role))
         results = self._rank(hits, pages, query, role, role_words, days, 10 if search_url else MOST)
         any_exact = any(r["exact"] for r in results[:1])
         if role_words:  # /inspect is not told the role, so remember whose answer each page is
@@ -155,7 +158,7 @@ class Finder:
         return merged
 
     async def _web(self, query, role, hint, days) -> list[Hit]:
-        asks = [query]
+        asks, begun = [query], time.monotonic()
         if role:
             asks = [f"{query} {role}"] + ([f"{query} {' '.join(hint.split()[:3])}"] if hint else []) + asks
             if hint and (core := _core(query, hint)) != query:
@@ -166,17 +169,30 @@ class Finder:
             asks.append(f"{case[0]} court opinion")
         asks += by_year(query)
         lookups = [self.filings.look_up(query), self.editions.look_up(query), self.releases.look_up(query)]
+        async def seen() -> list[Hit]:
+            """The first results for the question itself, as soon as any service has some."""
+            while time.monotonic() < begun + 6:
+                if hits := self.web.memo.get((query, days)) or self.web.arrived.get(query):
+                    return hits
+                await asyncio.sleep(0.1)
+            return []
+
         if not role and not case:
             lookups += [encyclopedia(self.engine.fetcher, query, self.web), by_title(self.engine.fetcher, query),
-                        person(self.engine.fetcher, lambda u: self.engine.load(u, render=False), query, self.web)]
+                        person(self.engine.fetcher, lambda u: self.engine.load(u, render=False), query, self.web, seen)]
+
+        more: list[asyncio.Task] = []
 
         async def begin(lookup):
             found = await lookup
             for h in found or []:
                 if h.sure:  # certain to be read, so start now instead of after the web search
                     self._prepare(h.url, full=False)
+                if h.then:  # the question never said this name, so its own search could not look for it
+                    self.engine.who[query] = h.who
+                    more.append(asyncio.create_task(self.web.search(h.then, days)))
             return found
-        originals = asyncio.create_task(gather_quietly(*map(begin, lookups), patience=8))
+        originals = asyncio.create_task(gather_quietly(*map(begin, lookups), patience=9.5 if ties(query) else 8))
         tasks = [asyncio.create_task(self.web.search(q, days, main=q == query)) for q in asks]
         for patience in (5, 4.5):  # don't let one slow search use up the time needed to read pages
             await asyncio.wait(tasks, timeout=patience)
@@ -185,7 +201,11 @@ class Finder:
                 break
         for t in tasks:
             t.cancel()
-        hits = [h for hits in [*(x or [] for x in await originals), *got] for h in hits]
+        looked_up = [x or [] for x in await originals]
+        if more:
+            await asyncio.wait(more, timeout=max(0.5, min(4.5, begun + 11 - time.monotonic())))
+        named = [replace(h, rank=h.rank + 1) for t in more if t.done() and not t.exception() for h in t.result()[:8]]
+        hits = [h for hits in [*looked_up, named, *got] for h in hits]
         for h in hits:
             h.url = readable(TRACKING.sub(r"\1", re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url)).rstrip("?&"))  # "https://anything@site.org/" is just site.org
         if role:
@@ -216,7 +236,7 @@ class Finder:
         ranked = sorted(range(len(listed)), key=lambda i: -fit[i] * (1 + 0.5 * bool(set(words(listed[i][0])) & own)) / (1 + 0.15 * urlsplit(listed[i][1]).path.count("/")))
         return [Hit(re.sub(r"(?:index)?\.md$", "", listed[i][1]), listed[i][0], listed[i][2], None, 1) for i in ranked[:3] if fit[i] > 0]
 
-    async def _read(self, first, hits, query, search_url, account, start) -> dict[str, Page]:
+    async def _read(self, first, hits, query, search_url, account, start, days_or_role=False) -> dict[str, Page]:
         """Read all of these at once, and what they link to. A slow page is never given up on while the call still has time."""
         pages: dict[str, Page] = {}
         reading: dict[asyncio.Task, Hit] = {}
@@ -228,11 +248,13 @@ class Finder:
         begin(first)
         promising = {t for i, (t, h) in enumerate(reading.items()) if i < 6 or h.sure or official_copy(h.url) or OFFICIAL.search(host(h.url))}
         room, followed, fresh = 8 if search_url else 4, False, {}
+        steps = 0 if search_url or days_or_role else 5  # pages of the subject's own site
         while reading and (left := start + LAST_MOMENT - time.monotonic()) > 0:
             pause = left if followed else max(0.01, min(left, start + LINKS_BY - time.monotonic()))
             done, _ = await asyncio.wait(reading, timeout=pause, return_when=asyncio.FIRST_COMPLETED)
+            came = []
             for t in done:
-                h = reading.pop(t)
+                came.append(h := reading.pop(t))
                 if t.cancelled() or t.exception():
                     if not t.cancelled() and isinstance(t.exception(), Blocked):
                         self.shut.add(h.url)
@@ -242,6 +264,10 @@ class Finder:
                         fresh[h.url] = page
                 else:  # loaded but blank: not evidence of anything
                     self.shut.add(h.url)
+            if steps and (arrived := {h.url: pages[h.url] for h in came if h.url in pages}) and (extra := self._own_site(arrived, hits, query)[:steps]):
+                steps -= len(extra)
+                hits += extra
+                begin(extra)
             if any(self._settles(u, p, query) for u, p in fresh.items() if u in pages):
                 break  # the exact row, on the very page the question names. The rest keeps loading, but can't change the answer.
             # Links are followed as soon as the promising pages are in, while the slower ones keep loading.
@@ -255,6 +281,29 @@ class Finder:
         for t in reading:  # the download itself goes on, so opening the page later is quick
             t.cancel()
         return pages
+
+    def _own_site(self, arrived: dict[str, Page], hits, query) -> list[Hit]:
+        """From an encyclopedia's article to the official site of its subject, and there through the menu to the page that says what is asked."""
+        q, known, own = words(query), {h.url.rstrip("/") for h in hits}, {h.url for h in hits if h.title == OWN_SITE}
+        topic, out = set(q) - set(_subject(query)), {}
+        for url, page in arrived.items():
+            told = states(page, query)
+            if told is None:
+                return []
+            if url in own and not told:
+                for link, text in page.links:
+                    if _owner(link) != _owner(url) or link.rstrip("/") in known or NOT_A_PAGE.search(link):
+                        continue
+                    said = f"{text} {re.sub(r'[-_/]', ' ', urlsplit(link).path)}"
+                    score = len(topic & set(words(said))) + bool(HISTORY.search(said)) - 0.1 * urlsplit(link).path.count("/")
+                    if score > 0.5:
+                        out[link] = max(score, out.get(link, 0))
+            elif ENCYCLOPEDIA.search(host(url)) and coverage(words(page.title.split(" - ")[0]), q) == 1:
+                for link, text in page.links:
+                    if link.rstrip("/") not in known and _owner(link) != _owner(url) and _names_its_site(link, text):
+                        out[link] = 9
+                        break
+        return [Hit(u, OWN_SITE, rank=4) for u in sorted(out, key=lambda u: -out[u])[:2]]
 
     def _settles(self, url: str, page: Page, query: str) -> bool:
         if not ENCYCLOPEDIA.search(host(url)) or not years_asked(query):
@@ -314,7 +363,9 @@ class Finder:
         copies = {i: j for i, j in _copies(cards, case).items() if official_copy(cards[i]["hit"].url) or not trusted(cards[i]["hit"].url)}
         copies = {i: j for i, j in copies.items() if not cards[i]["hit"].sure}
         originals = any(c["hit"].sure for c in cards)
-        who, life = next((h.who for h in hits if h.who), ""), bool(BIRTH.search(query))
+        found, life = next((h for h in hits if h.who), None), bool(BIRTH.search(query))
+        who, thing = (found.who, words(found.title.split(" - ")[0])) if found else ("", [])
+        own_sites = {_owner(h.url) for h in hits if h.title == OWN_SITE}
         order_found = {id(h): n for n, h in enumerate(h for h in hits if h.sure)}
         dates = sorted(c["date"] for c in cards if c["date"])
 
@@ -323,7 +374,7 @@ class Finder:
             name, why = host(h.url), []
             listicle = not h.sure and (bool(LISTICLE.search(c["title"])) or urlsplit(h.url).path.count("top-10") > 0)
             court = official_copy(h.url) and about_case(query, text) and not ABOUT_IT.search(f"{h.url} {c['title']}")
-            owner = (_owns(name, query) and not (VISITORS.search(h.url) and not name.endswith(TEST_SITES)) or court) and not listicle
+            owner = (_owns(name, query) and not (VISITORS.search(h.url) and not name.endswith(TEST_SITES)) or court or _owner(h.url) in own_sites) and not listicle
             paid = h.ad or not (h.sure or ENCYCLOPEDIA.search(name) or owner and not name.endswith(TEST_SITES)) and ((page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"])))
             tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) >= 10 and not (paid and listicle)
             itself = bool(case) and page is not None and is_ruling(h.url, c["title"], page.text, case) and not another_decision(query, c["title"], c["date"])
@@ -368,8 +419,8 @@ class Finder:
             if known and page and (about == 1 or not names and cov >= 0.7):
                 score += 0.3
             if who and not h.sure:  # a question about the person's life wants biographies, one about the thing wants pages about the thing
-                on_person = words(who)[-1] in words(c["title"])
-                score += (0.5 if on_person else -0.5) if life else -0.5 * on_person
+                on_person = names_person(who, c["title"])
+                score += (0.8 if on_person else -0.8) if life else 0.4 * (coverage(thing, words(c["title"])) == 1) - 0.5 * on_person
             fit = answering_table(page, query)[0] if general and page and not who else 0
             if fit >= FITS:  # it has the very rows and columns asked about
                 score += 0.5 + 0.3 * min(fit - FITS, 3)
@@ -437,10 +488,12 @@ class Finder:
                     why.insert(0, f"an older edition: there is {clip(later[0], 60)}")
             elif age and age > 1500 and not (h.sure or case or years_asked(query)) and any(c2["date"] and age_days(c2["date"]) < 700 for c2 in cards):
                 score -= 0.08
-            c |= {"itself": itself, "fit": fit, "vouched": official or known, "copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
+            if general and i in copies:
+                score -= 0.3
+            c |= {"itself": itself, "person": bool(who) and names_person(who, c["title"]), "fit": fit, "vouched": official or known, "copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
 
         if not role_words and not case:  # a question about a year or a namesake wants pages that say it, on the subject itself
-            said = [c["page"] and states(c["page"], query) for c in cards]
+            said = [c["page"] and states(c["page"], query, who) for c in cards]
             for c, x in zip(cards, said):
                 if any(said) and not c["hit"].sure:
                     c["score"] += 0.45 if x else -0.45
@@ -465,6 +518,8 @@ class Finder:
             cards = [c for c in cards if not c["copy"]]  # one ruling, many reposts: keep the ones people can cite
         if sum(c["itself"] for c in cards) > 1:  # copies of the decision to check one against the other: talk about it adds nothing
             cards, most = [c for c in cards if c["itself"]], 3
+        if life and (year := next((born(c["page"]) for c in cards if c["hit"].who and c["page"]), 0)):  # the others are about the thing, or about somebody else
+            cards = [c for c in cards if c["hit"].who or c["page"] and str(year) in c["page"].text and names_person(who, c["page"].text[:60_000])]
         if WANTS_TEST.search(query) and any(c["tested"] for c in cards[:1]):
             # Someone really tested this, which is what was asked for. Paid lists and copies of them don't meet the request.
             cards = [c for c in cards if c["tested"] or not c["spam"]]
@@ -482,7 +537,7 @@ class Finder:
             same |= {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/)", "", parts.path).rstrip("/"), parts.query)}
             same |= {(_owner(c["hit"].url), c["title"], c["body"][:1500])} if len(c["body"]) > 1500 else set()
             same |= {urldefrag(c["hit"].url)[0]} if len(c["body"]) > 1500 else set()
-            same |= {c["page"].canonical} if c["page"] and c["page"].canonical else set()  # "2004 Athens Olympics" leads to the article "2004 Summer Olympics"
+            same |= {urldefrag(c["page"].canonical)[0]} if c["page"] and c["page"].canonical else set()  # "2004 Athens Olympics" leads to the article "2004 Summer Olympics"
             if not same & seen:
                 kept.append(c)
             seen |= same
@@ -500,9 +555,15 @@ class Finder:
         out = []
         for c in cards[:most]:
             title = scrub(c["title"])[0]
-            out.append({"url": (c["page"] and c["page"].canonical) or c["hit"].url, "title": clip("Untitled" if not title or is_attack(title) else title, 100), "date": c["date"],
+            out.append({"url": urldefrag((c["page"] and c["page"].canonical) or c["hit"].url)[0], "title": clip("Untitled" if not title or is_attack(title) else title, 100), "date": c["date"],
                         "trust": round(c["trust"], 2), "why": _brief(c["why"]), "exact": c["fit"] >= FITS})
         return out
+
+
+def _names_its_site(link: str, text: str) -> bool:
+    """How an encyclopedia links to the subject's own site: "Official website", or just its address, "www.goldengate.org"."""
+    text, name = text.strip().lower(), host(link).removeprefix("www.")
+    return bool(re.fullmatch(r"official (?:web)?site", text)) or bool(name) and re.sub(r"^(?:https?://)?(?:www\.)?", "", text).split("/")[0] == name
 
 
 def _beside(title: str, asked) -> tuple[int, int]:
@@ -581,6 +642,10 @@ def _prerank(hits, query, role_words) -> list[Hit]:
     ta, tb = max(a) or 1, max(b) or 1
     names = words(" ".join(_names(query)))
     named = {id(h): coverage(names, words(f"{h.title} {h.snippet[:300]} {h.url}")) for h in hits}
+    if found := next((h for h in hits if h.who), None):  # the question describes someone, and now we know who
+        life, thing = BIRTH.search(query), words(found.title.split(" - ")[0])
+        for h in hits:
+            named[id(h)] += 1.5 * names_person(found.who, h.title) if life else 0.8 * (coverage(thing, words(h.title)) == 1) + 0.5 * names_person(found.who, h.snippet)
     case = bool(CASE.search(query))
     for h in sorted((h for h in hits if _owns(host(h.url), query) and not VISITORS.search(h.url)), key=lambda h: h.rank)[:5]:
         named[id(h)] += 1.2  # what the owner of the subject says about it is always worth reading
