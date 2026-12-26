@@ -12,17 +12,21 @@ from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
 from .guard import is_attack, scrub
-from .people import BIRTH, born, look_up as person, names_person, ties
+from .jobs import BESIDE, its_page, job
+from .laureates import look_up as laureates
+from . import versions
+from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
 from .page import FITS, RELATED, Page, _subject, answering_table, item_rows, states
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
+from .standards import look_up as standards
 from .text import address_date, age_days, bm25, clip, coverage, squash, words
 from .web import Hit, WebSearch, fill_search_url, read_results
 
 # What each kind of job usually needs from a page. The role's own words are always used too.
 ROLES = [
-    (r"financ|account|procure|purchas|budget|buyer|cfo", "pricing cost price billing fee charge monthly minimum additional included overage invoice"),
+    (r"financ|account|procure|purchas|budget|buyer|cfo", "pricing cost price billing fee charge monthly minimum additional included overage invoice free"),
     (r"sales|commercial", "pricing price per seat plan quote discount"),
-    (r"secur|ciso|infosec|risk", "security isolation isolate tenant vulnerability bug patch fix sandbox encryption compliance threat"),
+    (r"secur|ciso|infosec|risk", "security isolation isolate tenant vulnerability bug patch fix sandbox encryption key compliance threat"),
     (r"legal|lawyer|counsel|complian|privacy", "terms policy regulation law compliance liability agreement"),
     (r"engineer|develop|program|devops|architect|sre|technical", "limits documentation api reference configuration memory cpu runtime timeout"),  # after "security engineer"
     (r"market|brand", "campaign audience positioning brand"),
@@ -160,7 +164,8 @@ class Finder:
     async def _web(self, query, role, hint, days) -> list[Hit]:
         asks, begun = [query], time.monotonic()
         if role:
-            asks = [f"{query} {role}"] + ([f"{query} {' '.join(hint.split()[:3])}"] if hint else []) + asks
+            product, need = " ".join(_names(query)), job(_role(role)[0])
+            asks = [f"{query} {role}"] + ([f"{product} {need.ask}" if product and need else f"{query} {' '.join(hint.split()[:3])}"] if hint else []) + asks
             if hint and (core := _core(query, hint)) != query:
                 asks.append(f"{core} {' '.join(hint.split()[:2])}")
         elif len(query) > 70:
@@ -177,9 +182,14 @@ class Finder:
                 await asyncio.sleep(0.1)
             return []
 
+        load = lambda url: self.engine.load(url, render=False)
+
+        async def described() -> list[Hit]:
+            """Someone the question describes without a name."""
+            return await laureates(self.engine.fetcher, query) or await person(self.engine.fetcher, load, query, self.web, seen) or await by_deed(self.engine.fetcher, load, query, seen)
+
         if not role and not case:
-            lookups += [encyclopedia(self.engine.fetcher, query, self.web), by_title(self.engine.fetcher, query),
-                        person(self.engine.fetcher, lambda u: self.engine.load(u, render=False), query, self.web, seen)]
+            lookups += [encyclopedia(self.engine.fetcher, query, self.web), by_title(self.engine.fetcher, query), described(), standards(self.engine.fetcher, load, query, seen)]
 
         more: list[asyncio.Task] = []
 
@@ -210,6 +220,10 @@ class Finder:
             h.url = readable(TRACKING.sub(r"\1", re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url)).rstrip("?&"))  # "https://anything@site.org/" is just site.org
         if role:
             hits = await self._from_index(hits, query, role) + hits
+        if wanted := versions.asked(query):  # the manual of the version asked for, when the search only knew another one
+            own = [h for h in hits if _owns(host(h.url), query)]
+            there = {h.url for h in hits}
+            hits = [replace(h, url=u, date=None, sure="") for h in own[:6] if (u := versions.same_page_for(h.url, wanted)) and u not in there] + hits
         return by_citation(query) + hits
 
     async def _from_index(self, hits, query, role) -> list[Hit]:
@@ -308,6 +322,8 @@ class Finder:
     def _settles(self, url: str, page: Page, query: str) -> bool:
         if not ENCYCLOPEDIA.search(host(url)) or not years_asked(query):
             return False
+        if not re.search(rf"\b(?:{'|'.join(map(str, years_asked(query)))})\b", page.title):  # the article on all of them can look right before the one for that year is in
+            return False
         extra, shared = _beside(page.title, words(query))
         return not extra and -shared >= 3 and answering_table(page, query)[0] >= FITS + 1
 
@@ -359,7 +375,7 @@ class Finder:
         for_role = [x * coverage(q, d) for x, d in zip(for_role, docs)]  # suiting the job only counts on pages about the question
         top, role_top = max(rel) or 1, max(for_role) or 1
         names = words(" ".join(_names(query)))
-        case = CASE.search(query)
+        case, need = CASE.search(query), job(role_words)
         copies = {i: j for i, j in _copies(cards, case).items() if official_copy(cards[i]["hit"].url) or not trusted(cards[i]["hit"].url)}
         copies = {i: j for i, j in copies.items() if not cards[i]["hit"].sure}
         originals = any(c["hit"].sure for c in cards)
@@ -414,6 +430,8 @@ class Finder:
                 why.append("a job advert")
             if role_words and owner:  # someone at work needs how it is now, which is in the manual, not in what was once announced
                 score += 0.15 * bool(MANUAL.search(h.url)) - 0.2 * bool(ANNOUNCED.search(h.url))
+            if need and owner:  # the maker's own page on what this job is about
+                score += 1.1 * its_page(need, h.url, c["title"], names) - 0.4 * bool(BESIDE.search(h.url))
             if role_words:
                 score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
             if known and page and (about == 1 or not names and cov >= 0.7):
@@ -422,6 +440,12 @@ class Finder:
                 on_person = names_person(who, c["title"])
                 score += (0.8 if on_person else -0.8) if life else 0.4 * (coverage(thing, words(c["title"])) == 1) - 0.5 * on_person
             fit = answering_table(page, query)[0] if general and page and not who else 0
+            if owner and not h.sure and (other := versions.of_another(query, h.url, c["title"])):
+                fit, score = 0, score - 0.9
+                why.append(f"about version {other}, not the one asked about")
+            elif owner and (wanted := versions.asked(query)) and versions.edition(h.url) == wanted:
+                score += 0.4
+                why.append(f"the maker's own manual for version {wanted}")
             if fit >= FITS:  # it has the very rows and columns asked about
                 score += 0.5 + 0.3 * min(fit - FITS, 3)
                 why.append("has a table with the rows and columns asked about")
@@ -490,7 +514,7 @@ class Finder:
                 score -= 0.08
             if general and i in copies:
                 score -= 0.3
-            c |= {"itself": itself, "person": bool(who) and names_person(who, c["title"]), "fit": fit, "vouched": official or known, "copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
+            c |= {"owner": owner, "itself": itself, "person": bool(who) and names_person(who, c["title"]), "fit": fit, "vouched": official or known, "copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
 
         if not role_words and not case:  # a question about a year or a namesake wants pages that say it, on the subject itself
             said = [c["page"] and states(c["page"], query, who) for c in cards]
@@ -509,6 +533,16 @@ class Finder:
         at = [i for i, c in enumerate(cards) if c["hit"].sure and c["page"]]  # looked up in a set order: the release asked for, then its neighbour
         for i, c in zip(at, sorted((cards[i] for i in at), key=lambda c: order_found[id(c["hit"])])):
             cards[i] = c
+        if need and need.facts and len(cards) > 2 and cards[0]["page"]:  # what the first page lacks for this job, the next ones should have
+            has = lambda c: {k for k, f in enumerate(need.facts) if c["page"] and f.search(c["page"].text)}
+            rest = [c for c in cards[1:12] if c["score"] > 0.35 * cards[0]["score"] and c["owner"] and c["page"]]
+            covered, lead = has(cards[0]), [cards[0]]
+            for _ in range(2):
+                best = max((c for c in rest if c not in lead), key=lambda c: (sum(1 / (1 + k) for k in has(c) - covered), c["score"]), default=None)
+                if best and has(best) - covered:
+                    lead.append(best)
+                    covered |= has(best)
+            cards = lead + [c for c in cards if c not in lead]
         settled = [c for c in cards if c["hit"].sure and c["page"] and not c["hit"].who and (not c["page"].filing or item_rows(c["page"], query))]
         if len(settled) > 1:  # the publisher's own pages for exactly this. Anything else is one more thing to read and to doubt.
             cards = settled
@@ -649,6 +683,9 @@ def _prerank(hits, query, role_words) -> list[Hit]:
     case = bool(CASE.search(query))
     for h in sorted((h for h in hits if _owns(host(h.url), query) and not VISITORS.search(h.url)), key=lambda h: h.rank)[:5]:
         named[id(h)] += 1.2  # what the owner of the subject says about it is always worth reading
+    if need := job(role_words):
+        for h in hits:
+            named[id(h)] += 2 * its_page(need, h.url, h.title, names) * _owns(host(h.url), query)
     for h in hits:
         if ENCYCLOPEDIA.search(host(h.url)) and (title := words(re.split(r" - | \| ", h.title)[0])) and coverage(title, words(query)) == 1:
             named[id(h)] += 1.2
