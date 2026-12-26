@@ -15,12 +15,13 @@ from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableSt
 from . import accounts, charts, ledger, rows, grids
 from .rows import called
 from .jobs import job
+from .editions import NEWEST, last_day, looks_back as one_before, same_series
 from .people import BIRTH, BORN, born, ties, names_person
 from .cases import CASE, COURTS_OWN, names_case, own_words, plain_law, separate_opinion, trusted
 from .fetch import Reply
 from .ligatures import lost_letters, restore
 from .guard import AIMED, WEAK, subject, is_attack, scrub, sentences, strip_invisible
-from .text import address_date, age_days, amendment, bm25, clip, coverage, day_said, est_tokens, find_date, past_date, roman, says, slug, squash, version_form, words
+from .text import address_date, age_days, amendment, bm25, clip, coverage, day_said, est_tokens, find_date, past_date, roman, says, slug, squash, undated, version_form, words
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 MAX_SLICE = 420  # tokens
@@ -804,6 +805,12 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     has_password = soup.select_one("input[type=password]") is not None
     for el in soup.select(".usa-banner, [class*=gov-banner], [aria-label^='Official website of the United States']"):
         el.decompose()  # "Here's how you know", at the top of every page of the US government
+    for line in soup.find_all(string=re.compile(r"\bbelongs to an official government\s+organi[sz]ation", re.I), limit=2):  # the same, built by hand
+        box = line.parent
+        while box is not None and box.parent is not None and box.parent.name not in ("body", "main", "article", "html", "[document]") and len(box.parent.get_text(" ", strip=True)) < 450:
+            box = box.parent
+        if box is not None and box.name not in ("body", "main", "article"):
+            box.decompose()
     if not re.search(r"cookie|consent|privacy", page.title, re.I):
         for el in soup.select('[id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [class*="cmplz" i], [id*="onetrust" i]'):
             if not el.decomposed and el.name not in ("html", "body", "main", "article") and len(said := el.get_text(" ")) < 5000 and "cookie" in said.lower():
@@ -1340,7 +1347,14 @@ def _menu(page: Page, s: Slice) -> bool:
     return short >= 5 and short + skip >= 0.7 * len(lines) or len(lines) >= 10 and said <= 0.15 * len(lines) and sum(len(x.split()) <= 5 for x in lines) >= 0.8 * len(lines)
 
 
+def _tells_rate(text: str, q: set[str]) -> bool:
+    """A sentence with a percentage that is about what was asked: "the deposit facility will be decreased to 2%", not "inflation is around 2%"."""
+    q = {w for w in q if not w.isdigit()}
+    return any(PERCENT.search(x) and len(q & set(words(x))) >= max(2, 0.4 * len(q)) for x in re.split(r"(?<=[a-z%)][.;])\s|\n", text))
+
+
 def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[float, Slice]]:
+    query = undated(query)
     q = words(query)
     docs = [words(s.title) * 2 + words(s.content) for s in page.slices]
     scores = bm25(q, docs)
@@ -1349,13 +1363,16 @@ def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[floa
         scores = [a / (max(scores) or 1) + 0.9 * b / (max(extra) or 1) for a, b in zip(scores, extra)]
     thin = [_menu(page, s) or len(words(re.sub(r"\[image: [^\]]*\]", "", s.content.replace(s.title, "")))) < 6 for s in page.slices]
     lead = next((i for i, s in enumerate(page.slices) if not s.ugc and not thin[i] and s.tokens > 20), None)
+    rate = {i for i, s in enumerate(page.slices) if _tells_rate(s.content, set(q))} if WANTS_RATE.search(query) else set()
     for i, s in enumerate(page.slices):
         if MINOR.search(s.title) or (thin[i] and s.kind == "section"):  # logos, breadcrumbs, link lists
             scores[i] *= 0.35
-        elif i == lead:
+        elif i == lead and not rate:
             scores[i] *= 1.25  # the opening usually says what the page is about
         if ONCE.search(s.title.split(" > ")[-1]) and not ONCE.search(f"{query} {page.title}"):
             scores[i] *= 0.6
+        if i in rate:
+            scores[i] *= 2.5
     for i, s in enumerate(page.slices):  # a table already shown inside its section should not come before it
         if s.kind == "table" and _repeated(page, s):
             for j, t in enumerate(page.slices):
@@ -1407,6 +1424,9 @@ DATELINE = re.compile(r"^(?:[^\n|]{0,70}?[\s,|–—-])?(?:(?:mon|tues|wednes|th
 CONCLUDES = re.compile(r"\b(?:as a result|therefore|in short|in summary|overall|in total|(?:is|are) now)\b", re.I)
 EXAMPLE = re.compile(r"\bexamples?\b", re.I)
 SUM_DONE = re.compile(r"\d[^\n=]{0,80}= ?[$€£]?\d|\d\S*(?: [\w-]+)? ?[*×] ?[$€£]?\d")  # "3 million requests – 1 million free requests = 2 million": a sum done for one case, not the rule
+NEWS = set(words("newest latest most recent current last previous before edition version revision date year publication published release released official"))
+WANTS_RATE = re.compile(r"\b(?:rates?|yields?|percent(?:age)?|target range|inflation)\b", re.I)
+PERCENT = re.compile(r"\d\s?(?:%|per ?cent\b|percentage point)", re.I)
 MONEY = re.compile(r"[$€£₹¥]\s?\d|\b\d[\d,.]*\s?(?:USD|EUR|GBP|INR|dollars|euros)\b")
 
 
@@ -1537,6 +1557,29 @@ def _units(s: Slice) -> tuple[str, list[str]]:
     return head, out + [cur] if cur else out
 
 
+def _of_the_newest(page: Page, pool, query: str) -> int | None:
+    """On a page that lists all editions with their years, the passage with the newest one, up to the day that is asked for, or with the one before it."""
+    until, back, runs = last_day(query), one_before(query), {}
+    for i, (si, _, _, text, _) in enumerate(pool):
+        for line in text.split("\n"):
+            bare = re.sub(r"\^?\[[^\]]*\]|\(retrieved [^)]*\)", "", line)
+            if (year := re.search(r"(?<![\d.,])(?:19|20)\d\d(?![\d%]|[.,]\d)", bare)) and len(bare) < 260:
+                table = page.slices[si].kind == "table" or " | " in bare
+                if table or len(bare.split()) <= 16 and len(same_series(bare).split()) >= 2:
+                    runs.setdefault((si, "") if table else (page.slices[si].title.split(" (")[0], same_series(bare)), []).append((find_date(bare) or year[0], i, bare))
+    best, about = None, set(words(undated(query))) - NEWS
+    for run in runs.values():
+        days = [d[:4] for d, *_ in run]
+        steps = [(a <= b, a >= b) for a, b in zip(days, days[1:])]
+        if len(set(days)) < 3 or max(sum(x for x, _ in steps), sum(y for _, y in steps)) < 0.8 * len(steps):  # in the order of time
+            continue
+        near = coverage(list(about), words(f"{page.title.split(' - ')[0]} {page.slices[pool[run[0][1]][0]].title} {run[-1][2]} {pool[run[0][1]][3][:200]}"))
+        known = sorted({d for d, *_ in run if d <= until[: len(d)]}, reverse=True)
+        if near >= 0.4 and len(known) > back and (best is None or (near, len(run)) > best[0]):
+            best = (near, len(run)), next(i for d, i, _ in run if d == known[back])
+    return best and best[1]
+
+
 def _totals(pool, q: list[str]) -> list[int]:
     """The passages with a sentence that gives a total of what is being counted, best first."""
     said = {}
@@ -1601,6 +1644,7 @@ def _sample(text: str) -> bool:
 
 def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0, who: str = "", dated: tuple = ()) -> Slice | None:
     """One slice holding the passages that together answer the question, wherever on the page they are."""
+    in_full, query = query, undated(query)
     if (nth := amendment(query)) and (there := [s for s in page.slices if re.search(rf"\bamendment {roman(nth)}\b", s.title, re.I)]):  # the document itself counts in Roman numerals
         page = replace(page, slices=there)
         if sum(s.tokens for s in there) <= ENOUGH + 100:
@@ -1656,6 +1700,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
     if versions and not also:
         budget = max(budget, 300)  # a change has more than one of them: when it came, and since when it can be tried
     titled = set(words(re.split(r" \| ", page.title)[0]))
+    rate = not also and not case and bool(WANTS_RATE.search(asked))
     counting, dating = bool(WANTS_COUNT.search(asked)), looks_back or bool(WANTS_DATE.search(asked))
     birth = bool(BIRTH.search(asked)) and any(BORN.search(p[3]) for p in pool if p[0] < 8)
     year = str(born(page) or "") if birth else ""  # their own, not their father's
@@ -1682,6 +1727,8 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         x = 0.65 * own + 0.35 * section[si] + 0.3 * len(names[si] & want) / (len(names[si]) or 1) + 0.4 * just_that[si]
         x += 0.45 * (argued and own > 0.35 and bool(FINDING.search(text))) + 0.4 * (money and own > 0 and bool(MONEY.search(text)))
         x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
+        if rate and own > 0.2 and _tells_rate(text, set(q)):
+            x += 0.45
         if versions and VERSION.search(text) and (own > 0.1 or len(titled & set(words(text))) > 1):  # "paper boats need version 3.9" on the page about paper boats
             x += 0.5 + 0.35 * bool(CHANGED.search(text))  # "starting with Python 3.9, ..." says when it came, "requires Python 3.9" only what it needs
         if versions and VERSION_LINE.search(text):  # "Python-Version: 3.12", in the header of a proposal
@@ -1722,6 +1769,8 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         if ONCE.search(page.slices[si].title.split(" > ")[-1]) and not ONCE.search(f"{asked} {page.title}"):
             x *= 0.5
         score.append(x)
+    if not (also or case or dated) and (NEWEST.search(in_full) or one_before(in_full)) and (i := _of_the_newest(page, pool, in_full)) is not None:
+        score[i] = max(score) + 1.5
     holds = {i for i, p in enumerate(pool) if HOLDS.search(p[3])}
     ruling = ruling and (any(score[i] > 0.35 * max(score) for i in holds) or bool(case) and names_case(page.title, case))
     picked, seen, spent, left = [], set(), 0, set(range(len(pool)))

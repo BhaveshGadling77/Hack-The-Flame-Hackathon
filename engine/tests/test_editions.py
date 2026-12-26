@@ -104,3 +104,32 @@ def test_a_report_of_somebody_else_is_no_companys(filings, query):
 def test_the_names_in_a_question():
     assert typed_names("Per Costco's FY2021 Form 10-K Consolidated Balance Sheets, what were total assets?") == [["costcos", "costco"]]
     assert typed_names("goodwill of Procter & Gamble and of Merck in 2021") == [["procter and gamble"], ["merck"]]
+
+
+def test_the_day_asked_about_says_when_to_look_and_is_not_the_subject():
+    from flame.editions import by_year, looks_back, newest_year, stages, years_asked
+    from flame.text import as_of, undated
+    q = "Pond Handbook latest edition as of December 31 2024 publication year"
+    assert as_of(q) == "2024-12-31" and undated(q) == "Pond Handbook latest edition publication year" and years_asked(q) == [] and newest_year(q)
+    assert by_year(q) == ["Pond Handbook edition publication year 2024", "Pond Handbook edition publication year 2023"]
+    assert as_of("previous to newest Pond Standard version as of June 2025") == "2025-06-31" and as_of("newest Duck release as of 1 March 2025") == "2025-03-01" and as_of("latest Duck list as of 2024") == "2024-12-31"
+    assert looks_back("previous to newest Pond Standard version as of June 2025")
+    sheet = "Duck Inc. balance sheet as of September 30, 2023"
+    assert as_of(sheet) == "" and undated(sheet) == sheet and years_asked(sheet) == [2023]
+    pages = [(f"https://pond.org/reports/{y}", f"Pond Report {y}", f"{y}-05-01", True, 0.9) for y in (2025, 2024, 2023)]
+    got = stages("latest Pond Report as of December 31 2024", pages)
+    assert got[1][0] > 0 > got[2][0] and got[0][0] < 0 and "after 2024-12-31" in got[0][1]
+    got = stages("Pond Report before the most recent one as of December 31 2024", pages)
+    assert got[2][0] > 0 > got[1][0] and got[0][0] < 0
+
+
+def test_a_list_of_editions_gives_the_newest_up_to_the_day_asked():
+    from flame.fetch import Reply
+    from flame.page import best_passages, parse
+    filler = "".join(f"<h2>Method {i}</h2><p>{'The prospects of the pond are worked out from the ducks that hatch and the ducks that leave, year after year, by the same careful method. ' * 4}</p>" for i in range(12))
+    years = "".join(f"<li>World Pond Prospects {y}, printed on the shore of the northern pond</li>" for y in range(1960, 2027, 2))
+    html = f"<html><head><title>World Pond Prospects - Wikipedia</title></head><body><h1>World Pond Prospects</h1><p>The World Pond Prospects are the official series of estimates of ducks on the ponds of the world, made since long ago.</p>{filler}<h2>Editions</h2><ul>{years}</ul></body></html>"
+    page = parse(Reply("https://en.wikipedia.org/wiki/World_Pond_Prospects", 200, {"content-type": "text/html"}, html.encode()))
+    said = lambda q: best_passages(page, q).content
+    assert "Prospects 2024" in said("World Pond Prospects latest edition as of December 31 2025") and "Prospects 2022" in said("World Pond Prospects edition before the latest one as of December 31 2025")
+    assert "Prospects 2026" in said("World Pond Prospects latest edition")

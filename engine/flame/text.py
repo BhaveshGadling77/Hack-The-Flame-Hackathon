@@ -76,6 +76,7 @@ _MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
 _ISO = re.compile(r"\b(19\d\d|20\d\d)-(\d\d)-(\d\d)")
 _DMY = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+{_MON},?\s+(19\d\d|20\d\d)\b", re.I)
 _MDY = re.compile(rf"\b{_MON}\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(19\d\d|20\d\d)\b", re.I)
+_YMD = re.compile(rf"(?<![a-z,.] )(?<!\d )\b(19\d\d|20\d\d)[ -]{_MON}[ -](\d{{1,2}})\b(?!,? ?(?:19|20)\d\d)", re.I)  # "2023 September 12", "2024-Jun-09"
 
 
 def find_date(text: str | None) -> str | None:
@@ -89,6 +90,8 @@ def find_date(text: str | None) -> str | None:
         hits.append((m.start(), int(m[3]), MONTHS[m[2][:3].lower()], int(m[1])))
     if m := _MDY.search(text):
         hits.append((m.start(), int(m[3]), MONTHS[m[1][:3].lower()], int(m[2])))
+    if m := _YMD.search(text):
+        hits.append((m.start(), int(m[1]), MONTHS[m[2][:3].lower()], int(m[3])))
     for _, y, mo, d in sorted(hits):
         try:
             return date(y, mo, d).isoformat()
@@ -110,6 +113,25 @@ def address_date(url: str) -> str | None:
     """Press releases and news often carry their date in the address: /2026/12/09/ or statement20261209a.htm"""
     m = _IN_ADDRESS.search(url)
     return past_date(f"{m[1]}-{m[3]}-{m[4]}") if m else None
+
+
+_DAY_ASKED = re.compile(r",?\s*\b(?:as of|as at)\s+(?:the )?(?:end of )?((?:[A-Z][a-z]{2,8}\.? )?(?:\d{1,2}(?:st|nd|rd|th)?,? )?(?:[A-Z][a-z]{2,8}\.?,? )?(?:19|20)\d\d(?:-\d\d-\d\d)?)\b")
+_IN_A_SERIES = re.compile(r"\b(?:newest|latest|most recent|current|previous|prior|preceding|last|LTS|second[- ](?:newest|latest))\b", re.I)
+
+
+def as_of(query: str) -> str:
+    """The day for which the newest one is asked, "2025-12-31" for "latest edition as of December 31, 2025". Empty if there is none: a balance sheet "as of September 30, 2023" is about that day itself."""
+    m = _DAY_ASKED.search(query)
+    if not m or not _IN_A_SERIES.search(query[:m.start()] + query[m.end():]):
+        return ""
+    month = re.match(r"([A-Za-z]{3})[a-z]*\.? \d{4}$", m[1])
+    day = find_date(m[1]) or (f"{m[1][-4:]}-{MONTHS[month[1].lower()]:02d}-31" if month and month[1].lower() in MONTHS else f"{re.search(r'(?:19|20)[0-9]{2}', m[1])[0]}-12-31")
+    return min(day, date.today().isoformat())
+
+
+def undated(query: str) -> str:
+    """The question without that day, which says when to look and nothing about the subject."""
+    return re.sub(r"\s+", " ", _DAY_ASKED.sub(" ", query)).strip() if as_of(query) else query
 
 
 def age_days(iso: str | None) -> int | None:
@@ -139,7 +161,7 @@ def version_form(version: str) -> str:
 def _written(text: str, day: str) -> bool:
     y, m, d = day.split("-")
     month = next(k for k, n in MONTHS.items() if n == int(m))
-    return bool(re.search(rf"\b{month}[a-z]*\.?\s+0?{int(d)}(?:st|nd|rd|th)?,?\s+{y}\b|\b0?{int(d)}(?:st|nd|rd|th)?\s+{month}[a-z]*\.?,?\s+{y}\b|\b{y}[-/.]{m}[-/.]{d}(?:\b|(?=T\d))", text, re.I))
+    return bool(re.search(rf"\b{month}[a-z]*\.?\s+0?{int(d)}(?:st|nd|rd|th)?,?\s+{y}\b|\b0?{int(d)}(?:st|nd|rd|th)?\s+{month}[a-z]*\.?,?\s+{y}\b|\b{y}[-/.]{m}[-/.]{d}(?:\b|(?=T\d))|\b{y}[ -]{month}[a-z]*\.?[ -]0?{int(d)}\b(?!,? ?(?:19|20)\d\d)", text, re.I))
 
 
 _ORDINALS = "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth".split()

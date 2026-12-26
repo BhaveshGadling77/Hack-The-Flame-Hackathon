@@ -3,7 +3,7 @@ import asyncio
 import re
 from datetime import date
 
-from .text import words
+from .text import as_of, undated, words
 from .web import Hit
 
 NEWEST = re.compile(r"\b(?:most recent|(?:the )?(?:very )?(?:latest|newest)|current(?:ly)?|this year'?s?|up[- ]to[- ]date|as of (?:now|today))\b", re.I)
@@ -15,7 +15,13 @@ PAPERS = re.compile(r"\b(?:papers?|proceedings|accept\w*|submissions?|submitted|
 
 
 def years_asked(query: str) -> list[int]:
-    return sorted({int(y) for y in re.findall(r"\b((?:19|20)\d\d)\b", query)}, reverse=True)
+    """The years a question is about. The day in "the newest one as of June 2025" is not one of them: it says when to look."""
+    return sorted({int(y) for y in re.findall(r"\b((?:19|20)\d\d)\b", undated(query))}, reverse=True)
+
+
+def last_day(query: str) -> str:
+    """The day up to which things count: the one that is asked for, or today."""
+    return as_of(query) or date.today().isoformat()
 
 
 _THE_NEWEST = r"(?:the )?(?:very )?(?:most recent|latest|newest|current|last)(?: (?:one|edition|year|report|survey|release|statement|decision|conference|meeting|issue|award|version))?"
@@ -34,10 +40,12 @@ def by_year(query: str) -> list[str]:
     back = looks_back(query)
     if not (NEWEST.search(query) or back) or years_asked(query):
         return []
-    core, year = re.sub(r"\s+", " ", NEWEST.sub(" ", BEFORE.sub(" ", ONE_BACK.sub(" ", query)) if back else query)).strip(" ,.:;"), date.today().year
+    query, year = undated(query), int(last_day(query)[:4])
+    core = re.sub(r"\s+", " ", NEWEST.sub(" ", BEFORE.sub(" ", ONE_BACK.sub(" ", query)) if back else query)).strip(" ,.:;")
     return [f"{core} {y}" for y in ((year - 1, year - 2, year) if back else (year, year - 1))]
 
 
+TOLD_ONCE = re.compile(r"/(?:news\w*|press\w*|blog|announcements?|releases?|statements?|20\d\d/\d\d?)/", re.I)  # written once, on its day, unlike a page that is kept up
 TO_COME = re.compile(r"\b(?:will|forecasts?|predict\w*|predictions?|expected|upcoming|previews?|call for (?:papers|submissions|participation)|cfp|save the date|roadmap|what to expect|countdown|when (?:is|will))\b", re.I)
 _MONTH = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
 
@@ -64,11 +72,14 @@ def stages(query: str, pages: list[tuple[str, str, str, bool, float]]) -> dict[i
     back = looks_back(query)
     if not back and not newest_year(query):
         return {}
-    today, out = date.today().isoformat(), {}
+    today, out = last_day(query), {}
     year = [0 if TO_COME.search(t) else edition_of(t, u) for u, t, *_ in pages]
+    for i, (y, (_, _, day, *_)) in enumerate(zip(year, pages)):
+        if as_of(query) and (y > int(today[:4]) or not y and day > today and TOLD_ONCE.search(pages[i][0])):
+            out[i], year[i] = (-0.6, f"came out after {today}"), 0
     for only_vouched in (True, False):  # what the publisher itself has counts, before what others put into their titles
         have = sorted({y for y, (_, _, _, ok, cov) in zip(year, pages) if y and (ok and cov >= 0.45 or not only_vouched and cov >= 0.7)}, reverse=True)
-        if have and have[0] >= date.today().year - 5:
+        if have and have[0] >= int(today[:4]) - 5:
             newest = have[0]
             wanted = (have[1] if len(have) > 1 and have[1] >= newest - 4 else newest - 1) if back else newest
             for i, y in enumerate(year):

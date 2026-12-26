@@ -6,7 +6,7 @@ import time
 from datetime import date, timedelta
 from urllib.parse import quote
 
-from .editions import NEWEST, gather_quietly, years_asked
+from .editions import NEWEST, gather_quietly
 from .text import MONTHS, STOP, day_said, find_date, next_day, says, squash, version_form
 from .web import Hit
 
@@ -44,6 +44,7 @@ NOTES = {
 
 
 # Publishers whose own list of releases is finer than the index's: there "SQLite 3" is one line.
+BECAME_LTS = re.compile(r"\b(?:became|becomes?|entered|enters?|moved (?:in)?to|promoted to|turned|started|start(?: date)? of|went)\b[^.?]{0,24}\bLTS\b|\bLTS (?:start|promotion|transition|since|began)\b", re.I)
 OWN_LIST = {"sqlite": "https://www.sqlite.org/chronology.html"}
 
 
@@ -57,6 +58,7 @@ NAME = r"([A-Z][\w+#.-]*(?:\s+(?!v?\d)[A-Z][\w+#.-]*){0,2}|(?!v?\d)[\w+#-]*[A-Za
 OF_IT = re.compile(rf"\b(?:releases?|versions?)\s+of\s+(?:the\s+)?{NAME}")
 ITS = re.compile(rf"(?<![\w.]){NAME}\s+(?:v?\d+(?:\.(?:\d+|x))*(?![\w%])|(?:(?:stable|LTS|major|minor|feature|final)\s+)*(?:releases?|versions?)\b)")
 
+OF_AN_OFFICE = re.compile(r"\b(?:NIST|FIPS|ISO(?:/IEC)?|IEC|IEEE|ANSI|RFC|ITU|WHO|IPCC|IMF|United Nations)\b")  # their publications have versions too, but they are not software
 GENERIC = set("linux server framework language platform software database enterprise community edition open source project the on for and".split())
 AFFIXES = re.compile(r"(?:-?(?:lang|js|project|magazine|foundation|blog|db|labs|software|org|dev|hq|community|os|linux|source))?")
 UMBRELLAS = ("gnu.org", "apache.org", "kde.org", "gnome.org", "eclipse.org", "microsoft.com", "google.com", "apple.com", "android.com", "mozilla.org", "oracle.com", "redhat.com", "sourceforge.io", "github.io")
@@ -232,7 +234,7 @@ class Releases:
         today = date.today().isoformat()
         whole = dated and re.match(r"\s*(?:the )?(?:end of )?([A-Za-z]{3,9})\.? (\d{4})\b", dated[1])  # "as of April 2025"
         month = whole and MONTHS.get(whole[1][:3].lower())
-        return min(today, (dated and find_date(dated[1])) or (f"{whole[2]}-{month:02d}-31" if month else None) or (f"{max(ys)}-12-31" if (ys := years_asked(query)) else today))
+        return min(today, (dated and find_date(dated[1])) or (f"{whole[2]}-{month:02d}-31" if month else None) or (f"{max(ys)}-12-31" if (ys := re.findall(r"\b(?:19|20)\d\d\b", query)) else today))
 
     def choose(self, query: str, releases: list[dict]) -> list[dict]:
         """The releases asked about: those named, or the newest one and the one before it."""
@@ -387,7 +389,7 @@ class Releases:
 
     async def _elsewhere(self, query: str) -> list[Hit]:
         """The release asked about of software that the index leaves out. Its number is enough to search for the maker's announcement."""
-        if not (name := called(query)):
+        if OF_AN_OFFICE.search(query) or not (name := called(query)):
             return []
         releases = await self._recorded(name)
 
@@ -433,6 +435,21 @@ class Releases:
             self.known[name] = about | finer
         return self.known[name]
 
+    async def _turned_lts(self, wanted: list[dict]) -> list[Hit]:
+        """Node.js lines become long-term support half a year after their first release, with a release of their own: 24.11.0 for line 24."""
+        try:
+            every = json.loads((await self.fetcher.get("https://nodejs.org/dist/index.json", timeout=6)).text())
+        except Exception:
+            return []
+        out = []
+        for r in wanted:
+            line = [x for x in every if x["lts"] and x["version"].startswith(f"v{r['name'].split('.')[0]}.")]
+            if line:
+                first = min(line, key=lambda x: (x["date"], len(x["version"]), x["version"]))
+                v = first["version"][1:]
+                out.append(Hit(f"https://nodejs.org/en/blog/release/v{v}", f"Node.js {v} (LTS)", "", first["date"], len(out), sure=f"The maker's own page: line {r['name']} became long-term support '{first['lts']}' with {v} on {first['date']}", dated=((v, first["date"]),)))
+        return out
+
     async def look_up(self, query: str) -> list[Hit]:
         ends = ENDS.search(query)
         if not (RELEASE.search(query) or LTS.search(query) or ends or NEWEST.search(query) and VERSION.search(query)) or ABOUT_MONEY.search(query):
@@ -446,6 +463,8 @@ class Releases:
             wanted = self.choose(query, about["releases"])
             if not wanted:
                 return []
+            if name == "nodejs" and BECAME_LTS.search(query) and (turned := await self._turned_lts(wanted)):
+                return turned
             policy = ((about.get("links") or {}).get("releasePolicy") or "").split("#")[0]
             policy = "" if "archive.org" in policy or policy.endswith(".pdf") else policy
             if ends and policy:

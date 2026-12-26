@@ -140,3 +140,35 @@ def test_the_river_that_is_said_to_be_the_longest_is_the_one(query, expected):
         return results
     hits = asyncio.run(asyncio.wait_for(person(Fetcher(), load, query, Slow(), seen), 5))
     assert hits[0].title.startswith(expected) and hits[0].who == "Simon Finch"
+
+
+def _card(url, title, score, vouched, doc="pond depth and duck count of the lake"):
+    from flame.text import words
+    from flame.web import Hit
+    from flame.page import Page
+    page = Page(url, title)
+    return {"hit": Hit(url, title), "page": page, "title": title, "score": score, "vouched": vouched, "spam": False, "copy": False, "doc": words(doc)}
+
+
+def test_a_source_people_can_cite_comes_before_sites_nobody_knows():
+    from flame.find import _established_first
+    from flame.text import words
+    q = words("lake pond depth duck count")
+    blogs = [_card(f"https://blog{i}.test/lake", "All about the lake", 1.6 - i / 10, False) for i in range(3)]
+    aside, sheet, thin = _card("https://nasa.test/a", "Algae on the lake shore", 1.3, True), _card("https://nasa.test/pond-depth", "Lake Fact Sheet", 1.2, True), _card("https://gov.test/x", "Lake", 0.4, True)
+    got = _established_first([*blogs, aside, sheet, thin], q, 3)
+    assert [c["hit"].url for c in got[:3]] == ["https://nasa.test/pond-depth", "https://nasa.test/a", "https://blog0.test/lake"]
+    assert _established_first([*blogs, thin], q, 3) == [*blogs, thin]  # it hardly says anything about it
+
+
+def test_an_archived_page_is_known_by_its_title():
+    from flame.find import SHELVED
+    assert SHELVED.search("[Archived] Pond Rules 2.2") and SHELVED.search("Pond Rules (superseded)") and not SHELVED.search("How ducks archived their pond") and not SHELVED.search("National Archives")
+
+
+def test_the_note_on_top_of_government_sites_is_not_content():
+    html = """<html><body><div id="top"><div class="own"><img alt="US Flag"><div>An official website of the United States Government</div><p>A .gov website belongs to an official government organization in the United States.</p>
+      <p>A lock means you've safely connected to the .gov website.</p></div></div><h1>Pond statement</h1><p>The committee keeps the pond at 4 feet, and it said so on the first page of its report.</p>
+      <h2>Vote</h2><p>All twelve members of the committee voted for it, which is what the rules of the pond ask for.</p></body></html>"""
+    said = "\n".join(s.content for s in parse(Reply("https://pond.gov/a", 200, {"content-type": "text/html"}, html.encode())).slices)
+    assert "4 feet" in said and "twelve members" in said and "official government" not in said and "safely connected" not in said

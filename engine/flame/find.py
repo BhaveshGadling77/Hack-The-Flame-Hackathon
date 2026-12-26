@@ -7,7 +7,7 @@ from dataclasses import replace
 from urllib.parse import urldefrag, urlsplit
 
 from .cases import ABOUT_IT, CASE, another_decision, archived, by_citation, cited_report, is_ruling, names_case, official_copy, readable, trusted, worth_reading_first
-from .editions import BEFORE, Editions, by_year, gather_quietly, looks_back, newer, newest_year, series, stages, years_asked
+from .editions import BEFORE, Editions, by_year, gather_quietly, last_day, looks_back, newer, newest_year, same_series, series, stages, years_asked
 from .releases import Releases
 from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
@@ -15,12 +15,12 @@ from .filings import Filings
 from .guard import is_attack, scrub
 from .jobs import BESIDE, has_facts, its_page, job, later_need, subject
 from .laureates import look_up as laureates
-from . import contents, registries, roles, timeline, versions
+from . import contents, decisions, registries, roles, timeline, versions
 from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
 from .page import FITS, RELATED, Page, _subject, answering_table, holds_lines, item_rows, states, WALL
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .standards import look_up as standards
-from .text import address_date, age_days, amendment, bm25, clip, coverage, squash, steady, words
+from .text import address_date, age_days, amendment, as_of, bm25, clip, coverage, squash, steady, undated, words
 from .web import Hit, WebSearch, fill_search_url, read_results
 
 # What each kind of job usually needs from a page. The role's own words are always used too.
@@ -239,7 +239,7 @@ class Finder:
             return await laureates(self.engine.fetcher, query, seen) or await person(self.engine.fetcher, load, query, self.web, seen) or await by_deed(self.engine.fetcher, load, query, seen)
 
         if not role and not case:
-            lookups += [encyclopedia(self.engine.fetcher, query, self.web), by_title(self.engine.fetcher, query), described(), standards(self.engine.fetcher, load, query, seen), registries.look_up(self.engine.fetcher, query)]
+            lookups += [encyclopedia(self.engine.fetcher, undated(query), self.web), by_title(self.engine.fetcher, undated(query)), described(), standards(self.engine.fetcher, load, query, seen), registries.look_up(self.engine.fetcher, query), decisions.look_up(self.engine.fetcher, query)]
             lookups += [self.web.within(site, query) for site in _kept_by(query)] + [founding(query)]
 
         more: list[asyncio.Task] = []
@@ -413,7 +413,7 @@ class Finder:
                     continue
                 score = 1.5 * coverage(q, words(text)) + bool(RELATED.search(text)) + 3 * (link == page.successor)
                 score += 3 * (trusted(url) and names_case(text, case))  # a law library's summary, linking to the full ruling
-                if wants_newest and (at := series(text)) and newer(page.title, text):
+                if wants_newest and (at := series(text)) and newer(page.title, text) and at.get("year", (0,))[0] <= int(last_day(query)[:4]):
                     score += 2 + max(v[0] for v in at.values()) / 10_000  # a later edition of the page we have
                 if score >= (0.5 if search_url else 1.8):
                     out[link] = (score, Hit(link, text, rank=6))
@@ -422,7 +422,9 @@ class Finder:
     # -------------------------------------------------------- ranking
 
     def _rank(self, hits, pages, query, role, role_words, days, most, theirs=None) -> list[dict]:
-        q, whole = words(_core(query, _role(role)[1]) if role else query), words(query)
+        q, whole = words(_core(query, _role(role)[1]) if role else undated(query)), words(undated(query))
+        asof, until = as_of(query), last_day(query)
+        since = age_days(until)
         cards = []
         for h in hits:
             page = pages.get(h.url)
@@ -568,6 +570,9 @@ class Finder:
                 if page.outdated:
                     score, trust = (score, trust) if h.sure else (score - 0.3, trust - 0.2)  # that very version was asked for
                     why.append("says it is no longer current")
+                elif SHELVED.search(page.title) and not SHELVED.search(query) and not h.sure:
+                    score -= 0.4
+                    why.append("kept as an old copy, by its title")
                 if page.locked:
                     score -= 0.15
                     why.append("needs a login")
@@ -587,11 +592,11 @@ class Finder:
             if wants_newest and official:  # on what is current, the owner's word counts most
                 score += 0.15
             if wants_newest and not h.sure:
-                if age and age > 400:  # it was the latest once. If its own publisher has nothing newer here, it may still be.
-                    passed = not official or any(c2["date"] and age_days(c2["date"]) < age - 300 and _owner(c2["hit"].url) == _owner(h.url) for c2 in good)
+                if age and (age := age - since) > 400:  # it was the latest once. If its own publisher has nothing newer here, it may still be.
+                    passed = not official or any(c2["date"] and since <= age_days(c2["date"]) < age + since - 300 and _owner(c2["hit"].url) == _owner(h.url) for c2 in good)
                     score -= 0.1 if not passed else 0.3 if age < 800 else 0.6
                     why.insert(0, f"from {c['date'][:4]}" + (", so it may not be the latest" if passed else ", and nothing newer from this publisher was found"))
-                later = [c2["title"] for c2 in good if c2 is not c and newer(c["title"], c2["title"])]
+                later = [c2["title"] for c2 in good if c2 is not c and newer(c["title"], c2["title"]) and not (asof and ((c2["date"] or "") > until or series(c2["title"]).get("year", (0,))[0] > int(until[:4])))]
                 if later and not looks_back(query):
                     score -= 0.35
                     why.insert(0, f"an older edition: there is {clip(later[0], 60)}")
@@ -677,6 +682,8 @@ class Finder:
             same |= {(_owner(c["hit"].url), c["title"], c["body"][:1500])} if len(c["body"]) > 1500 else set()
             same |= {urldefrag(c["hit"].url)[0]} if len(c["body"]) > 1500 else set()
             same |= {_address(c).rstrip("/")}
+            if (any_day := re.sub(r"(?<=/)\d{4}-\d\d-\d\d(?=/)", "#", parts.path)) != parts.path:  # the state of one law on two days
+                same |= {(_owner(c["hit"].url), any_day, same_series(c["title"]))}
             same |= {urldefrag(c["page"].canonical)[0]} if c["page"] and c["page"].canonical else set()  # "2004 Athens Olympics" leads to the article "2004 Summer Olympics"
             if not same & seen:
                 kept.append(c)
@@ -695,12 +702,30 @@ class Finder:
                 cards, most = exact + [c for c in cards if c["fit"] < FITS], 3
         elif most == MOST and not role_words and not case and cards and cards[0]["hit"].sure and cards[0]["page"]:
             most = 2  # looked up by name at its source, so one more page to check it against is enough
+        if cards and not role_words and not case and not WANTS_TEST.search(query) and not cards[0]["hit"].sure and not host(cards[0]["hit"].url).endswith(TEST_SITES):
+            cards = _established_first(cards, q, most)
         out = []
         for c in cards[:most]:
             title = scrub(c["title"])[0]
             out.append({"url": _address(c), "title": clip("Untitled" if not title or is_attack(title) else title, 100), "date": c["date"],
                         "trust": round(c["trust"], 2), "why": _brief(c["why"]), "exact": c["fit"] >= FITS, "source": bool(c["page"] and (c["hit"].sure or c["itself"]))})
         return out
+
+
+SHELVED = re.compile(r"^\W*(?:archived?|obsolete|superseded|retired|withdrawn|historical)\b|[\[(](?:archived?|obsolete|superseded|retired|withdrawn)[\])]", re.I)  # "[Archived] Pond Rules 2.2"
+
+
+def _established_first(cards: list[dict], q: list[str], most: int) -> list[dict]:
+    """Where a page that people can cite covers the question too, it comes before sites nobody knows, however neatly those repeat it. And one of them checks the other."""
+    good = [c for c in cards[:12] if c["vouched"] and c["page"] and not c["spam"] and not c["copy"] and coverage(q, c["doc"]) >= 0.8 and c["score"] >= 0.6 * cards[0]["score"]]
+    called = lambda c: max(coverage(name, q) if (name := words(x)) else 0 for x in (re.split(r" [-|–—] ", c["title"])[0], re.sub(r"\.\w+$|[-_%]", " ", _path(c).split("/")[-1])))
+    good.sort(key=lambda c: -c["score"] - 0.5 * called(c))  # "Mars Fact Sheet" rather than "Carbonate on Mars", and ".../contrast-minimum" rather than ".../report-184"
+    if good and not cards[0]["vouched"]:
+        cards = good[:1] + [c for c in cards if c is not good[0]]
+    others = [c for c in good if c is not cards[0]]
+    if most > 2 and others and not any(c["vouched"] for c in cards[1:most]):
+        cards = [cards[0], others[0], *(c for c in cards[1:] if c is not others[0])]
+    return cards
 
 
 def _path(card) -> str:
@@ -883,7 +908,26 @@ PUBLISHERS = [(re.compile(rf"\b(?:{names})\b"), site) for names, site in (
     ("Eurostat", "ec.europa.eu"), ("ACM|Turing Award", "acm.org"), ("Abel Prize", "abelprize.no"), ("Pulitzer", "pulitzer.org"), ("Booker Prize", "thebookerprizes.com"), ("Fields Medal", "mathunion.org"),
     ("Nobel", "nobelprize.org"), ("NeurIPS|NIPS", "neurips.cc"), ("ICML", "icml.cc"), ("ICLR", "iclr.cc"), ("CVPR|ICCV", "thecvf.com"), ("AAAI", "aaai.org"), ("KDD", "kdd.org"),
     ("Stack Overflow Developer Survey", "survey.stackoverflow.co"), ("OWASP", "owasp.org"), ("CWE", "cwe.mitre.org"), ("CISA", "cisa.gov"), ("TOP500", "top500.org"), ("TIOBE", "tiobe.com"),
-    ("DORA|State of DevOps", "dora.dev"), ("Octoverse", "github.blog"), ("ISO \\d+", "iso.org"), ("IUCN|Red List", "iucnredlist.org"))]
+    ("DORA|State of DevOps", "dora.dev"), ("Octoverse", "github.blog"), ("IUCN|Red List", "iucnredlist.org"),
+    # standards
+    ("CVSS|EPSS|Common Vulnerability Scoring System", "first.org"), ("PCI DSS|PCI Data Security Standard", "pcisecuritystandards.org"), ("ECMAScript|ECMA-262", "ecma-international.org tc39.es"),
+    (r"C\+\+ [Ss]tandard|ISO/IEC 14882", "isocpp.org iso.org"), (r"ISO(?:/IEC|/IEEE)*(?:/IEEE)? ?\d+", "iso.org"), ("OpenAPI", "openapis.org"), ("GraphQL", "graphql.org"), ("JSON Schema", "json-schema.org"),
+    ("Bluetooth", "bluetooth.com"), (r"USB(?:4| ?\d\.\d| Type-C)?(?= .*(?:[Ss]pec|[Vv]ersion|[Ss]tandard))", "usb.org"), (r"Wi-Fi \d|WPA\d", "wi-fi.org"), ("PCI Express|PCIe", "pcisig.com"), ("HDMI", "hdmi.org"), ("DisplayPort", "vesa.org"),
+    ("OpenGL|Vulkan|OpenCL|glTF|OpenXR|SYCL", "khronos.org"), ("OpenMP", "openmp.org"), ("MPI(?= .*[Ss]tandard)|Message Passing Interface", "mpi-forum.org"), ("UEFI|ACPI", "uefi.org"), ("RISC-V", "riscv.org"), ("MQTT|SAML|STIX|OpenDocument", "oasis-open.org"),
+    ("OpenTelemetry", "opentelemetry.io"), ("SOC 2|AICPA", "aicpa-cima.com"), ("CIS Controls|CIS Benchmarks?", "cisecurity.org"), ("COBIT", "isaca.org"), ("MITRE ATT&CK", "attack.mitre.org"), ("Basel (?:III|IV)|BIS", "bis.org"),
+    # manuals and guidelines
+    (r"DSM(?:-\S+)?|Diagnostic and Statistical Manual", "psychiatry.org"), (r"ICD-1\d|International Classification of Diseases", "who.int"), ("APA [Ss]tyle|Publication Manual of the American Psychological Association", "apa.org"),
+    ("MLA", "mla.org"), ("Chicago Manual of Style", "chicagomanualofstyle.org uchicago.edu"), ("Dietary Guidelines for Americans", "dietaryguidelines.gov"), ("Incoterms", "iccwbo.org"), ("PMBOK", "pmi.org"), ("Scrum Guide", "scrumguides.org"),
+    ("GOLD [Rr]eport", "goldcopd.org"), ("GINA", "ginasthma.org"), ("KDIGO", "kdigo.org"), ("NCCN", "nccn.org"), ("Declaration of Helsinki|World Medical Association", "wma.net"), ("Beers Criteria", "americangeriatrics.org"),
+    ("FIFA", "fifa.com"), ("Laws of the Game", "theifab.com"), ("FIDE", "fide.com"), ("NFPA|National Electrical Code|NEC", "nfpa.org"), ("International Building Code|IBC", "iccsafe.org"), ("ASHRAE", "ashrae.org"),
+    # reports and statistics
+    ("BEA|Bureau of Economic Analysis|(?:GDP|gross domestic product)\\b.*\\b(?:estimate|quarter)", "bea.gov"), ("Consumer Price Index|Producer Price Index|Bureau of Labor Statistics|unemployment rate", "bls.gov"), ("Census Bureau|American Community Survey", "census.gov"),
+    ("World Population Prospects|World Urbanization Prospects", "population.un.org un.org"), ("Sustainable Development Goals Report|SDG Report", "un.org"), ("World Drug Report|UNODC", "unodc.org"), ("UNEP|Emissions Gap Report", "unep.org"),
+    ("World Economic Forum|Global Risks Report|Global Gender Gap|Future of Jobs", "weforum.org"), ("Press Freedom Index|Reporters Without Borders", "rsf.org"), ("Global Innovation Index|WIPO", "wipo.int"), ("Global Peace Index", "visionofhumanity.org"),
+    ("Global Hunger Index", "globalhungerindex.org"), ("Living Planet", "worldwildlife.org panda.org"), ("PISA", "oecd.org"), ("TIMSS|PIRLS", "iea.nl"), ("NOAA|State of the Climate", "noaa.gov"), ("NAEP|NCES", "ed.gov"),
+    ("Academic Ranking of World Universities|Shanghai Ranking", "shanghairanking.com"), ("QS World University Rankings?", "topuniversities.com"), ("Verizon|DBIR|Data Breach Investigations Report", "verizon.com"), ("AI Index", "hai.stanford.edu"),
+    ("State of JS|State of JavaScript", "stateofjs.com"), ("Academy Awards?|Oscars?", "oscars.org"), ("Grammys?", "grammy.com"), ("MLPerf|MLCommons", "mlcommons.org"), ("Berkshire Hathaway", "berkshirehathaway.com"))]
+IN_A_SERIES = re.compile(r"\b(?:editions?|versions?|revisions?|reports?|releases?|estimates?|statements?|index|survey|outlook|prospects|guidelines?|handbook|manual|specifications?|20\d\d)\b", re.I)
 
 
 def _shared_name(url: str, title: str, body: str) -> bool:
@@ -897,7 +941,7 @@ def _certain(h: Hit, page, query: str) -> bool:
 
 
 def _kept_by(query: str) -> list[str]:
-    tables = [KEEPERS, PUBLISHERS] if newest_year(query) or looks_back(query) else [KEEPERS]
+    tables = [PUBLISHERS, KEEPERS] if newest_year(query) or looks_back(query) or IN_A_SERIES.search(query) else [KEEPERS]
     return next((sites.split() for table in tables for names, sites in table if names.search(query)), [])
 
 
