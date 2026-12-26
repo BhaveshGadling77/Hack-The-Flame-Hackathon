@@ -25,6 +25,7 @@ class Hit:
     sure: str = ""  # why this is the original source: it was looked up by name, not found by searching
     then: str = ""  # what to search for next, now that the name is known
     place: int = 0  # which lookup found it. The first ones are the most certain
+    dated: tuple = ()  # (version, day it came out) of the releases asked about, now that they are known
 
 
 def article_address(host: str, title: str) -> str:

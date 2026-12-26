@@ -111,3 +111,38 @@ def address_date(url: str) -> str | None:
 
 def age_days(iso: str | None) -> int | None:
     return (date.today() - date.fromisoformat(iso)).days if iso else None
+
+
+def says(text: str, day: str) -> bool:
+    """Is this calendar date written in the text, in any of the usual ways? The next day counts too: it is already tomorrow somewhere."""
+    return _written(text, day) or _written(text, next_day(day))
+
+
+def next_day(day: str, by: int = 1) -> str:
+    return (date.fromisoformat(day) + timedelta(days=by)).isoformat()
+
+
+def day_said(text: str, day: str) -> str:
+    """The day the text gives, if it is this one or a neighbour of it."""
+    return next((d for d in (day, next_day(day), next_day(day, -1)) if _written(text, d)), "")
+
+
+def _written(text: str, day: str) -> bool:
+    y, m, d = day.split("-")
+    month = next(k for k, n in MONTHS.items() if n == int(m))
+    return bool(re.search(rf"\b{month}[a-z]*\.?\s+0?{int(d)}(?:st|nd|rd|th)?,?\s+{y}\b|\b0?{int(d)}(?:st|nd|rd|th)?\s+{month}[a-z]*\.?,?\s+{y}\b|\b{y}[-/.]{m}[-/.]{d}(?:\b|(?=T\d))", text, re.I))
+
+
+_ORDINALS = "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth".split()
+NTH_AMENDMENT = re.compile(r"\b(?:(\d{1,2})(?:st|nd|rd|th)|(twenty)-(\w+)|(\w+)) Amendment\b", re.I)
+
+
+def amendment(text: str) -> int:
+    """22 for "the Twenty-second Amendment" or "22nd Amendment", 0 if none is named."""
+    m = NTH_AMENDMENT.search(text)
+    word = ((m[3] or m[4]) if m and not m[1] else "") or ""
+    return 0 if not m else int(m[1]) if m[1] else 20 * bool(m[2]) + _ORDINALS.index(word.lower()) + 1 if word.lower() in _ORDINALS else 0
+
+
+def roman(n: int) -> str:
+    return "".join(("X" * (n // 10), ("", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX")[n % 10]))
