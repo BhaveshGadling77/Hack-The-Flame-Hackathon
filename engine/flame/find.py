@@ -126,7 +126,7 @@ class Finder:
             for h in order[:8]:
                 if results := steady(self._rank, [x for x in hits if x is not h], pages, about, role, role_words, days, 10 if search_url else MOST, theirs):
                     break
-            results = results or [{"url": h.url, "title": clip(scrub(h.title)[0] or "Untitled", 160), "date": h.date, "trust": 0.5, "why": clip(h.sure or "Found by search.", 300), "exact": False} for h in order[:MOST]]
+            results = results or [{"url": h.url, "title": clip(scrub(h.title)[0] or "Untitled", 160), "date": h.date, "trust": 0.5, "why": clip(h.sure or "Found by search.", 300), "exact": False, "source": False} for h in order[:MOST]]
         if search_url and (search_url, session.key if (session := self.engine.fetcher.session(account, search_url)) else "") in self.members_only and all("needs a login" in r["why"] or urlsplit(r["url"]).path in ("", "/") for r in results):
             return {"error": {"code": "blocked", "message": "This site's search needs a login, so nothing was searched. That does not mean there is nothing. Ask the person to sign in, or send their account."}}
         any_exact = any(r["exact"] for r in results[:1])
@@ -141,7 +141,10 @@ class Finder:
         if len(self.engine.beside) > 5000:
             self.engine.beside.clear()
             self.engine.leading.clear()
+            self.engine.following.clear()
         self.engine.beside |= {(r["url"], query) for r in results if not r.pop("exact") and any_exact}
+        if any([r.pop("source") for r in results][:1]) and not role_words:
+            self.engine.following |= {(r["url"], query) for r in results[1:]}
         for r in results[:3]:  # these are opened next, so have them ready
             self._prepare(r["url"], account)
         return {"results": results}
@@ -696,7 +699,7 @@ class Finder:
         for c in cards[:most]:
             title = scrub(c["title"])[0]
             out.append({"url": _address(c), "title": clip("Untitled" if not title or is_attack(title) else title, 100), "date": c["date"],
-                        "trust": round(c["trust"], 2), "why": _brief(c["why"]), "exact": c["fit"] >= FITS})
+                        "trust": round(c["trust"], 2), "why": _brief(c["why"]), "exact": c["fit"] >= FITS, "source": bool(c["page"] and (c["hit"].sure or c["itself"]))})
         return out
 
 

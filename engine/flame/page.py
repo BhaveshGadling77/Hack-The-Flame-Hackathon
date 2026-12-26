@@ -626,7 +626,7 @@ def _assemble(blocks: list[Block], page: Page):
     def add(kind, title, content, ugc):
         counts[kind] += 1
         title = clip(title or page.title or "Page", 110)
-        name = slug(title.split(" > ")[-1], 24)
+        name = slug(title.split(" > ")[-1], 12)
         page.slices.append(Slice(f"{kind[0]}{counts[kind]}" + (f"-{name}" if name else ""), kind,
                                  title + (" (visitor-written)" if ugc else ""),
                                  (UGC_NOTE + "\n" if ugc else "") + content, ugc))
@@ -760,7 +760,7 @@ def fill_in(page: Page, drawn: Page, region: str = "") -> int:
         else:
             number += 1
             after = max((i for i, s in enumerate(page.slices) if s.title == t.title), default=len(page.slices) - 1)
-            page.slices.insert(after + 1, replace(t, id=f"t{number}" + (f"-{name}" if (name := slug(t.title.split(" > ")[-1], 24)) else ""), content=content))
+            page.slices.insert(after + 1, replace(t, id=f"t{number}" + (f"-{name}" if (name := slug(t.title.split(" > ")[-1], 12)) else ""), content=content))
         taken += 1
     return taken
 
@@ -1728,7 +1728,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         near, score = [a * w for a, w in zip(near, weight)], [a * w for a, w in zip(score, weight)]
         first, second = sorted(range(len(pool)), key=near.__getitem__, reverse=True)[:2] if len(pool) > 1 else (0, 0)
         score = [s + 0.8 * w * bool(HOLDS.search(p[3])) for s, w, p in zip(score, weight, pool)]
-        budget, floor, left = ENOUGH, 0.5, holds
+        budget, floor, left = brief or ENOUGH, 0.5, holds
         holding = set(docs[max(left, key=score.__getitem__)]) if left else set()
         if sum(rarity[t] for t in want & set(docs[first]) - holding) > 0.15 * sum(rarity[t] for t in want & set().union(*docs)):  # it says something the holding does not
             picked, seen, spent = [first], want & set(docs[first]), pool[first][4]
@@ -1738,7 +1738,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
                 seen |= want & set(docs[second])
                 spent += pool[second][4]
                 left.discard(second)
-                budget = max(budget, min(spent + UNIT, 300))
+                budget = max(budget, min(spent + UNIT, 300) if not brief else 0)
     most = max(sum(rarity[t] for t in want & set(d)) for d in docs) or 1
     deeds = [(e,) for e in events if e not in TAKES_EFFECT] + [TAKES_EFFECT] * bool(set(events) & set(TAKES_EFFECT))
     happened = [{d for d in deeds if _when(p[3], d, subject)[0] >= 0.8} if len(deeds) > 1 else set() for p in pool]
@@ -1883,7 +1883,7 @@ def stamped(page: Page, piece: Slice, days: list[str]) -> Slice:
 
 
 def _picked(page: Page, name: str) -> Slice | None:
-    parts, ugc = [], False
+    parts, ugc, told = [], False, ""
     for ref, nums in re.findall(r"\.(\w+):([\d,]+)", name):
         s = next((s for s in page.slices if s.id.split("-")[0].replace(".", "_") == ref), None)
         if s is None:
@@ -1899,11 +1899,13 @@ def _picked(page: Page, name: str) -> Slice | None:
         if text:
             label = head or re.sub(r" \(\d+/\d+\): .*", "", s.title)
             body = "\n".join(text)
-            parts.append((f"{UGC_NOTE}\n" if s.ugc and UGC_NOTE not in body else "") + (f"{label}\n" if label and not body.startswith(label) else "") + body)
+            again = parts and label == told or label and page.title.startswith(label.rstrip("….")) and len(label) > 12  # the heading is said once, and the page's own title in the first line
+            parts.append((f"{UGC_NOTE}\n" if s.ugc and UGC_NOTE not in body else "") + (f"{label}\n" if label and not again and not body.startswith(label) else "") + body)
+            told = label
     text = "\n[...]\n".join(parts)
     year = (page.date or "")[:4]  # another year in the text must not be taken for the page's own
     undated = page.stated if name.startswith("best@") else "" if find_date(page.title) or find_date(text) and (not year or year in text) else page.stated or page.date and f"dated {page.date}" or ""
     if page.title and (undated or find_date(page.title) and not find_date(text) or coverage(words(page.title), words(text[:400])) < 0.7):  # a passage from the middle should still say what it is from, and from when
         text = f"From: {page.title}{f' ({undated})' if undated else ''}\n{text}"
     cells = sum(est_tokens(x) for x in text.split("\n") if " | " in x)
-    return Slice(name, "table" if cells > 0.5 * est_tokens(text) else "section", "Best passages for this question, from across the page", text, ugc) if parts else None
+    return Slice(name, "table" if cells > 0.5 * est_tokens(text) else "section", "Best passages for this question", text, ugc) if parts else None

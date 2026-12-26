@@ -23,8 +23,9 @@ from .text import clip, coverage, est_tokens, find_date, steady, words
 
 CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|unusual traffic|captcha", re.I)
 MAX_OUTLINE = 24  # without a question: what is on the page
+CONFIRMS = 130  # tokens for a second source that says the same as the first
 SMALL = 8  # a page with no more slices than this is listed in full
-NEXT_BEST = 2  # with one: this many slices after the answer. Everything an agent is sent costs it tokens, and the last entry leads to the rest.
+NEXT_BEST = 1  # with one: this many slices after the answer. Everything an agent is sent costs it tokens, and the last entry leads to the rest.
 SAME_MOMENT = 1.5  # seconds
 FILL_BY = 15  # seconds a page may take altogether when a browser has to put its prices in. Callers wait 20
 # Official documents that never change once published. They are kept on disk, so a slow archive is only waited for once.
@@ -72,6 +73,7 @@ class Engine:
         self.finishing: set[asyncio.Task] = set()
         self.given: dict[tuple, float] = {}  # when /inspect or /open last handed out this page
         self.beside: set[tuple] = set()  # (url, query) of results listed after a page that has the very rows asked about
+        self.following: set[tuple] = set()  # (url, query) of results that only confirm a first one from the source itself
         self.leading: set[tuple] = set()  # (url, query) of first results for a role. The others are second choices, so they are kept short
         self.who: dict[str, str] = {}  # question -> the person it describes, once found
         self.dated: dict[str, tuple] = {}  # question -> the releases it is about, as (version, day), once found
@@ -334,7 +336,7 @@ class Engine:
         asked, query = query, subject(query, also)
         ranked = [s for _, s in rank_slices(page, query, also)]
         second = also and not {(page.url, asked), (urldefrag(url.strip())[0], asked)} & self.leading
-        best = steady(best_passages, page, query, also, 90 if beside else 400 if second else 0, who, self.dated.get(asked, ()))
+        best = steady(best_passages, page, query, also, 90 if beside else 400 if second else CONFIRMS if (page.url, asked) in self.following else 0, who, self.dated.get(asked, ()))
         chosen = ranked[:MAX_OUTLINE]
         outline = []
         for s in chosen:
