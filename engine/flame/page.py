@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urljoin, urlsplit
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag, XMLParsedAsHTMLWarning
 
 from . import charts, ledger, rows
-from .people import BIRTH, BORN, ties
+from .people import BIRTH, BORN, born, ties, names_person
 from .cases import CASE, names_case, plain_law, trusted
 from .fetch import Reply
 from .ligatures import lost_letters, restore
@@ -451,6 +451,18 @@ def _sections(blocks: list[Block], page: Page) -> list[tuple[str, bool, list[Blo
     return groups
 
 
+def _short(parts: list[str]) -> list[str]:
+    """A line that goes on for pages (raw data, text without full stops) is cut at a space."""
+    out = []
+    for x in parts:
+        while len(x) > MAX_SLICE * 5:
+            cut = x.rfind(" ", MAX_SLICE * 2, MAX_SLICE * 4) + 1 or MAX_SLICE * 4
+            out.append(x[:cut].rstrip())
+            x = x[cut:]
+        out.append(x)
+    return out
+
+
 def _chunks(blocks: list[Block]) -> list[list[str]]:
     out, cur, size = [], [], 0
     for b in blocks:
@@ -458,7 +470,7 @@ def _chunks(blocks: list[Block]) -> list[list[str]]:
         if est_tokens(b.text) > MAX_SLICE:
             sep = "\n" if b.text.count("\n") > 4 else " "
             pieces, piece = [], ""
-            for part in (b.text.split("\n") if sep == "\n" else sentences(b.text)):
+            for part in _short(b.text.split("\n") if sep == "\n" else sentences(b.text)):
                 if piece and est_tokens(piece) + est_tokens(part) > MAX_SLICE:
                     pieces.append(piece)
                     piece = ""
@@ -800,6 +812,7 @@ def _case_name(first: str) -> str:
     return f"{name} | {where}"
 
 
+COVER = re.compile(r"(?=.*[A-Z])[A-Z][\w&' -]{1,34} (?:19|20)\d\d")
 REPORTED = re.compile(r"\n(?:Syllabus|Per Curiam)\b[^\n]{0,20}\n((?:[^\n]{3,120}\n){1,5}?)\s*(?:on )?(?:certiorari|appeals?|petition|writ|error|nos?\.|argued|original)\b", re.I)
 DECIDED = re.compile(r"\bDecided\s+([A-Z][a-z]+ \d{1,2}, \d{4})")
 
@@ -817,6 +830,8 @@ def _finish_pdf(reply: Reply, meta: dict, blocks: list[Block], quick: bool = Fal
         page.warn("partial", "This PDF is scanned images with no text layer, so it could not be read.")
     if len(words(page.title)) < 2 or re.fullmatch(r"(?:in the )?(?:united states |u\.s\. )?(?:supreme |district |circuit )?court\b.{0,60}", page.title, re.I) or re.search(r"\.(?:pdf|docx?|wpd|indd)$|^microsoft word|^(?:corel|untitled|document)\b.{0,20}$", page.title, re.I):  # a file name is not a title
         page.title = clip(_case_name(first) or " ".join([b.text for b in blocks if b.kind == "text"][:6]), 160) or page.title
+    if not find_date(page.title) and not re.search(r"\b(?:19|20)\d\d\b", page.title) and (cover := next((x for b in blocks[1:4] if b.kind != "table" for x in b.text.split("\n")[:4] if COVER.fullmatch(x.strip())), "")):
+        page.title = clip(f"{page.title} ({cover.strip()})", 180)  # which year's: "ACL 2026", "Annual Report 2025"
     reported = re.search(r"\bUSREPORTS\b|\bbound volume\b", f"{reply.url} {page.title}", re.I) and REPORTED.search(first)
     if reported:  # a volume of the Supreme Court's own reports
         page.title = clip(f"{squash(reported[1]).rstrip('.')} | Supreme Court of the United States", 160)
@@ -1123,14 +1138,16 @@ def _when(text: str, events: tuple[str, ...], subject: list[str]) -> tuple[float
                 if years:
                     named = re.findall(r"\b[A-Z][\w'’]+", s[max(0, m.start() - 60): m.start()])
                     others = sum(not set(words(w)) <= set(subject) and find_date(f"{w} 1, 2000") is None for w in named)  # "Harvard's Lawrence Scientific School is founded" is about the school
-                    best = max(best, (0.8 + 0.3 * (coverage(subject, words(s)) >= 0.6) - 0.2 * min(others, 3), min(years)[1]))
+                    plain = not re.search(r"\.\s", s[min(m.end(), m.start() + min(years)[0]): max(m.start(), m.start() + min(years)[0])])  # "launched on 25 August 2003" reads better than "launched on Aug. 25, 2003"
+                    best = max(best, (0.8 + 0.3 * (coverage(subject, words(s)) >= 0.6) + 0.1 * plain - 0.2 * min(others, 3), min(years)[1]))
     return best
 
 
-def states(page: Page, query: str) -> bool | None:
+def states(page: Page, query: str, who: str = "") -> bool | None:
     """Does the page say what a question about a year, a namesake or a maker wants to know? None if the question is about something else."""
     if BIRTH.search(query):
-        return any(BORN.search(s.content) for s in page.slices[:8])
+        about_them = not who or names_person(who, page.title.split(" - ")[0])
+        return any(BORN.search(x) and (about_them or names_person(who, x)) for s in page.slices[:12 if about_them else 40] for x in s.content.split("\n"))
     tied, events = ties(query), _events(query)
     if not tied and not events:
         return None
@@ -1143,7 +1160,7 @@ def states(page: Page, query: str) -> bool | None:
             for x in sentences(text) if tied else []:
                 if not own and coverage(subject, words(f"{s.title} {x}")) < 0.6:
                     continue
-                if tied and si < 12 and len(x) < 600 and any((re.search(t[1], x, re.I) or re.match(rf"(?:{t[2]}) \|", x, re.I)) and re.search(r"[A-Z][\w.'’-]+ (?:[A-Z][\w.'’-]* ?)+", x) for t in tied):
+                if tied and si < 12 and len(x) < 600 and (not who or names_person(who, x)) and any((re.search(t[1], x, re.I) or re.match(rf"(?:{t[2]}) \|", x, re.I)) and re.search(r"[A-Z][\w.'’-]+ (?:[A-Z][\w.'’-]* ?)+", x) for t in tied):
                     return True
     return False
 
@@ -1197,7 +1214,7 @@ def _units(s: Slice) -> tuple[str, list[str]]:
     return head, out + [cur] if cur else out
 
 
-def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0) -> Slice | None:
+def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0, who: str = "") -> Slice | None:
     """One slice holding the passages that together answer the question, wherever on the page they are."""
     small = (sum(s.tokens for s in page.slices) < 900 or len(page.slices) < 3) and max((s.tokens for s in page.slices), default=0) <= ENOUGH + 40
     if small and (len(page.slices) < 2 or CASE.search(query) or not (_events(query) or ties(query) or BIRTH.search(query))):
@@ -1224,9 +1241,10 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
     argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", asked, re.I))
     counting, dating = bool(WANTS_COUNT.search(asked)), bool(WANTS_DATE.search(asked))
     birth = bool(BIRTH.search(asked)) and any(BORN.search(p[3]) for p in pool if p[0] < 8)
+    year = str(born(page) or "") if birth else ""  # their own, not their father's
     events = set() if birth or argued else _events(asked)
     tied = [] if birth or argued else ties(asked)  # "who designed it", "what it is named after": one sentence near the top says so
-    subject = _subject(asked)
+    subject, theirs = _subject(asked), bool(who) and names_person(who, page.title.split(" - ")[0])
     told = {(p[1], p[0]): _when(p[3], events, subject) for p in pool} if events else {}
     first = min((y for v, y in told.values() if v > 0.1), default=0) if set(events) & set(BEGINS) and coverage(subject, words(page.title)) >= 0.5 else -1  # nothing of it is older than its founding
     money = bool(want & set(words("price pricing cost charge fee bill billing")))
@@ -1250,9 +1268,10 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         if events and (said := told[ui, si])[0] > 0:
             x += (1.8 * said[0] + 1.0 * (said[1] == first)) * (1 - 0.3 * si / len(page.slices))  # the year of just that: "dedicated on October 28, 1886"
         if birth and si < 8 and BORN.search(text):  # who it is and when they were born, not everything they did
-            x += 2.5 * (1 - 0.08 * si)
+            x += (2.5 if (not who or theirs or names_person(who, text)) and year in text else 0.8) * (1 - 0.08 * si)
         if tied and si < 10 and any(re.search(t[1], text, re.I) or re.search(rf"^(?:{t[2]}) \|", text, re.I | re.M) for t in tied):
-            x += 1.5 * (1 - 0.08 * si)
+            told_who = bool(who) and names_person(who, text)  # "designed by John A. Roebling", rather than "his son, the chief engineer"
+            x += (0.8 if who and not told_who else 1.5 + 1.3 * told_who + 0.4 * (told_who and " | " not in text)) * (1 - 0.08 * si)
         if newest and page.slices[si].kind == "table":  # such tables start with the newest
             x *= 1 - 0.3 * ui / (len(docs) or 1)
         if counting and own > 0.2:  # a number standing right next to the thing being counted
