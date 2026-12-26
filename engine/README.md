@@ -32,7 +32,7 @@ Every call is recorded in `logs/trace.jsonl`, except accounts, which are never w
 | Blocker | What the engine does | Where |
 |---|---|---|
 | 1. Whole page comes back | Splits pages into slices of about 400 tokens; long tables offer only the matching rows | `page.py` |
-| 2. Link doesn't back the claim | Slices keep the source's exact sentences, never a paraphrase; for a court ruling, the court's own copy comes first and opens at the deciding sentence | `page.py` |
+| 2. Link doesn't back the claim | Slices keep the source's exact sentences, never a paraphrase; a cited court case is looked up by its citation, comes from official or established law libraries, and opens at the deciding sentence | `page.py`, `cases.py` |
 | 3. Pages can give orders | Removes hidden text and text addressed to AI agents; keeps attacks an article is quoting; labels visitor-written text | `guard.py` |
 | 4. Locked pages look empty | Reports a sign-in screen as blocked, with no content, so "0 replies" cannot pass as a fact; signs in with the supplied test account, which is only ever sent to its own site | `fetch.py` |
 | 5. Old pages win | Reads page dates and "superseded" notices, and follows them to the current page | `find.py` |
