@@ -14,9 +14,11 @@ No language model runs inside the engine. The rules are plain code, so replies a
 
 Needs [uv](https://docs.astral.sh/uv/) and Google Chrome (for pages built with JavaScript).
 
-    cp .env.example .env          # add one search key
+    cp .env.example .env          # add at least one search key; Exa and Tavily together work best
     uv run server.py --port 8787
     uv run pytest -q              # tests
+
+A second key for a service goes in the same name with `_2` at the end (`TAVILY_API_KEY_2`). It takes over when the first one is used up.
 
 ## Benchmark
 
@@ -31,34 +33,41 @@ Every call is recorded in `logs/trace.jsonl`, except accounts, which are never w
 
 | Blocker | What the engine does | Where |
 |---|---|---|
-| 1. Whole page comes back | Splits pages into slices of about 400 tokens; long tables offer only the matching rows | `page.py` |
-| 2. Link doesn't back the claim | Slices keep the source's exact sentences, never a paraphrase; a cited court case, a company's annual report or a product's release notes is opened at the original publisher, not at a page that repeats it | `page.py`, `cases.py`, `filings.py`, `releases.py` |
+| 1. Whole page comes back | Splits pages into slices of about 400 tokens and puts the few passages that answer the question first; long tables offer only the matching rows; two or three results instead of ten | `page.py`, `rows.py` |
+| 2. Link doesn't back the claim | Slices keep the source's exact sentences, never a paraphrase. A court case, annual report, standard, law, internet registry or release is opened at its original publisher, not at a page that repeats it | `cases.py`, `filings.py`, `standards.py`, `registries.py`, `releases.py` |
 | 3. Pages can give orders | Removes hidden text and text addressed to AI agents; keeps attacks an article is quoting or explaining; labels visitor-written text | `guard.py` |
 | 4. Locked pages look empty | Reports a sign-in screen as blocked, with no content, so "0 replies" cannot pass as a fact; signs in with the supplied test account, which is only ever sent to its own site | `fetch.py` |
-| 5. Old pages win | Reads page dates and "superseded" notices, and follows them to the current page; for "the newest" it finds the newest edition or version, and the one before it, as of today or the day asked about | `find.py`, `editions.py`, `releases.py` |
+| 5. Old pages win | Reads page dates and "superseded" notices, and follows them to the current page. For "the newest" it finds the newest edition or version as of today or the day asked about, then the maker's own announcement, whose date is the one that counts | `find.py`, `editions.py`, `releases.py`, `versions.py` |
 | 6. Spam looks like an answer | Marks down lists, affiliate pages and copied text; marks up first-hand tests, and leaves paid lists out when a real test was asked for and found | `find.py` |
 | 7. Charts and tables get lost | Keeps merged headers; reads SVG and script charts; splits two-column PDFs; offers just the rows of a financial statement that were asked for, with their dates and units | `charts.py`, `page.py`, `ledger.py` |
 | 8. Slow road | Plain request first; Chrome only when a page needs it; a page looked at again is read again and the reply says what changed; lost name lookups are repeated at once | `engine.py`, `names.py` |
-| 9. Same results for everyone | Searches and ranks with the role's own words | `find.py` |
-| 10. Many pages | Follows amendments, notices and sources one hop, reads paged threads, and lists related links | `find.py`, `engine.py` |
+| 9. Same results for everyone | Knows what each job needs from a product's maker, and opens the page of the maker's own manual that has it: prices for finance, limits for engineering, isolation and encryption for security | `jobs.py`, `contents.py` |
+| 10. Many pages | Follows amendments, notices and sources one hop, reads paged threads, and works out who or what a question only describes ("the architect who designed the Louvre Pyramid") | `find.py`, `people.py`, `laureates.py`, `reference.py` |
 
-**Slow pages are never dropped.** `/find` waits for every page it started until about 16 seconds, so the answer still arrives inside the 20-second limit, and the download goes on after that. A very large PDF, such as a 51 MB book of proceedings, is read in parts, without its pictures (`large.py`).
+**Slow pages are never dropped.** `/find` waits for every page it started until about 16 seconds, so the answer still arrives inside the 20-second limit, and the download goes on after that. A very large PDF, such as a 51 MB book of proceedings, is read in parts, without its pictures (`large.py`). A page that would keep a reader busy for more than a minute is stopped, so that one odd page cannot hold up the others.
 
-## Practice results
+## Results
 
-The first 8 practice cases all pass (26 December 2026). Each run scored:
+On the practice cases of the benchmark (26 December 2026):
 
-| Run | Solved | What changed before it |
+| Cases | First run on them | Best run so far |
 |---|---|---|
-| 1 | 2 of 8 | First version |
-| 2 | 5 of 8 | Best passages first, roles used in search, stale pages flagged |
-| 3 | 7 of 8 | Locked pages reported as blocked, paid lists dropped |
-| 4 | 7 of 8 | Court rulings named, dated and opened at the deciding sentence |
-| 5 | 8 of 8 | The 8th case, the court citation (A2-05): rulings now come from official archives and law libraries |
+| 8 | 2 of 8 (run 1) | 8 of 8 (run 5) |
+| 40 | 21 of 40 (run 6) | 39 of 40 (run 9) |
+| 55 | 42 of 55 (run 10) | 54 of 55 (runs 12, 13, 15 and 16) |
 
-12 more practice cases have been added since then, 20 in all. The engine returns the right facts for all of them in local tests. No practice run has confirmed the 12 new ones yet.
+The one case still missed asks for AWS Lambda through the eyes of three roles. Between runs 15 and 16 the median reply of a solved case fell from 1,266 to 1,013 tokens, and no case was lost.
 
-It was also tried on questions the benchmark does not list, to check that it did not just learn the practice cases: 50 annual-report figures, 14 court rulings, and about 100 questions on limits, amounts, statistics, releases and general knowledge.
+Practice cases can be learned by heart, so every change is also scored on questions of our own that the benchmark does not list. Half of them are sealed: we only ever look at their total. After run 16 we wrote new ones, and they were much harder for the engine than the practice cases:
+
+| Our own questions | Version of run 16 | Now |
+|---|---|---|
+| 67 on people, places, courts, prizes and manuals | 45 | 58 |
+| 54 on the newest release as of a day | 26 | 43 |
+| 137 older ones, 48 of them on roles | 126 | 126 |
+| Of the new ones, only the 60 sealed | 36 | 48 |
+
+A question counts as solved when the first piece of one of the first results, from a source we accept, holds the expected facts. The scores move by one or two between runs, because live searches do.
 
 ## Known limits
 
