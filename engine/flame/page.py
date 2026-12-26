@@ -1238,6 +1238,7 @@ VAGUE = set(words("fiscal financial calendar each same first last this that next
 DATELINE = re.compile(r"^(?:[^\n|]{0,70}?[\s,|–—-])?(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day,? )?(?:\d{1,2} [A-Z][a-z]{2,8}\.?,? \d{4}|[A-Z][a-z]{2,8}\.? \d{1,2},? \d{4}|\d{4}-\d\d-\d\d)$", re.M)
 CONCLUDES = re.compile(r"\b(?:as a result|therefore|in short|in summary|overall|in total|(?:is|are) now)\b", re.I)
 EXAMPLE = re.compile(r"\bexamples?\b", re.I)
+SUM_DONE = re.compile(r"\d[^\n=]{0,80}= ?[$€£]?\d|\d\S*(?: [\w-]+)? ?[*×] ?[$€£]?\d")  # "3 million requests – 1 million free requests = 2 million": a sum done for one case, not the rule
 MONEY = re.compile(r"[$€£₹¥]\s?\d|\b\d[\d,.]*\s?(?:USD|EUR|GBP|INR|dollars|euros)\b")
 
 
@@ -1495,6 +1496,8 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
             x += 0.9
         if also and _sample(text):
             x *= 0.35
+        if also and SUM_DONE.search(text):
+            x *= 0.5
         if dating and own > 0.2 and find_date(text):
             x += 0.25 + 0.3 * any(find_date(m[0]) for m in IS_DATED.finditer(text)) + 0.2 * (si < 3 and bool(find_date(text[:160])))
         if looks_back and si < 4 and ANNOUNCES.search(text) and titled & set(words(text)):  # "We are happy to announce the release of Duck 5.2"
@@ -1562,10 +1565,11 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         known = coverage(q, words(re.sub(r"[-_/.]+", " ", f"{page.title} {page.url}"))) == 1
         named = bm25(q, docs) if known else [0] * len(docs)
         most_named = max(named, default=0) or 1
+        worked = [bool(EXAMPLE.search(page.slices[p[0]].title) or SUM_DONE.search(p[3])) for p in pool]
         for fact, head in zip(need.facts, need.heads):
             has = [i for i in left if fact.search(flat[i]) and not page.slices[pool[i][0]].ugc]
             if has and not any(fact.search(flat[i]) for i in picked):
-                i = max(has, key=lambda i: score[i] - 0.45 * named[i] / most_named + 0.25 * len(fact.findall(flat[i])[:4]) + 0.6 * bool(head.search(leaves[pool[i][0]])))
+                i = max(has, key=lambda i: (score[i] + 0.25 * len(fact.findall(flat[i])[:4])) * (0.4 if worked[i] else 1) - 0.45 * named[i] / most_named + 0.6 * bool(head.search(leaves[pool[i][0]])))
                 if spent + pool[i][4] <= budget:
                     picked.append(i)
                     must.add(i)

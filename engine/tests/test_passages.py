@@ -5,7 +5,7 @@ from flame.engine import Engine
 from flame.fetch import Reply
 from flame.find import Hit, _address, _dedupe, _role
 from flame.guard import scrub
-from flame.page import Page, Slice, moved_to, parse_html
+from flame.page import SUM_DONE, Page, Slice, moved_to, parse_html
 from flame.rows import named_rows
 
 FILLER = "The harbour was busy that week and many boats came in with news from the other side of the lake. "
@@ -199,3 +199,10 @@ def test_the_section_with_the_very_name_asked_for_goes_out():
         ("Lake.MAX_DUCKS", "The Lake.MAX_DUCKS property is the largest number of ducks on a lake. " + _talk(5, "warden")), ("Try it", "```\nconst a = Lake.MAX_DUCKS + 1;\n```"),
         ("Value", "9007199 ducks."), ("Description", "Lake.MAX_DUCKS is how many ducks can be told apart. " + _talk(6, "keeper")), ("Examples > Return value of MAX_DUCKS", "Lake.MAX_DUCKS; " + _talk(6, "envoy"))])
     assert "9007199 ducks" in _sent(page, "Duck Lake.MAX_DUCKS value")
+
+
+def test_a_sum_done_for_one_case_is_told_from_the_rule():
+    for done in ("3 million trips – 1 million free tier trips = 2 million trips", "2M * $0.2/M = $0.40", "2,000 × $0.0457 = $91.40", "Billable trips | 2,000,000 - 1M free tier = 1,000,000"):
+        assert SUM_DONE.search(done), done
+    for rule in ("The free tier includes one million trips and 400,000 boat-hours per month.", "128 MB to 10,240 MB, in 1-MB increments", "10 GB – 50 GB per month", "--memory=512Mi", "2 million trips free per month"):
+        assert not SUM_DONE.search(rule), rule
