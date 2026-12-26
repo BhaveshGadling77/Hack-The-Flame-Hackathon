@@ -1,19 +1,24 @@
 """Turn a fetched page into clean, addressable slices."""
 import csv
+import html
 import io
 import json
 import math
 import re
+import warnings
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urljoin, urlsplit
 
-from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag
+from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag, XMLParsedAsHTMLWarning
 
-from . import charts
+from . import charts, ledger
+from .cases import CASE, names_case, trusted
 from .fetch import Reply
+from .ligatures import lost_letters, restore
 from .guard import WEAK, is_attack, scrub, sentences, strip_invisible
 from .text import age_days, bm25, clip, coverage, est_tokens, find_date, past_date, slug, squash, words
 
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 MAX_SLICE = 420  # tokens
 INLINE = 220  # a table up to this size is also shown inside its section
 UGC_NOTE = "[Written by site visitors, not by the site owner]"
@@ -68,6 +73,7 @@ class Page:
     ads: int = 0
     rendered: bool = False
     quick: bool = False  # a fast read of a long PDF, not good enough to quote from
+    filing: bool = False  # a company report full of financial tables
 
     def warn(self, code: str, detail: str):
         if not any(w["code"] == code and (code != "other" or w["detail"] == clip(detail, 300)) for w in self.warnings):
@@ -93,6 +99,7 @@ class Block:
     title: str = ""
     alert: bool = False
     href: str | None = None
+    filing: bool = False  # a table from a financial statement, already tidied
 
 
 # ---------------------------------------------------------------- hidden text
@@ -234,7 +241,9 @@ class Walker:
             if re.fullmatch(r"h[1-6]", name):
                 self.flush(**kw)
                 text = squash(c.get_text(" "))
-                if text:
+                if len(text) > 240:  # a paragraph set in heading type, such as the list of lawyers above a ruling
+                    self.blocks.append(Block(text, **{**kw, "ugc": is_ugc}))
+                elif text:
                     self.blocks.append(Block(text, int(name[1]), "heading", is_ugc, title=c.get("id") or ""))
             elif name == "table":
                 self.flush(**kw)
@@ -299,10 +308,29 @@ class Walker:
             title = squash(cap.get_text(" ")) if cap else (c.get("aria-label") or (text.split("\n")[0] if c.find("title") else ""))
             self.blocks.append(Block(text, kind="chart", ugc=ugc, title=clip(title, 100)))
 
+    def cell(self, cell, ugc) -> str:
+        sub = Walker(self.page, self.base)
+        sub.walk(cell, ugc)
+        sub.flush()
+        return squash("; ".join(b.text for b in sub.blocks)).replace("|", "/")
+
     def table(self, t, ugc):
         rows = [r for r in t.find_all("tr") if r.find_parent("table") is t]
-        if t.find("table") or not rows or (not t.find("th") and max(len(r.find_all("td", recursive=False)) for r in rows) < 2):
+        holds = [r for r in rows if r.find("table")]
+        if holds and len(rows) >= 8 and len(holds) <= len(rows) * 0.15:  # a footnote set as a small table inside a real one
+            rows = [r for r in rows if r not in holds]
+        elif holds:
             return self.walk(t, ugc)
+        if not rows or (not t.find("th") and max(len(r.find_all("td", recursive=False)) for r in rows) < 2):
+            return self.walk(t, ugc)
+        if not t.find("th"):
+            cells = [[(self.cell(c, ugc), _span(c, "colspan")) for c in r.find_all("td", recursive=False)] for r in rows]
+            if ledger.looks_split(cells):
+                if text := ledger.tidy(cells):
+                    self.blocks.append(Block(text, kind="table", ugc=ugc, title=t.get("aria-label") or "", level=1, filing=True))
+                else:
+                    self.blocks += [Block(" ".join(x for x, _ in r if x), ugc=ugc) for r in cells if any(x for x, _ in r)]
+                return
         grid, heads, pending = [], 0, {}
         for r in rows:
             line, col = [], 0
@@ -314,10 +342,7 @@ class Walker:
                     col += 1
                 if cell is None:
                     break
-                sub = Walker(self.page, self.base)
-                sub.walk(cell, ugc)
-                sub.flush()
-                text = squash("; ".join(b.text for b in sub.blocks)).replace("|", "/")
+                text = self.cell(cell, ugc)
                 for _ in range(_span(cell, "colspan")):
                     if _span(cell, "rowspan") > 1:
                         pending[col] = [text, _span(cell, "rowspan") - 1]
@@ -452,13 +477,16 @@ def _assemble(blocks: list[Block], page: Page):
             if b.kind == "text" and b.text in captions:
                 continue  # already the title of its chart or table
             if b.kind in ("table", "chart"):
+                if b.filing and not b.title:
+                    start = max((j + 1 for j in range(i) if group[j].kind != "text"), default=0)
+                    b.title = clip(ledger.caption([x.text for x in group[start:i]]), 200)
                 note = group[i + 1].text if i + 1 < len(group) and re.match(r"[*†‡^]|note", group[i + 1].text, re.I) else ""
                 name = b.title or (title if len(title) < 90 else "")
                 if b.kind == "chart" and name and not b.text.startswith(name):
                     body = f"{name}\n{b.text}"
                 else:
                     body = (f"{name}\n" if name else "") + b.text
-                pending.append((b.kind, name, body + (f"\n{note}" if note else ""), ugc))
+                pending.append((b.kind, name, body + (f"\n{note}" if note else ""), ugc, b.filing))
                 around = sum(est_tokens(x.text) for x in group if x.kind == "text" and x.text not in captions)
                 inline = around > 25 and est_tokens(b.text) <= INLINE  # the text explains the numbers, so keep them together
                 prose.append(Block(b.text if inline else f"[{b.kind}: {b.title or 'see separate slice'}]"))
@@ -472,8 +500,8 @@ def _assemble(blocks: list[Block], page: Page):
                     head = clip(part[0], 70)
                 add("section", head, "\n".join(([title] if title and title != page.title else []) + part), ugc)
         for item in pending:
-            add(*item)
-            if item[0] == "table" and not ugc and (note := _row_notes(item[2])):
+            add(*item[:4])
+            if item[0] == "table" and not ugc and not item[4] and not any(b.filing for b in blocks[:400]) and (note := _row_notes(item[2])):
                 page.warn("other", note)
 
 
@@ -501,22 +529,44 @@ def _row_notes(table: str) -> str:
     return clip("Rows here affect each other. " + " ".join(notes[:4]), 300) if notes else ""
 
 
+STATEMENT_PAGE = re.compile(r"\bsec\.gov/Archives/.*/R\d+\.htm$")
+
+
+def short_caption(title: str) -> str:
+    """A ruling can list dozens of parties. The first on each side names the case: "The AUTHORS GUILD v. GOOGLE, INC."."""
+    one, v, two = title.partition(" v. ")
+    if not v or len(title) < 110:
+        return title
+    first = lambda side: re.match(r"[^,;]*(?:,? (?:Inc|Corp|Co|Ltd|LLC|L\.L\.C|LLP|L\.P|N\.A)\b\.?)*", side, re.I)[0].strip(" ,;")
+    return f"{first(one)} v. {first(two)}"
+
+
+def registrant(raw: str) -> str:
+    """The company's name as newer filings tag it. On the page itself it may be a picture."""
+    m = re.search(r'name="dei:EntityRegistrantName"[^>]*>(.{2,300}?)</ix:nonNumeric>', raw, re.S)
+    return clip(squash(html.unescape(re.sub(r"<[^>]+>", " ", m[1]))), 90) if m else ""
+
+
 def parse_html(reply: Reply, css: str = "") -> Page:
     page = Page(reply.url, status=reply.status, rendered=reply.rendered)
     raw = reply.text()
+    if raw[:200].lstrip().startswith("<DOCUMENT>") and "<TEXT>" in raw[:3000]:  # the envelope around older SEC files
+        raw = raw.split("<TEXT>", 1)[1]
     soup = BeautifulSoup(raw, "lxml")
     title = soup.title.get_text(" ") if soup.title else ""
     h1 = soup.find("h1") or (soup.find(["h2", "h3", "h4"]) if not title else None)
     for el in soup.select("a.page-label, .star-pagination"):  # printed page numbers inside sentences ("water*857mark") would spoil a quote
         el.decompose()
-    page.title = clip(scrub(squash(title) or (squash(h1.get_text(" ")) if h1 else ""), False, "")[0], 160)
+    page.title = clip(short_caption(scrub(squash(title) or (squash(h1.get_text(" ")) if h1 else ""), False, "")[0]), 160)
     base = soup.find("base", href=True)
     base_url = urljoin(reply.url, base["href"]) if base else reply.url
     page.date = _page_date(soup)
     body = soup.body or soup
-    if not page.date and re.search(r"\bv\. ", page.title):  # a ruling: "Decided: August 5, 2008"
+    if re.search(r"\bv\. ", page.title) and (not page.date or trusted(reply.url)):  # a ruling: "Decided: August 5, 2008"
         opening = "\n".join(x.strip() for x in body.get_text("\n")[:12000].split("\n") if x.strip())
-        page.date = next((d for m in STAMPED.finditer(opening) if (d := past_date(m[1]))), None)
+        page.date = next((d for m in STAMPED.finditer(opening) if (d := past_date(m[1]))), None) or page.date
+    if marked := soup.select_one(".decisiondate"):
+        page.date = find_date(marked.get_text(" ")) or page.date
     scripts = len(body.find_all("script")) + len(soup.select("head script[src]"))
     noscript = " ".join(n.get_text(" ") for n in soup.find_all("noscript"))
     shell = [d for d in soup.select("#root,#app,#__next,[data-reactroot],[aria-busy=true],[data-src],[data-endpoint]") if len(squash(d.get_text())) < 40]
@@ -596,6 +646,14 @@ def parse_html(reply: Reply, css: str = "") -> Page:
 
     visible = "\n".join(b.text for b in blocks)
     size = len(squash(visible))
+    page.filing = sum(b.filing for b in blocks) >= 5
+    if STATEMENT_PAGE.search(page.url):  # one statement of a filing, on a page of its own
+        page.filing, grid = True, next((b for b in blocks if b.kind == "table"), None)
+        if grid:
+            name, bar, rest = grid.text.partition(" | ")
+            page.title, grid.text = page.title or clip(name, 160), bar.lstrip() + rest if len(name) > 12 else grid.text
+    if page.filing and (named := ledger.cover("\n".join(b.text for b in blocks[:60]), registrant(raw))):
+        page.title = clip(named[0], 160)
     _assemble(blocks, page)
     lock = LOCKED.search(visible)
     if (has_password and size < 900) or (lock and size < 700) or reply.status == 401 or (
@@ -625,10 +683,11 @@ def parse_pdf(reply: Reply, quick: bool = False) -> Page:
     import pdfplumber
     import pypdfium2
     fast = pypdfium2.PdfDocument(reply.body)
+    fix = restore if lost_letters(" ".join(fast[n].get_textpage().get_text_bounded() for n in range(min(len(fast), 8)))) else str
     if quick or len(fast) > 40:  # layout analysis is slow, so only short documents get it
         return _finish_pdf(reply, fast.get_metadata_dict(), [
             Block(t, n, k) for n in range(min(len(fast), 60 if quick else 1500))
-            for k, t in [("heading", f"Page {n + 1}"), *(("text", x) for x in _paragraphs(SPLIT_WORD.sub("", fast[n].get_textpage().get_text_bounded().replace("\r", ""))))]], quick)
+            for k, t in [("heading", f"Page {n + 1}"), *(("text", x) for x in _paragraphs(fix(SPLIT_WORD.sub("", fast[n].get_textpage().get_text_bounded().replace("\r", "")))))]], quick)
     blocks = []
     with pdfplumber.open(io.BytesIO(reply.body)) as pdf:
         meta = pdf.metadata or {}
@@ -640,7 +699,7 @@ def parse_pdf(reply: Reply, quick: bool = False) -> Page:
             text = "\n".join(filter(None, (c.extract_text(x_tolerance=1.5) for c in _columns(rest))))
             blocks.append(Block(f"Page {n}", 2, "heading"))
             if text:
-                text = re.sub(r"(\w)-\n(?=[a-z])", r"\1", SPLIT_WORD.sub("", text))
+                text = fix(re.sub(r"(\w)-\n(?=[a-z])", r"\1", SPLIT_WORD.sub("", text)))
                 blocks += [Block(x) for x in _paragraphs(text)]
             for t in tables:
                 rows = [[squash(c or "").replace("|", "/") for c in r] for r in t.extract()]
@@ -667,7 +726,7 @@ def _case_name(first: str) -> str:
     if not name and at is not None:
         above = []
         for x in reversed(left[court + 1:at]):
-            if re.match(r"_{3,}|-{3,}|nos?\.? |for the\b", x, re.I):
+            if re.match(r"_{3,}|-{3,}|nos?\.? |for the\b", x, re.I) or x and not re.search(r"[A-Za-z]{2}", x):  # a rule, or a docket number
                 break
             if x and not PARTY_ROLE.match(x):
                 above.append(x)
@@ -682,6 +741,10 @@ def _case_name(first: str) -> str:
     return f"{name} | {where}"
 
 
+REPORTED = re.compile(r"\n(?:Syllabus|Per Curiam)\b[^\n]{0,20}\n((?:[^\n]{3,120}\n){1,5}?)\s*(?:on )?(?:certiorari|appeals?|petition|writ|error|nos?\.|argued|original)\b", re.I)
+DECIDED = re.compile(r"\bDecided\s+([A-Z][a-z]+ \d{1,2}, \d{4})")
+
+
 def _finish_pdf(reply: Reply, meta: dict, blocks: list[Block], quick: bool = False) -> Page:
     page = Page(reply.url, status=reply.status, title=clip(str(meta.get("Title") or ""), 160), quick=quick)
     for b in blocks:
@@ -693,10 +756,13 @@ def _finish_pdf(reply: Reply, meta: dict, blocks: list[Block], quick: bool = Fal
     first = "\n".join(b.text for b in blocks[1:second])[:4000]
     if not any(b.kind != "heading" for b in blocks):
         page.warn("partial", "This PDF is scanned images with no text layer, so it could not be read.")
-    if len(words(page.title)) < 2 or re.search(r"\.(?:pdf|docx?|wpd|indd)$|^microsoft word|^(?:corel|untitled|document)\b.{0,20}$", page.title, re.I):  # a file name is not a title
+    if len(words(page.title)) < 2 or re.fullmatch(r"(?:in the )?(?:united states |u\.s\. )?(?:supreme |district |circuit )?court\b.{0,60}", page.title, re.I) or re.search(r"\.(?:pdf|docx?|wpd|indd)$|^microsoft word|^(?:corel|untitled|document)\b.{0,20}$", page.title, re.I):  # a file name is not a title
         page.title = clip(_case_name(first) or " ".join([b.text for b in blocks if b.kind == "text"][:6]), 160) or page.title
+    reported = re.search(r"\bUSREPORTS\b|\bbound volume\b", f"{reply.url} {page.title}", re.I) and REPORTED.search(first)
+    if reported:  # a volume of the Supreme Court's own reports
+        page.title = clip(f"{squash(reported[1]).rstrip('.')} | Supreme Court of the United States", 160)
     head = " ".join(b.text for b in blocks[:4])[:1500]
-    stamped = next((d for m in STAMPED.finditer(first) if (d := past_date(m[1]))), None)  # "Filed: 5 August" beats the day the file was made
+    stamped = (find_date(m[1]) if reported and (m := DECIDED.search(first)) else None) or next((d for m in STAMPED.finditer(first) if (d := past_date(m[1]))), None)  # "Filed: 5 August" beats the day the file was made
     page.date = stamped or past_date(head) or page.date
     if OUTDATED.search(head):
         page.outdated = True
@@ -828,6 +894,15 @@ def focused_rows(s: Slice, query: str) -> Slice | None:
     return Slice(name, "table", f"{clip(s.title, 80)} (matching rows only)", _rows(lines, head, pick), s.ugc)
 
 
+def item_rows(page: Page, query: str) -> Slice | None:
+    """In a company report: the statement rows the question names, with the statement's title, units and column dates."""
+    if not page.filing:
+        return None
+    tables = [s for s in page.slices if s.kind == "table"]
+    found = ledger.line_items([(s.title, s.content) for s in tables], query, "" if STATEMENT_PAGE.search(page.url) else page.title.split(" 10-")[0])
+    return get_slice(page, "+".join(f"{tables[n].id.split('-')[0]}.rows.{','.join(map(str, rows))}" for n, rows in found)) if found else None
+
+
 def _rows(lines, head, pick) -> str:
     rows = lines[head + 1:]
     return "\n".join(lines[: head + 1] + [rows[i] for i in pick if i < len(rows)])
@@ -839,13 +914,20 @@ def get_slice(page: Page, slice_id: str) -> Slice | None:
             return s
     if PICK.fullmatch(slice_id):
         return _picked(page, slice_id)
+    if "+" in slice_id:  # rows from more than one statement
+        parts = [get_slice(page, x) for x in slice_id.split("+")]
+        if not all(parts):
+            return None
+        body = [parts[0].content] + [p.content.removeprefix(f"From: {page.title}\n") for p in parts[1:]]
+        return Slice(slice_id, "table", clip(" + ".join(p.title for p in parts), 160), "\n\n".join(body), any(p.ugc for p in parts))
     if m := ROWS.match(slice_id):
         s = next((s for s in page.slices if s.id.split("-")[0] == m[1]), None)
         if s:
             lines = s.content.split("\n")
             head = next((i for i, x in enumerate(lines) if " | " in x), 0)
             pick = [int(x) for x in m[2].split(",") if x.isdigit()]
-            return Slice(slice_id, "table", s.title, _rows(lines, head, pick), s.ugc)
+            source = f"From: {page.title}\n" if page.filing and page.title and not s.content.startswith(page.title) else ""  # figures must say whose they are
+            return Slice(slice_id, "table", s.title, source + _rows(lines, head, pick), s.ugc)
     # The page may have shifted since /inspect: the same heading is still the right section.
     tail = slice_id.partition("-")[2]
     same = [s for s in page.slices if tail and s.id[0] == slice_id[0] and s.id.partition("-")[2] == tail]
@@ -904,6 +986,9 @@ def thread_note(page: Page) -> str:
 HOLDS = re.compile(r"\bwe (?:\w+ )?(?:hold|conclude)\b|\bwe (?:affirm|reverse|vacate)\b", re.I)
 UNIT = 85  # tokens
 QUANTITY = re.compile(r"\b\d[\d,.]*\s?(?:%|percent|hours?|days?|weeks?|months?|minutes?|seconds?|ms|[KMGT]i?B|kg|km|tonnes?|million|billion)(?!\w)", re.I)
+WANTS_COUNT = re.compile(r"\bhow many\b|\b(?:number|count|total) of\b|\baccepted papers?\b|\bpapers? accepted\b|\bsubmissions?\b", re.I)
+COUNTED = re.compile(r"(?<![\w.,-])\d[\d,]*(?:\.\d+)?\s+((?:[A-Za-z][\w-]*\s+){0,2}[A-Za-z][\w-]*)")
+TOTALS = re.compile(r"\b(?:in total|overall|altogether|a total of|total(?:l?ed|s)?)\b", re.I)
 CONCLUDES = re.compile(r"\b(?:as a result|therefore|in short|in summary|overall|in total|(?:is|are) now)\b", re.I)
 EXAMPLE = re.compile(r"\bexamples?\b", re.I)
 MONEY = re.compile(r"[$€£₹¥]\s?\d|\b\d[\d,.]*\s?(?:USD|EUR|GBP|INR|dollars|euros)\b")
@@ -913,6 +998,19 @@ def _repeated(page: Page, s: Slice) -> bool:
     """A table that its own section already shows."""
     rows = s.content.split("\n")[1:]
     return s.kind == "table" and len(rows) > 1 and any(t.kind == "section" and all(r in t.content for r in rows) for t in page.slices)
+
+
+def _pieces(line: str) -> list[str]:
+    """Sentences. One that never seems to end (a list of names, a table of contents) is cut at commas or spaces."""
+    out = []
+    for x in sentences(line):
+        while est_tokens(x) > 3 * UNIT:
+            cut = max((x.rfind(sep, UNIT * 4, UNIT * 10) + len(sep) for sep in ("; ", ", ")), default=0)
+            cut = cut if cut > UNIT * 4 else x.rfind(" ", UNIT * 4, UNIT * 10) + 1 or UNIT * 10
+            out.append(x[:cut].rstrip())
+            x = x[cut:]
+        out.append(x)
+    return out
 
 
 def _units(s: Slice) -> tuple[str, list[str]]:
@@ -929,7 +1027,7 @@ def _units(s: Slice) -> tuple[str, list[str]]:
         joint = "\n"
         if s.kind != "table":
             columns = "" if " | " not in line else columns or line
-        for part in (sentences(line) if est_tokens(line) > UNIT and s.kind != "table" else [line]):
+        for part in (_pieces(line) if est_tokens(line) > UNIT and s.kind != "table" else [line]):
             if cur and est_tokens(cur) + est_tokens(part) > UNIT:
                 out.append(cur.removesuffix(f"\n{columns}") if columns else cur)
                 cur = f"{columns}\n{part}" if columns and part != columns else part  # rows make no sense without their column names
@@ -946,7 +1044,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
     budget = budget or (620 if also else 540)  # a job usually needs more than one fact
     floor = 0.33 if also else 0.4
     asked = query
-    if (case := re.search(r"([A-Z][\w'-]+) vs?\.? ([A-Z][\w'-]+)", query)) and all(n.lower() in page.title.lower() for n in case.groups()):
+    if (case := CASE.search(query)) and names_case(page.title, case):
         # Inside the judgment itself the parties are named on every page, so only the legal question tells passages apart.
         topic = re.sub(r"\([^)]*\d{4}\)|\b\d+ [A-Z][\w. ]{1,14}? \d+\b", " ", query.replace(case[0], " "))
         query = topic if len(set(words(topic))) >= 3 else query
@@ -961,6 +1059,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         return None
     ruling = bool(re.search(r"\w vs?\.? [A-Z]", asked))
     argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", asked, re.I))
+    counting = bool(WANTS_COUNT.search(asked))
     money = bool(want & set(words("price pricing cost charge fee bill billing")))
     rarity = {t: math.log(1 + len(docs) / (1 + sum(t in d for d in map(set, docs)))) for t in want}
 
@@ -974,14 +1073,24 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         x = 0.65 * own + 0.35 * section[si] + 0.3 * len(names[si] & want) / (len(names[si]) or 1)
         x += 0.45 * (argued and own > 0.35 and bool(FINDING.search(text))) + 0.4 * (money and own > 0 and bool(MONEY.search(text)))
         x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
+        if counting and own > 0.2:  # a number standing right next to the thing being counted
+            near = max((len(want & set(words(m[1]))) for m in COUNTED.finditer(text)), default=0)
+            x += 0.3 * min(near, 2) + 0.35 * (near > 0 and bool(TOTALS.search(text)))
         x *= (1 - 0.2 * si / len(page.slices)) * (0.6 if EXAMPLE.search(page.slices[si].title) else 1) * (0.5 if page.slices[si].ugc else 1)
         score.append(x)
     ruling = ruling and any(HOLDS.search(p[3]) and s > 0.35 * max(score) for s, p in zip(score, pool))
+    picked, seen, spent, left = [], set(), 0, set(range(len(pool)))
     if ruling:
-        # In a judgment one sentence decides. Give that one and what surrounds it, not every court it discusses.
+        # In a judgment, give the sentence closest to the claim and the court's own holding, not every court it discusses.
+        pairs = set(zip(q, q[1:]))
+        near = [a + 1.2 * len(pairs & set(zip(d, d[1:]))) / (len(pairs) or 1) for a, d in zip(both(docs), docs)]
+        first = max(range(len(pool)), key=near.__getitem__)
         score = [s + 0.8 * bool(HOLDS.search(p[3])) for s, p in zip(score, pool)]
-        budget, floor = 300, 0.5
-    picked, seen, spent, left = [], set(), 0, {i for i, p in enumerate(pool) if not ruling or HOLDS.search(p[3])}
+        budget, floor, left = 340, 0.5, {i for i, p in enumerate(pool) if HOLDS.search(p[3])}
+        holding = set(docs[max(left, key=score.__getitem__)])
+        if sum(rarity[t] for t in want & set(docs[first]) - holding) > 0.15 * sum(rarity[t] for t in want & set().union(*docs)):  # it says something the holding does not
+            picked, seen, spent = [first], want & set(docs[first]), pool[first][4]
+            left.discard(first)
     most = max(sum(rarity[t] for t in want & set(d)) for d in docs) or 1
 
     def gain(i):
