@@ -532,6 +532,16 @@ def _row_notes(table: str) -> str:
 STATEMENT_PAGE = re.compile(r"\bsec\.gov/Archives/.*/R\d+\.htm$")
 
 
+MORE = re.compile(r"\s*(?:load|show|view|see)\s+(?:\d+\s+)?(?:more|all|older|earlier|remaining)\b\W*(?:\d+\s+)?((?:repl(?:y|ies)|comments?|reviews?|answers?|posts?|results?|rows?|messages?|items?|entries)\b)?", re.I)
+MEDIA = {"img", "script", "iframe", "video", "audio", "source", "picture", "link", "a", "button", "embed", "object", "input", "style", "svg"}
+
+
+def _unfilled(d) -> bool:
+    """A box that scripts still have to fill. Pictures and adverts that load late are not a reason to start a browser."""
+    late = re.search(r"\.(?:png|jpe?g|gif|webp|avif|svg|mp4|webm)\b|^data:|lazy|\bbg\b|image|video|youtube|vimeo|\bads?\b", " ".join([*d.get("class", []), str(d.get("data-src") or "")]), re.I)
+    return d.name not in MEDIA and not late and len(squash(d.get_text())) < 40
+
+
 def short_caption(title: str) -> str:
     """A ruling can list dozens of parties. The first on each side names the case: "The AUTHORS GUILD v. GOOGLE, INC."."""
     one, v, two = title.partition(" v. ")
@@ -569,8 +579,8 @@ def parse_html(reply: Reply, css: str = "") -> Page:
         page.date = find_date(marked.get_text(" ")) or page.date
     scripts = len(body.find_all("script")) + len(soup.select("head script[src]"))
     noscript = " ".join(n.get_text(" ") for n in soup.find_all("noscript"))
-    shell = [d for d in soup.select("#root,#app,#__next,[data-reactroot],[aria-busy=true],[data-src],[data-endpoint]") if len(squash(d.get_text())) < 40]
-    more = any(re.match(r"\s*(?:load|show|view|see)\s+(?:\d+\s+)?(?:more|all|older|earlier|remaining)\b", b.get_text(" "), re.I) for b in soup.find_all("button"))
+    shell = [d for d in soup.select("#root,#app,#__next,[data-reactroot],[aria-busy=true],[data-src],[data-endpoint]") if _unfilled(d)]
+    more = [m[1] or "" for b in soup.find_all("button") if (m := MORE.match(b.get_text(" ")))]
 
     if not reply.rendered:
         for el in soup.find_all(attrs={"data-ff-css": True}):
@@ -669,7 +679,7 @@ def parse_html(reply: Reply, css: str = "") -> Page:
         page.warn("not_found", "The page says this address does not exist.")
         page.status = 404
     if not reply.rendered and scripts and not (reply.status in (404, 410)):
-        page.needs_js = bool(size < 250 or shell or more or re.search(r"enable javascript|requires javascript|javascript is (?:required|disabled)", noscript + visible[:600], re.I)
+        page.needs_js = bool(size < 250 or shell or any(more) or (more and size < 3000) or re.search(r"enable javascript|requires javascript|javascript is (?:required|disabled)", noscript + visible[:600], re.I)
                              or re.search(r"^\W*loading\b.{0,40}$", visible, re.I | re.M) or (canvases and not script_charts))
     return page
 

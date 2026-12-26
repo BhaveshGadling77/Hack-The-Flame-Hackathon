@@ -4,12 +4,13 @@ import hashlib
 import ipaddress
 import os
 import re
-import socket
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
+
+from .names import Backend, Names
 
 UA = "Mozilla/5.0 (compatible; FlameEngine/0.1; search engine for agents)"
 MAX_BYTES = 30_000_000
@@ -81,8 +82,11 @@ class Fetcher:
             limits=httpx.Limits(max_connections=60, max_keepalive_connections=30),
             headers={"User-Agent": UA, "Accept-Language": "en;q=0.9,*;q=0.5",
                      "Accept": "text/html,application/xhtml+xml,application/pdf,application/json;q=0.9,*/*;q=0.8"})
+        self.names = Names()
+        pool = getattr(self.http._transport, "_pool", None)
+        if hasattr(pool, "_network_backend"):
+            pool._network_backend = Backend(pool._network_backend, self.names)
         self.sessions: dict[str, Session] = {}
-        self._safe: dict[str, bool] = {}
         self._pw = self._browser = None
         self._browser_lock = asyncio.Lock()
         self._render_slots = asyncio.Semaphore(4)
@@ -107,14 +111,11 @@ class Fetcher:
             raise Blocked("Only http and https addresses can be opened.")
         if self.allow_local:
             return
-        name = parts.hostname
-        if name not in self._safe:
-            try:
-                infos = await asyncio.get_running_loop().getaddrinfo(name, None, type=socket.SOCK_STREAM)
-            except socket.gaierror:
-                raise httpx.ConnectError(f"No such host: {name}")
-            self._safe[name] = all(ipaddress.ip_address(i[4][0].split("%")[0]).is_global for i in infos)
-        if not self._safe[name]:
+        try:
+            addresses = await self.names.find(parts.hostname)
+        except (OSError, UnicodeError):
+            raise httpx.ConnectError(f"No such host: {parts.hostname}")
+        if not all(ipaddress.ip_address(a).is_global for a in addresses):
             raise Blocked("That address is on a private network.")
 
     async def request(self, method: str, url: str, session: Session | None = None, data=None, timeout=None) -> Reply:

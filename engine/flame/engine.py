@@ -18,10 +18,12 @@ from .text import clip, coverage, words
 
 CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|unusual traffic|captcha", re.I)
 MAX_OUTLINE = 24
+SAME_MOMENT = 1.5  # seconds
 # Official documents that never change once published. They are kept on disk, so a slow archive is only waited for once.
 PERMANENT = re.compile(r"^https://(?:www\.)?(?:sec\.gov/Archives/|govinfo\.gov/content/pkg/|static\.case\.law/|aclanthology\.org/[^?]+\.pdf$)")
 SHELF = Path(__file__).parent.parent / "logs" / "documents"
 WORKERS = max(2, min(6, (os.cpu_count() or 4) // 2))
+PASSING = re.compile(r"\b\d+ (?:seconds?|minutes?|hours?|days?) ago\b|\b(?:just now|visitors? online|page views?|generated (?:at|in|on)|server time)\b", re.I)  # different on every visit
 SIGNED = re.compile(r"\b(?:signed|logged) in\b|\b(?:sign|log) ?(?:in|out)\b", re.I)
 
 
@@ -45,6 +47,7 @@ class Engine:
         self.kept: dict[tuple, tuple[float, Reply]] = {}  # large downloads of the last few minutes
         self.seen: dict[tuple, list[str]] = {}
         self.css: dict[str, str] = {}
+        self.given: dict[tuple, float] = {}  # when /inspect or /open last handed out this page
         self.asked: dict[tuple, list[str]] = {}  # (url, query) -> what the role that was given this result cares about
         # Reading a page is pure computation. In other processes it can't stall the requests that arrive meanwhile.
         self.workers = ProcessPoolExecutor(WORKERS, initializer=_follow_parent)
@@ -63,6 +66,17 @@ class Engine:
             return await asyncio.get_running_loop().run_in_executor(self.workers, parse, reply, css, quick)
         return await asyncio.to_thread(parse, reply, css)
 
+    def _recheck(self, account, url: str, part: str) -> bool:
+        """Is somebody coming back to a page they were given before? Then they want it as it is now, not our copy.
+        Calls that arrive together belong to one question and may share a copy."""
+        url = urldefrag(url.strip())[0]
+        session = self.fetcher.session(account, url)
+        key, now = (url, session.key if session and session.allows(url) else "", part), time.monotonic()
+        before, self.given[key] = self.given.get(key), now
+        while len(self.given) > 3000:
+            del self.given[next(iter(self.given))]
+        return before is not None and now - before > SAME_MOMENT and not PERMANENT.match(url)
+
     async def load(self, url: str, account: dict | None = None, max_age: float = 30, render: bool = True, full: bool = False) -> Page:
         url = urldefrag(url.strip())[0]
         session = self.fetcher.session(account, url)
@@ -74,10 +88,10 @@ class Engine:
         task = self.loading.get(key)
         if task is None:
             base = None
-            if full:  # /find usually read this page a moment ago, so build on that
+            if full and max_age > SAME_MOMENT:  # /find usually read this page a moment ago, so build on that
                 hits = [h for r in (True, False) if (h := self.pages.get((*key[:2], r, False))) and time.monotonic() - h[0] <= 60]
                 base = next((p for _, p in hits if not p.quick and not p.locked and (p.rendered or not p.needs_js)), None)
-            task = self.loading[key] = asyncio.create_task(self._load(url, session, render, full, base))
+            task = self.loading[key] = asyncio.create_task(self._load(url, session, render, full, base, max_age <= SAME_MOMENT))
             task.add_done_callback(lambda t: (self.loading.pop(key, None), t.cancelled() or t.exception()))
         page = await asyncio.shield(task)  # a caller that gives up still leaves the page cached for its retry
         self.pages[key] = (time.monotonic(), page)
@@ -86,8 +100,8 @@ class Engine:
                 del self.pages[k]
         return page
 
-    async def _load(self, url, session, render, full, base=None) -> Page:
-        page = replace(base, slices=list(base.slices), warnings=list(base.warnings), links=list(base.links)) if base else await self._read(url, session, render, not full)
+    async def _load(self, url, session, render, full, base=None, again=False) -> Page:
+        page = replace(base, slices=list(base.slices), warnings=list(base.warnings), links=list(base.links)) if base else await self._read(url, session, render, not full, again)
         if page.locked and session and session.allows(url) and await self.fetcher.login(session):
             page = await self._read(url, session, render, not full, again=True)
         if full:
@@ -204,19 +218,31 @@ class Engine:
             page.warn("partial", f"This continues over more pages. The next one is {nxt}")
 
     def _note_changes(self, url, page: Page):
-        lines = [x for x in page.text.split("\n") if x.strip() and not SIGNED.search(x)]
+        """Somebody who watches a page wants to hear what is different, so say which lines changed."""
+        lines = [x for x in page.text.split("\n") if x.strip() and not SIGNED.search(x) and not PASSING.search(x)]
         before = self.seen.get(url)
         self.seen[url] = lines
-        if before and before != lines:
-            old, new = set(before), set(lines)
-            added, gone = [x for x in lines if x not in old], [x for x in before if x not in new]
-            page.warn("other", "Changed since this engine last read it. "
-                      + (f"Now: {clip(added[0], 110)} " if added else "") + (f"Before: {clip(gone[0], 110)}" if gone else ""))
+        if not before or before == lines:
+            return
+        old, new = set(before), set(lines)
+        added, gone = [x for x in lines if x not in old], [x for x in before if x not in new]
+        added.sort(key=lambda x: not re.search(r"\d", x))  # a new number or date matters most
+        said = []
+        for x in added[:2]:  # its old version is the removed line that shares the most words
+            was = max(gone, key=lambda g: coverage(words(x), words(g)), default="")
+            if was and coverage(words(x), words(was)) >= 0.4:
+                gone.remove(was)
+                said.append(f'"{clip(was, 90)}" is now "{clip(x, 90)}"')
+            else:
+                said.append(f'new: "{clip(x, 110)}"')
+        said += [f'gone: "{clip(x, 90)}"' for x in gone[:1]] if len(said) < 2 else []
+        if said:
+            page.warn("other", "Changed since this engine last read it: " + "; ".join(said) + ".")
 
     # ------------------------------------------------------------ endpoints
 
     async def inspect(self, url: str, query: str, account=None) -> dict:
-        page = await self.load(url, account, full=True)
+        page = await self.load(url, account, max_age=SAME_MOMENT if self._recheck(account, url, "") else 30, full=True)
         if page.status in (404, 410) and not any(w["code"] == "not_found" for w in page.warnings):
             page.warn("not_found", "The page says this address does not exist.")
         also = self.asked.get((page.url, query)) or self.asked.get((urldefrag(url.strip())[0], query)) or []
@@ -241,7 +267,7 @@ class Engine:
                 "warnings": warnings}
 
     async def open(self, url: str, slice_id: str, account=None) -> dict:
-        page = await self.load(url, account, max_age=180, full=True)
+        page = await self.load(url, account, max_age=SAME_MOMENT if self._recheck(account, url, slice_id) else 180, full=True)
         s = related_links(page, "") if slice_id == "links" else rest_of(page, []) if slice_id == "contents" else get_slice(page, slice_id)
         if s is None:
             if page.locked:
