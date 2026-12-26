@@ -12,6 +12,8 @@ def number(text: str) -> float | None:
 
 
 def fmt(v) -> str:
+    if v is None:
+        return ""
     if isinstance(v, dict):
         v = v.get("value", v.get("y", v))
     if isinstance(v, (list, tuple)):
@@ -169,28 +171,277 @@ def _legend(svg, texts, marks) -> dict[str, str]:
     return {f: names.get(f, f) for f in marks}
 
 
+# ---------------------------------------------------------------- charts that a script draws
+
+class _Js:
+    """Reads the literals in a script: {labels: ['Jan', "Feb"], data: [1, 2]}. Functions and calls are stepped over, names are looked up."""
+    WORD = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
+    NUMBER = re.compile(r"[-+]?(?:\d[\d_]*\.?\d*(?:[eE][-+]?\d+)?|\.\d+)")
+    GAP = re.compile(r"(?:\s+|//[^\n]*|/\*.*?\*/)*", re.S)
+
+    def __init__(self, code: str):
+        self.code, self.names, self.depth = code, {}, 0
+
+    def skip(self, i: int) -> int:
+        return self.GAP.match(self.code, i).end()
+
+    def value(self, i: int):
+        """(the value that starts here, where it ends). Raises ValueError when it is not a literal."""
+        code, i = self.code, self.skip(i)
+        c = code[i: i + 1]
+        if c in "\"'`" and c:
+            j, out = i + 1, []
+            while j < len(code) and code[j] != c:
+                if code[j] == "\\" and j + 1 < len(code):
+                    e = code[j + 1]
+                    if e == "u" and re.match(r"[0-9a-fA-F]{4}", code[j + 2: j + 6]):
+                        out.append(chr(int(code[j + 2: j + 6], 16)))
+                        j += 6
+                        continue
+                    out.append({"n": "\n", "t": "\t"}.get(e, e))
+                    j += 2
+                    continue
+                out.append(code[j])
+                j += 1
+            return "".join(out), j + 1
+        if c in "[{" and c:
+            self.depth += 1
+            if self.depth > 40:
+                raise ValueError("too deep")
+            try:
+                return self.items(i) if c == "[" else self.fields(i)
+            finally:
+                self.depth -= 1
+        if m := self.NUMBER.match(code, i):
+            x = float(m[0].replace("_", ""))
+            return (int(x) if x == int(x) and "e" not in m[0].lower() and "." not in m[0] else x), m.end()
+        if m := self.WORD.match(code, i):
+            word, j = m[0], m.end()
+            if word in ("true", "false", "null", "undefined", "NaN"):
+                return {"true": True, "false": False}.get(word), j
+            if word == "new":
+                k = self.skip(j)
+                if (d := re.compile(r"Date\(\s*([\"'])([^\"']+)\1\s*\)").match(code, k)):
+                    return d[2], d.end()
+                if (d := re.compile(r"Date\(\s*(\d{4})\s*,\s*(\d{1,2})(?:\s*,\s*(\d{1,2}))?[^)]*\)").match(code, k)):
+                    return f"{d[1]}-{int(d[2]) + 1:02d}" + (f"-{int(d[3]):02d}" if d[3] else ""), d.end()
+            if word in self.names and code[self.skip(j): self.skip(j) + 1] not in ("(", ".", "["):
+                return self.names[word], j
+        raise ValueError("not a literal")
+
+    def past(self, i: int) -> int:
+        """Steps over anything up to the next comma or closing bracket on this level."""
+        deep, code = 0, self.code
+        while i < len(code):
+            c = code[i]
+            if c in "\"'`":
+                i += 1
+                while i < len(code) and code[i] != c:
+                    i += 2 if code[i] == "\\" else 1
+            elif c in "([{":
+                deep += 1
+            elif c in ")]}":
+                if not deep:
+                    return i
+                deep -= 1
+            elif c == "," and not deep:
+                return i
+            i += 1
+        raise ValueError("no end")
+
+    def one(self, i: int):
+        """A value with nothing but a comma or bracket after it, or None for an expression."""
+        try:
+            v, j = self.value(i)
+            j = self.skip(j)
+            if self.code[j: j + 1] in (",", "]", "}", ")"):
+                return v, j
+        except ValueError:
+            pass
+        return None, self.past(i)
+
+    def items(self, i: int):
+        out, i = [], self.skip(i + 1)
+        while self.code[i: i + 1] != "]":
+            if self.code[i: i + 3] == "...":
+                v, i = self.one(i + 3)
+                out += v if isinstance(v, list) else []
+            else:
+                v, i = self.one(i)
+                out.append(v)
+            i = self.skip(i)
+            if self.code[i: i + 1] == ",":
+                i = self.skip(i + 1)
+            elif self.code[i: i + 1] != "]":
+                raise ValueError("list")
+        return out, i + 1
+
+    def fields(self, i: int):
+        out, i = {}, self.skip(i + 1)
+        while self.code[i: i + 1] != "}":
+            if self.code[i: i + 1] in "\"'`":
+                key, i = self.value(i)
+            elif m := re.compile(r"[\w$]+").match(self.code, i):
+                key, i = m[0], m.end()
+            else:
+                key, i = "", self.past(i)
+            i = self.skip(i)
+            if self.code[i: i + 1] == ":":
+                out[key], i = self.one(i + 1)
+            elif self.code[i: i + 1] in (",", "}") and key in self.names:  # {labels, data}
+                out[key] = self.names[key]
+            else:
+                i = self.past(i)
+            i = self.skip(i)
+            if self.code[i: i + 1] == ",":
+                i = self.skip(i + 1)
+            elif self.code[i: i + 1] != "}":
+                raise ValueError("object")
+        return out, i + 1
+
+
+_GIVEN = re.compile(r"(?:\b(?:const|let|var)\s+|[,;\n{]\s*|\bwindow\.)([A-Za-z_$][\w$]*)\s*=(?!=)\s*(?=[\[{\"'\d-])")
+_DRAWS = re.compile(r"\bnew\s+(?:Chart|ApexCharts|Highcharts\.Chart|Chartist\.\w+|frappe\.Chart|Morris\.\w+|google\.visualization\.\w+)\s*\(|\b(?:Highcharts\.(?:chart|stockChart)|Plotly\.(?:newPlot|plot|react)|vegaEmbed|c3\.generate|bb\.generate|Morris\.(?:Bar|Line|Donut|Area)|\w+\.setOption|"
+                    r"(?:google\.visualization\.)?arrayToDataTable|\w+\.addRows|Recharts|\$\([^)]*\)\.highcharts)\s*\(")
+CHART_BOX = re.compile(r"chart|graph|plot|viz|vis\b|diagram", re.I)
+
+
 def read_scripts(soup) -> list[dict]:
-    """Chart.js-style configs written inline: labels: [...], data: [...]."""
-    found = []
+    """The numbers behind charts that inline scripts draw, whichever library does the drawing."""
+    found, boxes = [], bool(soup.find(["canvas", "svg"]) or soup.find(attrs={"id": CHART_BOX}) or soup.find(attrs={"class": CHART_BOX}))
     for s in soup.find_all("script"):
         code = s.string or ""
-        if "labels" not in code or "data" not in code:
+        kind = (s.get("type") or "").lower()
+        if len(code) > 400_000 or "json" in kind and "ld+json" in kind or not (_DRAWS.search(code) or boxes and re.search(r"\bd3\.|labels|datasets|values|series|\bdata\b", code)):
             continue
-        for m in re.finditer(r"[\"']?labels[\"']?\s*:\s*(\[[^\[\]]*\])", code):
-            tail = code[m.end(): m.end() + 6000].split("labels", 1)[0]
+        js = _Js(code)
+        for m in _GIVEN.finditer(code):
             try:
-                labels = _loads(m[1])
-                series = []
-                for d in re.finditer(r"[\"']?data[\"']?\s*:\s*(\[[^\[\]]*\])", tail):
-                    around = tail[max(0, d.start() - 200): d.end() + 200]
-                    name = re.search(r"[\"']?label[\"']?\s*:\s*([\"'])(.*?)\1", around)
-                    series.append({"name": name[2] if name else "value", "data": _loads(d[1])})
-            except ValueError:
+                js.names[m[1]] = js.value(m.end())[0]
+            except (ValueError, IndexError, RecursionError):
                 continue
-            if series:
-                found.append({"title": "", "labels": labels, "series": series})
-    return found
+        before = len(found)
+        if "json" in kind:
+            try:
+                found += _charts_in(json.loads(code))
+            except ValueError:
+                pass
+            continue
+        for m in _DRAWS.finditer(code):
+            target, given, i = "", [], m.end()
+            try:
+                while js.code[(i := js.skip(i)): i + 1] not in (")", ""):
+                    v, j = js.one(i)
+                    if v is None and (at := re.search(r"[\"'#]+([\w-]+)[\"']", code[i:j])):
+                        target = target or at[1]
+                    elif isinstance(v, str):
+                        target = target or v.lstrip("#")
+                    given.append(v)
+                    i = js.skip(j)
+                    i += code[i: i + 1] == ","
+            except (ValueError, IndexError, RecursionError):
+                pass
+            if not target and (at := re.search(r"getElementById\(\s*[\"']([\w-]+)", code[max(0, m.start() - 400): m.end()])):
+                target = at[1]
+            first = next((g for g in given if isinstance(g, (dict, list))), None)
+            if isinstance(first, list) and "Plotly" in m[0]:
+                layout = next((g for g in given[given.index(first) + 1:] if isinstance(g, dict)), {})
+                first = {"plotly": first, "layout": layout}
+            elif isinstance(first, list) and re.search(r"arrayToDataTable|addRows", m[0]):
+                heads = re.findall(r"addColumn\(\s*[\"']\w+[\"']\s*,\s*[\"']([^\"']+)", code) if "addRows" in m[0] else []
+                first = {"rows": ([heads] if heads else []) + first}
+            for c in _charts_in(first) if first is not None else []:
+                found.append(c | {"target": target})
+        if len(found) == before and boxes:  # a drawing library with the numbers in a variable of their own
+            for name, v in js.names.items():
+                if isinstance(v, list) and len(v) >= 3 and all(isinstance(x, dict) for x in v) and (c := _records(v)):
+                    found.append(c)
+                elif isinstance(v, dict):
+                    found += _charts_in(v)
+    seen, out = set(), []
+    for c in found:
+        key = json.dumps([c["labels"], [x["data"] for x in c["series"]]], default=str)
+        if key not in seen and c["series"] and any(_plain(x) for s in c["series"] for x in s["data"]):
+            seen.add(key)
+            out.append(c)
+    return out[:12]
 
 
-def _loads(js: str) -> list:
-    return json.loads(re.sub(r",\s*\]", "]", re.sub(r"'([^']*)'", lambda m: json.dumps(m[1]), js)))
+def _plain(v) -> bool:
+    v = v.get("value", v.get("y")) if isinstance(v, dict) else v[-1] if isinstance(v, (list, tuple)) and v else v
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _text(v) -> str:
+    return " ".join(map(_text, v)) if isinstance(v, list) else _text(v.get("text") or v.get("content") or "") if isinstance(v, dict) else str(v) if isinstance(v, (str, int, float)) and not isinstance(v, bool) else ""
+
+
+def _records(rows: list) -> dict | None:
+    """[{month: "Jan", rain: 88}, …]: the first field with words names the rows, the numbers are the columns."""
+    keys = [k for k in rows[0] if sum(k in r for r in rows) >= 0.8 * len(rows)]
+    numbers = [k for k in keys if all(_plain(r.get(k)) for r in rows if r.get(k) is not None) and not re.fullmatch(r"id|idx|index|order|sort|width|height|left|top|page|lat|lng|lon|zoom|size|radius", k, re.I)]
+    name = next((k for k in keys if k not in numbers), None) or next((k for k in numbers if re.search(r"year|date|month|day|x$", k, re.I)), None)
+    numbers = [k for k in numbers if k != name]
+    if name is None or not numbers or len(numbers) > 12:
+        return None
+    return {"title": "", "labels": [_text(r.get(name)) for r in rows], "series": [{"name": k, "data": [r.get(k) for r in rows]} for k in numbers]}
+
+
+def _charts_in(o) -> list[dict]:
+    """The labels and series in one chart's settings."""
+    if isinstance(o, list):
+        return [c] if len(o) >= 3 and all(isinstance(x, dict) for x in o) and (c := _records(o)) else []
+    if not isinstance(o, dict):
+        return []
+    title = _text(o.get("title")) or _text(((o.get("options") or {}).get("title") if isinstance(o.get("options"), dict) else "")) or _text((((o.get("options") or {}).get("plugins") or {}).get("title")) if isinstance(o.get("options"), dict) and isinstance(o["options"].get("plugins"), dict) else "")
+    lists = lambda v: isinstance(v, list) and len(v) > 0
+    if lists(o.get("rows")) and all(isinstance(r, list) for r in o["rows"]):  # Google
+        head, body = o["rows"][0], o["rows"][1:]
+        if not body or any(_plain(x) for x in head[1:]):
+            head, body = ["", *[f"value {i}" for i in range(1, len(o["rows"][0]))]], o["rows"]
+        wide = [i for i in range(1, len(head)) if any(_plain(r[i]) for r in body if i < len(r))]
+        return [{"title": title, "labels": [_text(r[0]) for r in body if r], "series": [{"name": _text(head[i]) or "value", "data": [r[i] if i < len(r) else None for r in body if r]} for i in wide]}] if wide else []
+    if lists(o.get("plotly")):
+        out, name = [], _text((o.get("layout") or {}).get("title"))
+        for tr in o["plotly"]:
+            if not isinstance(tr, dict):
+                continue
+            x, y = (tr.get("labels"), tr.get("values")) if tr.get("type") == "pie" else (tr.get("y"), tr.get("x")) if tr.get("orientation") == "h" else (tr.get("x"), tr.get("y"))
+            if lists(x) and lists(y):
+                same = next((c for c in out if c["labels"] == [_text(v) for v in x]), None)
+                line = {"name": _text(tr.get("name")) or "value", "data": y}
+                same["series"].append(line) if same else out.append({"title": name, "labels": [_text(v) for v in x], "series": [line]})
+        return out
+    if isinstance(o.get("data"), dict) and lists(o["data"].get("values")) and all(isinstance(r, dict) for r in o["data"]["values"]):  # Vega
+        c = _records(o["data"]["values"])
+        return [c | {"title": title}] if c else []
+    data = o.get("data") if isinstance(o.get("data"), dict) else o
+    if lists(data.get("datasets")):  # Chart.js
+        sets = [d for d in data["datasets"] if isinstance(d, dict) and lists(d.get("data"))]
+        labels = data.get("labels") if lists(data.get("labels")) else [x.get("x") if isinstance(x, dict) else i + 1 for i, x in enumerate(sets[0]["data"])] if sets else []
+        return [{"title": title, "labels": [_text(x) for x in labels], "series": [{"name": _text(d.get("label")) or "value", "data": d["data"]} for d in sets]}] if sets else []
+    axis = lambda k: next((a for a in (o.get(k) if isinstance(o.get(k), list) else [o.get(k)]) if isinstance(a, dict)), {})
+    labels = next((v for v in (axis("xAxis").get("categories"), axis("xAxis").get("data"), axis("yAxis").get("data"), axis("yAxis").get("categories"), axis("xaxis").get("categories"), data.get("labels"), o.get("labels")) if lists(v)), [])
+    source = o.get("dataset", {}).get("source") if isinstance(o.get("dataset"), dict) else None  # ECharts with its numbers apart
+    if lists(source):
+        return _charts_in({"rows": source, "title": title}) if all(isinstance(r, list) for r in source) else _charts_in(source)
+    if lists(o.get("series")):
+        if all(_plain(v) and not isinstance(v, (dict, list)) for v in o["series"]):  # a pie: its parts are the series
+            return [{"title": title, "labels": [_text(x) for x in labels], "series": [{"name": "value", "data": o["series"]}]}]
+        lines = [s if isinstance(s, dict) else {"data": s} for s in o["series"] if isinstance(s, (dict, list))]
+        lines = [s for s in lines if lists(s.get("data"))]
+        if lines and not labels:
+            first = lines[0]["data"]
+            labels = [x.get("name", x.get("x", x.get("category"))) if isinstance(x, dict) else x[0] if isinstance(x, list) and len(x) > 1 else i + 1 for i, x in enumerate(first)]
+            lines = [s | {"data": [x[1] if isinstance(x, list) and len(x) > 1 else x for x in s["data"]]} for s in lines]
+        return [{"title": title, "labels": [_text(x) for x in labels], "series": [{"name": _text(s.get("name")) or "value", "data": s["data"]} for s in lines]}] if lines else []
+    if lists(data.get("columns")) and all(isinstance(c, list) for c in data["columns"]):  # c3
+        cols = {str(c[0]): c[1:] for c in data["columns"] if c}
+        x = cols.pop(str(data.get("x")), None) or labels
+        return [{"title": title, "labels": [_text(v) for v in x], "series": [{"name": k, "data": v} for k, v in cols.items()]}]
+    if lists(data.get("data")) and all(isinstance(r, dict) for r in data["data"]):  # Morris, AmCharts
+        c = _records(data["data"])
+        return [c | {"title": title}] if c else []
+    if lists(labels) and isinstance(data.get("data"), list) and all(_plain(v) for v in data["data"]):
+        return [{"title": title, "labels": [_text(x) for x in labels], "series": [{"name": _text(data.get("label")) or "value", "data": data["data"]}]}]
+    return []

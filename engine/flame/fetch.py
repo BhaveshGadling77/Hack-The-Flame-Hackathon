@@ -1,5 +1,6 @@
 """Getting pages: a fast HTTP path, logins scoped to one host, and headless Chrome when a page needs it."""
 import asyncio
+import base64
 import hashlib
 import ipaddress
 import os
@@ -70,22 +71,30 @@ class Session:
         self.password = account.get("password") or ""
         self.login_url = account.get("login_url") or ""
         self.scope = netloc(self.login_url) or (netloc(url) if host(url).endswith(TEST_SITES) else "")
-        raw = "\0".join([self.scope, self.username, self.password, account.get("cookie") or ""])
+        raw = "\0".join([self.scope, self.login_url, self.username, self.password, account.get("cookie") or ""])
         self.key = hashlib.sha256(raw.encode()).hexdigest()[:16]
         self.cookies: dict[str, str] = {}
         for part in (account.get("cookie") or "").split(";"):
             name, eq, value = part.strip().partition("=")
             if eq and name.lower() not in ("path", "domain", "expires", "max-age", "samesite"):
                 self.cookies[name] = value
-        self.tried_login = False
+        self.tried: dict[str, bool] = {}  # way of signing in -> did the site let us through its form
+        self.basic = False  # the site wants name and password with every request
+        self.state = None  # what the browser remembers after signing in there
         self.lock = asyncio.Lock()
 
     def allows(self, url: str) -> bool:
         return bool(self.scope) and netloc(url) == self.scope
 
 
+# The least time between two requests, in seconds. The SEC shuts out for ten minutes whoever asks more than ten times a second,
+# and several questions about company reports can arrive at once.
+PACE = {"sec.gov": 0.125 * float(os.environ.get("FLAME_PACE") or 1)}  # FLAME_PACE=3 when three engines run side by side
+
+
 class Fetcher:
     def __init__(self):
+        self._turns: dict[str, float] = {}
         self.allow_local = os.environ.get("FLAME_ALLOW_LOCAL") == "1"
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(18, connect=9), follow_redirects=False,
@@ -128,18 +137,32 @@ class Fetcher:
         if not all(ipaddress.ip_address(a).is_global for a in addresses):
             raise Blocked("That address is on a private network.")
 
+    async def _turn(self, url: str):
+        """Wait until this site may be asked again."""
+        site = ".".join(host(url).split(".")[-2:])
+        if gap := PACE.get(site):
+            now = time.monotonic()
+            self._turns[site] = turn = max(now, self._turns.get(site, 0) + gap)
+            await asyncio.sleep(turn - now)
+
     async def request(self, method: str, url: str, session: Session | None = None, data=None, timeout=None) -> Reply:
         for _ in range(8):
             await self.check(url)
+            await self._turn(url)
             headers = {}
             if session and session.allows(url) and session.cookies:
                 headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in session.cookies.items())
+            if session and session.allows(url) and session.basic:
+                headers["Authorization"] = "Basic " + base64.b64encode(f"{session.username}:{session.password}".encode()).decode()
             async with self.http.stream(method, url, headers=headers, data=data,
                                         timeout=timeout or httpx.USE_CLIENT_DEFAULT) as r:
                 if session and session.allows(url):
                     for name, value in r.cookies.items():
                         session.cookies[name] = value
                 self.http.cookies.clear()
+                if r.status_code == 401 and session and session.allows(url) and not session.basic and session.username and re.match(r"\s*basic\b", r.headers.get("www-authenticate", ""), re.I):
+                    session.basic = True
+                    continue
                 if r.is_redirect and r.headers.get("location"):
                     url = urljoin(url, r.headers["location"])
                     if r.status_code in (301, 302, 303):
@@ -197,6 +220,7 @@ class Fetcher:
 
         async def part(a: int) -> bytes:
             b = min(total, a + step) - 1
+            await self._turn(str(r.url))
             got = await self.http.get(str(r.url), headers=headers | {"Range": f"bytes={a}-{b}"})
             if got.status_code != 206 or len(got.content) != b - a + 1:
                 raise RuntimeError("This site does not send files in parts.")
@@ -213,6 +237,7 @@ class Fetcher:
             for attempt in range(3):
                 try:
                     await self.check(reply.url)
+                    await self._turn(reply.url)
                     got = await self.http.get(reply.url, headers=headers | {"Range": f"bytes={a}-{b - 1}"})
                     if got.status_code == 206 and len(got.content) == b - a:
                         return got.content
@@ -239,32 +264,75 @@ class Fetcher:
             return reply
         return reply
 
-    async def login(self, session: Session) -> bool:
-        """Sign in through the site's own form, once per account."""
+    async def login(self, session: Session, way: str = "form") -> bool:
+        """Sign in through the site's own form, once per account: by sending the form, or in a browser when a script or several steps are involved."""
         async with session.lock:
-            if session.tried_login or not (session.login_url and session.username and session.password):
-                return False
-            session.tried_login = True
-            page = await self.request("GET", session.login_url, session)
-            soup = BeautifulSoup(page.text(), "lxml")
-            secret = soup.select_one("input[type=password]")
-            form = secret.find_parent("form") if secret else None
-            action, fields = page.url, {"username": session.username, "password": session.password}
-            if form is not None:
-                action, fields = urljoin(page.url, form.get("action") or page.url), {}
-                user_done = False
-                for i in form.select("input[name], button[name]"):
-                    kind = (i.get("type") or "text").lower()
-                    if kind == "password":
-                        fields[i["name"]] = session.password
-                    elif kind in ("text", "email", "tel") and not user_done:
-                        fields[i["name"]], user_done = session.username, True
-                    elif kind in ("hidden", "submit") or (kind == "checkbox" and i.has_attr("checked")):
-                        fields[i["name"]] = i.get("value", "")
-            if not session.allows(action):
-                return False
-            reply = await self.request("POST", action, session, data=fields)
-            return reply.status < 400
+            if way not in session.tried:
+                session.tried[way] = False
+                if session.login_url and session.username and session.password:
+                    try:
+                        session.tried[way] = await (self._send_form if way == "form" else self._sign_in_browser)(session)
+                    except Blocked:
+                        raise
+                    except Exception:
+                        pass
+            return session.tried[way]
+
+    async def _send_form(self, session: Session) -> bool:
+        page = await self.request("GET", session.login_url, session)
+        soup = BeautifulSoup(page.text(), "lxml")
+        secret = soup.select_one("input[type=password]")
+        form = secret.find_parent("form") if secret else None
+        if form is None or not (form.get("action") or form.get("method")) or not secret.get("name"):  # a script sends it, or the password is asked for later
+            return False
+        action, fields, user_done = urljoin(page.url, form.get("action") or page.url), {}, False
+        for i in form.select("input[name], button[name]"):
+            kind = (i.get("type") or ("submit" if i.name == "button" else "text")).lower()
+            if kind == "password":
+                fields[i["name"]] = session.password
+            elif kind in ("text", "email", "tel") and not user_done:
+                fields[i["name"]], user_done = session.username, True
+            elif kind in ("hidden", "submit") or (kind == "checkbox" and i.has_attr("checked")):
+                fields[i["name"]] = i.get("value", "")
+        if not session.allows(action):
+            return False
+        reply = await self.request("GET" if (form.get("method") or "").lower() == "get" else "POST", action, session, data=fields)
+        return reply.status < 400
+
+    async def _sign_in_browser(self, session: Session) -> bool:
+        await self.check(session.login_url)
+        async with self._render_slots:
+            context = await (await self.browser()).new_context(user_agent=UA, service_workers="block", accept_downloads=False)
+            try:
+                async def gate(route):  # the name and the password must not leave the site they belong to
+                    allowed = session.allows(route.request.url) or route.request.method == "GET" and session.password not in route.request.url
+                    await (route.continue_() if allowed else route.abort())
+                await context.route("**/*", gate)
+                page = await context.new_page()
+                await page.goto(session.login_url, wait_until="domcontentloaded", timeout=8000)
+                name = page.locator("input[type=email]:visible, input[type=text]:visible, input[type=tel]:visible, input:not([type]):visible").first
+                secret = page.locator("input[type=password]:visible").first
+                await page.locator("input:visible").first.wait_for(timeout=4000)
+                await page.evaluate("()=>document.querySelectorAll('form').forEach(f=>{f.noValidate=true})")
+                if await name.count():
+                    await name.fill(session.username)
+                if not await secret.count():
+                    await name.press("Enter")
+                    await secret.wait_for(timeout=5000)
+                await secret.fill(session.password)
+                before = page.url
+                await secret.press("Enter")
+                for _ in range(30):  # until the form is gone
+                    await page.wait_for_timeout(120)
+                    if page.url != before or not await page.locator("input[type=password]:visible").count():
+                        break
+                await self._settle(page, 2)
+                session.state = await context.storage_state()
+                at = host(session.login_url)
+                session.cookies |= {c["name"]: c["value"] for c in session.state["cookies"] if at == c["domain"].lstrip(".") or at.endswith("." + c["domain"].lstrip("."))}
+                return not await page.locator("input[type=password]:visible").count()
+            finally:
+                await context.close()
 
     async def browser(self):
         async with self._browser_lock:
@@ -280,8 +348,11 @@ class Fetcher:
         site = ".".join(host(url).split(".")[-2:])
         async with self._render_slots:
             begun = time.monotonic()
+            known = session if session and session.allows(url) else None
             context = await (await self.browser()).new_context(
-                user_agent=UA, service_workers="block", accept_downloads=False, viewport={"width": 1280, "height": 1600})
+                user_agent=UA, service_workers="block", accept_downloads=False, viewport={"width": 1280, "height": 1600},
+                storage_state=known.state if known and known.state else None,
+                http_credentials={"username": known.username, "password": known.password, "origin": "{0.scheme}://{0.netloc}".format(urlsplit(url))} if known and known.basic else None)
             try:
                 if session and session.allows(url):
                     parts = urlsplit(url)
@@ -340,7 +411,7 @@ class Fetcher:
 
 
 CLICK_MORE = r"""()=>{
-  const re=/^\s*(load|show|view|see)\s+(\d+\s+)?(more|all|older|earlier|remaining)\b[^.]{0,30}$/i;
+  const re=/^\s*(load|show|view|see)\s+(\d+\s+)?(more|all|older|earlier|remaining)\b(?!\s+(options?|actions?|settings|tools))[^.]{0,30}$/i;
   for(const b of document.querySelectorAll('button,[role=button]')){
     if(b.dataset.ffClicked==='3'||b.disabled||b.type==='submit'&&b.form) continue;
     if(re.test(b.innerText||'')&&b.offsetParent){b.dataset.ffClicked=String(+(b.dataset.ffClicked||0)+1);b.click();return true}

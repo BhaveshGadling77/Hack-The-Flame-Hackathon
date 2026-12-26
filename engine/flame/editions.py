@@ -18,12 +18,79 @@ def years_asked(query: str) -> list[int]:
     return sorted({int(y) for y in re.findall(r"\b((?:19|20)\d\d)\b", query)}, reverse=True)
 
 
+_THE_NEWEST = r"(?:the )?(?:very )?(?:most recent|latest|newest|current|last)(?: (?:one|edition|year|report|survey|release|statement|decision|conference|meeting|issue|award|version))?"
+# "of the edition before the most recent", "of the year before the current one": which one is meant, and nothing about what is asked
+ONE_BACK = re.compile(rf"\b(?:(?:of|from|in|for|by|at) )?(?:the )?(?:edition|year|one)?\s*(?:just |right |immediately )?(?:before|preceding|prior to|previous to) {_THE_NEWEST}\b|"
+                      rf"\b(?:the )?(?:second|2nd)[- ](?:most recent|latest|newest)\b|\bprevious to {_THE_NEWEST}\b", re.I)
+
+
+def looks_back(query: str) -> bool:
+    """Is it about the edition before the newest one?"""
+    return not years_asked(query) and bool(ONE_BACK.search(query) or BEFORE.search(query) and not re.search(r"\bboth\b|\btwo\b", query, re.I))
+
+
 def by_year(query: str) -> list[str]:
     """ "The most recent X" finds old pages that once said so. Asking for this year and last year finds the newest ones."""
-    if not NEWEST.search(query) or years_asked(query):
+    back = looks_back(query)
+    if not (NEWEST.search(query) or back) or years_asked(query):
         return []
-    core, year = re.sub(r"\s+", " ", NEWEST.sub(" ", query)).strip(), date.today().year
-    return [f"{core} {year}", f"{core} {year - 1}"]
+    core, year = re.sub(r"\s+", " ", NEWEST.sub(" ", BEFORE.sub(" ", ONE_BACK.sub(" ", query)) if back else query)).strip(" ,.:;"), date.today().year
+    return [f"{core} {y}" for y in ((year - 1, year - 2, year) if back else (year, year - 1))]
+
+
+TO_COME = re.compile(r"\b(?:will|forecasts?|predict\w*|predictions?|expected|upcoming|previews?|call for (?:papers|submissions|participation)|cfp|save the date|roadmap|what to expect|countdown|when (?:is|will))\b", re.I)
+_MONTH = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+
+
+def edition_of(title: str, url: str) -> int:
+    """The year that a page's title or address gives for the thing it is about, not the day on which it was put up. 0 if it gives none, or a range."""
+    now, name = date.today().year, re.split(r" \| ", title)[0]
+    years = {int(y) for y in re.findall(r"(?<![\d.$€£])((?:19|20)\d\d)(?![\d%]|\.\d)", name)}
+    if len(years) > 1 and re.search(r"(?:19|20)\d\d\s*(?:-|–|—|to|and|through)\s*(?:19|20)\d\d", name):
+        return 0
+    if not years:
+        path = re.sub(rf"/(?:19|20)\d\d/(?:\d{{1,2}}|{_MONTH})(?=/|$)", "/", re.sub(r"^https?://[^/]+", "", url.lower()))  # "/2026/04/" says when, not which
+        years = {int(y) for y in re.findall(r"(?<![\d.])((?:19|20)\d\d)(?![\d.])", path)}
+    return max((y for y in years if y <= now), default=0) if len(years) < 3 else 0
+
+
+def same_series(title: str) -> str:
+    """A title without its numbers and months. The statements of one committee all have the same one."""
+    return " ".join(words(re.sub(rf"\b{_MONTH}\b|\S*\d\S*", " ", title, flags=re.I)))
+
+
+def stages(query: str, pages: list[tuple[str, str, str, bool, float]]) -> dict[int, tuple[float, str]]:
+    """For "the most recent" or "the one before the most recent": how much better or worse each page (address, title, date, vouched for, share of the question it covers) fits, and why."""
+    back = looks_back(query)
+    if not back and not newest_year(query):
+        return {}
+    today, out = date.today().isoformat(), {}
+    year = [0 if TO_COME.search(t) else edition_of(t, u) for u, t, *_ in pages]
+    for only_vouched in (True, False):  # what the publisher itself has counts, before what others put into their titles
+        have = sorted({y for y, (_, _, _, ok, cov) in zip(year, pages) if y and (ok and cov >= 0.45 or not only_vouched and cov >= 0.7)}, reverse=True)
+        if have and have[0] >= date.today().year - 5:
+            newest = have[0]
+            wanted = (have[1] if len(have) > 1 and have[1] >= newest - 4 else newest - 1) if back else newest
+            for i, y in enumerate(year):
+                if y == wanted:
+                    out[i] = (0.9, f"the {y} edition, the one before the newest ({newest})") if back else (0.35, f"the {y} edition, the newest one found")
+                elif y == newest:
+                    out[i] = (-0.3, f"the newest edition ({y}), not the one before it")
+                elif y:
+                    out[i] = (-0.6 if back else -0.35, f"the {y} edition, not the {'one before the newest' if back else 'newest'}")
+            break
+    groups: dict[tuple, list[int]] = {}
+    for i, (u, t, day, ok, _) in enumerate(pages):  # statements and decisions that come out several times a year
+        if ok and day and day <= today and i not in out and len((name := same_series(t)).split()) >= 2:
+            groups.setdefault((re.sub(r"^https?://(?:www\.)?([^/]+).*", r"\1", u), name), []).append(i)
+    for group in groups.values():
+        days = sorted({pages[i][2] for i in group}, reverse=True)
+        if len(days) > 1:
+            for i in group:
+                nth = days.index(pages[i][2])
+                out[i] = (0.6, f"the last one but one, of {days[1]}") if back and nth == 1 else (-0.2, f"the newest one, of {days[0]}") if back and not nth else \
+                    (0.35, f"the newest of its kind, of {days[0]}") if not nth else (-0.35, f"there is a newer one, of {days[0]}")
+    return out
 
 
 ORDINALS = {w: n for n, w in enumerate("first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth".split(), 1)}

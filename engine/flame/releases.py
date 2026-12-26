@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from urllib.parse import quote
 
 from .editions import NEWEST, years_asked
-from .text import MONTHS, STOP, day_said, find_date, next_day, says, squash
+from .text import MONTHS, STOP, day_said, find_date, next_day, says, squash, version_form
 from .web import Hit
 
 INDEX = "https://endoflife.date"
@@ -59,7 +59,7 @@ ITS = re.compile(rf"(?<![\w.]){NAME}\s+(?:v?\d+(?:\.(?:\d+|x))*(?![\w%])|(?:(?:s
 GENERIC = set("linux server framework language platform software database enterprise community edition open source project the on for and".split())
 AFFIXES = re.compile(r"(?:-?(?:lang|js|project|magazine|foundation|blog|db|labs|software|org|dev|hq|community|os|linux|source))?")
 UMBRELLAS = ("gnu.org", "apache.org", "kde.org", "gnome.org", "eclipse.org", "microsoft.com", "google.com", "apple.com", "android.com", "mozilla.org", "oracle.com", "redhat.com", "sourceforge.io", "github.io")
-OWNERS = {"libreoffice": ("documentfoundation.org",), "typescript": ("devblogs.microsoft.com",), "dotnet": ("devblogs.microsoft.com",), "kotlin": ("jetbrains.com",), "chrome": ("chromereleases.googleblog.com",), "java": ("openjdk.org", "java.com"), "jdk": ("openjdk.org", "java.com"), "ubuntu": ("canonical.com",), "android": ("googleblog.com",), "python": ("pythoninsider.blogspot.com",)}
+OWNERS = {"git": ("github.blog", "git-scm.com"), "libreoffice": ("documentfoundation.org",), "typescript": ("devblogs.microsoft.com",), "dotnet": ("devblogs.microsoft.com",), "kotlin": ("jetbrains.com",), "chrome": ("chromereleases.googleblog.com",), "java": ("inside.java", "openjdk.org"), "jdk": ("inside.java", "openjdk.org"), "openjdk": ("inside.java", "openjdk.org"), "ios": ("apple.com",), "ipados": ("apple.com",), "macos": ("apple.com",), "watchos": ("apple.com",), "windows": ("microsoft.com",), "ubuntu": ("canonical.com",), "android": ("googleblog.com",), "python": ("pythoninsider.blogspot.com",)}
 
 
 def _site(url: str) -> str:
@@ -86,13 +86,14 @@ def makers_own(url: str, label: str, sites: set[str]) -> bool:
 def states(page, version: str, day: str) -> bool:
     """Does the page give this version and the day it came out?"""
     text = f"{page.title}\n{page.date or ''}\n{page.text}"
-    return says(text, day) and bool(re.search(rf"(?<![\d.]){re.escape(version)}(?!\d)", text))
+    return says(text, day) and bool(re.search(version_form(version), text))
 
 
 LANGUAGE = re.compile(r"(?<=[a-z])/(?:ar|cs|da|de|es|fa|fi|fr|he|hi|hu|id|it|ja|jp|ko|kr|nl|no|pl|pt|ro|ru|sv|th|tr|uk|vi|zh)(?:-[a-zA-Z]{2,4})?/")
-EARLY = re.compile(r"(?:\b|(?<=\d))(?:alpha|beta|rc|preview|pre-?release|candidate|nightly|milestone|snapshot|upcoming|schedule|roadmap)(?:\b|(?=\d))", re.I)
+EARLY = re.compile(r"(?:\b|(?<=\d))(?:m\d{1,2}|alpha|beta|rc|preview|pre-?release|candidate|nightly|milestone|snapshot|upcoming|schedule|roadmap)(?:\b|(?=\d))", re.I)
 IS_OUT = re.compile(r"\b(?:released?|releasing|available|availability|is (?:finally |now |officially )?here|announc\w+|out now|launch\w*)\b", re.I)
 TO_COME = re.compile(r"\bupcoming\b|\bcoming soon\b|\bwill (?:be|come|ship)\b[^.]{0,40}\b(?:released|available|out)\b|\bnext (?:week|month)\b", re.I)
+SAYS_OUT = re.compile(r"\b(?:releas\w+|announc\w+|introduc\w+|available|availability|launch\w*|is (?:here|out|now)|GA|what'?s[- ]new)\b", re.I)
 LISTING = re.compile(r"/(?:feed|rss|tags?|category|categories|archives?|page)(?:/|$)|\.(?:xml|rss)$", re.I)
 TOLD_AT = re.compile(r"\bannounc|\bblog\b|\brelease[- ](?:notes|post)|\bwhat'?s[- ]new", re.I)
 
@@ -128,6 +129,17 @@ def series_in(text: str) -> list[dict]:
     return [{"name": n, "releaseDate": day, "latest": {}} for n, (day, _) in first.items()]
 
 
+def firsts(line: list[dict], limit: str) -> list[dict]:
+    """The first release of every major version, newest first. Empty where the maker counts otherwise: Kubernetes has been at 1.x since 2015."""
+    first: dict[str, dict] = {}
+    for r in sorted(line, key=lambda r: r["releaseDate"]):
+        if re.match(r"\d", r["name"]):
+            first.setdefault(r["name"].split(".")[0], r)
+    found = sorted(first.values(), key=lambda r: r["releaseDate"], reverse=True)
+    recent = len(found) > 1 and len(found) < len(line) and found[0]["releaseDate"] >= next_day(limit, -5 * 365)
+    return found if recent else []
+
+
 def addresses(product: str, release: dict) -> list[str]:
     """Likely addresses of the notes for the first release of this version, best first."""
     v, day, newest = release["name"], release["releaseDate"], release.get("latest") or {}
@@ -149,6 +161,8 @@ def addresses(product: str, release: dict) -> list[str]:
             out.append(link)
     elif link:
         out.append(link)
+    if repo := re.match(r"https://(?:raw\.githubusercontent|github)\.com/([^/]+/[^/]+)/", link):
+        out += [f"https://github.com/{repo[1]}/releases/tag/{tag}" for tag in (f"v{first}", first)]
     return list(dict.fromkeys(u for u in out if "archive.org" not in u))
 
 
@@ -201,22 +215,30 @@ class Releases:
         text, limit = DATES.sub(" ", query), self.limit(query)
         named = {m[1] for m in re.finditer(r"(?<![\w.$-])v?(\d{1,4}(?:\.\d{1,3}){0,2})(?![\w%]|\.\d|,\d)", text)}
         out = sorted((r for r in releases if r.get("releaseDate") and r["releaseDate"] <= limit), key=lambda r: r["releaseDate"], reverse=True)
+        if (whole := re.search(r"(?<![\w.])v?(\d{1,3})\.x\b", text)) and (just := [r for r in out if r["name"].split(".")[0] == whole[1]]):  # "Duck 3.x" does not mean 4.0
+            out = just
         lts = [r for r in out if r.get("isLts") and (r.get("ltsFrom") or "") <= limit]
         line = lts if LTS.search(query) else out
+        if re.search(r"\bmajor\b", text, re.I) and not named and (majors := firsts(line, limit)):  # "the newest major release" of Grafana is 12.0, although 11.6.2 came after it
+            line = majors
         if picked := [r for r in out if r["name"] in named]:
             if BEFORE.search(query) and len(picked) == 1:  # "the LTS before 5.2"
                 picked += [r for r in line if r["releaseDate"] < picked[0]["releaseDate"]][:1]
             return picked[:3]
         if not (LTS.search(query) or NEWEST.search(query) or re.search(r"\bnewest|latest\b", query, re.I)):
             return []
-        return line[:2][::-1] if BEFORE.search(query) and not BOTH.search(BEFORE.sub(" ", query)) else line[:2]
+        back = bool(BEFORE.search(query) and not BOTH.search(BEFORE.sub(" ", query)))
+        if line is not out and line is not lts and len(line) > back:  # some call every feature release a major one, so that reading comes second
+            other = (lts if LTS.search(query) else out)[int(back)]
+            return [line[back], other if other is not line[back] else line[not back]]
+        return line[:2][::-1] if back else line[:2]
 
     async def _notes(self, product: str, release: dict, policy: str = "") -> tuple[str, bool] | None:
         """The publisher's page about this release that states its date, or failing that, one that at least exists.
         The best address comes first. Once a page states the date, better addresses get a little longer and the others are not waited for."""
         async def read(url):
             page = await self.load(url)
-            return page if page.status == 200 and not page.blank and re.search(rf"(?<![\d.]){re.escape(release['name'])}(?!\d)", f"{page.title}\n{page.text}") else None
+            return page if page.status == 200 and not page.blank and re.search(version_form(release["name"]), f"{page.title}\n{page.text}") else None
         urls = addresses(product, release)[:8] + ([policy] if policy else [])  # some publishers keep one table of all versions
         tasks = [asyncio.ensure_future(read(u)) for u in urls]
         waiting, states, until = set(tasks), {}, None
@@ -245,27 +267,34 @@ class Releases:
         asks += [self.within(s, f"{label} {v} release announcement {day.year}") for s in list(dict.fromkeys(known))[:2]] if self.within else []  # the open web can be all copies and comments
         lists = [x for x in await asyncio.gather(*asks, return_exceptions=True) if isinstance(x, list)]
         hits = [h for n in range(14) for x in lists for h in x[n:n + 1]]
-        number = re.compile(rf"(?<!\d){re.escape(v)}".replace(r"\.", "[-_.]?") + r"(?:[-_.]?0)*(?!\d|[-_.]\d)")  # "1.18" and "elixir-v1-18-0-released", but not "1.18.2"
-        likely = lambda h: 2 * bool(number.search(f"{h.title} {h.url}")) + (h.date in (release["releaseDate"], next_day(release["releaseDate"]))) + says(h.snippet, release["releaseDate"]) - 3 * bool(LISTING.search(h.url))
-        own = sorted((h for h in hits if makers_own(h.url, label, sites)), key=likely, reverse=True)[:7]
-        own = [Hit(u, h.title, h.snippet, h.date, h.rank) for h in own for u in dict.fromkeys((LANGUAGE.sub("/", h.url, count=1), h.url))][:9]  # the same page in English comes first
+        whole = re.sub(r"(?:\.0)+$", "", v)  # 12.0 is announced as "Grafana 12"
+        number = re.compile(rf"(?<!\d){re.escape(whole)}".replace(r"\.", "[-_.]?") + r"(?:[-_.]?0)*(?!\d|[-_.]\d)")  # "1.18" and "elixir-v1-18-0-released", but not "1.18.2"
+        patch = re.compile(rf"(?<!\d){re.escape(v)}".replace(r"\.", "[-_.]?") + r"[-_.]\d{1,2}(?!\d|[-_.]\d)")  # the first one fit for use can be 11.4.2
+        likely = lambda h: 2 * bool(number.search(f"{h.title} {h.url}")) + bool(patch.search(f"{h.title} {h.url}")) + (h.date in (release["releaseDate"], next_day(release["releaseDate"]))) + 2 * says(h.snippet, release["releaseDate"]) - 3 * bool(LISTING.search(h.url)) - 0.5 * h.url.endswith(".md")
+        own = sorted((h for h in hits if makers_own(h.url, label, sites)), key=likely, reverse=True)
+        own = list({re.sub(r"[?#].*|(?:\.md|\.html?|/)$", "", h.url): h for h in reversed(own)}.values())[::-1][:9]
+        own = [Hit(u, h.title, h.snippet, h.date, h.rank) for h in own for u in dict.fromkeys((LANGUAGE.sub("/", h.url, count=1), h.url))][:11]  # the same page in English comes first
         pages = await asyncio.gather(*(self.load(h.url) for h in own), return_exceptions=True)
         good = []
         for i, (h, p) in enumerate(zip(own, pages)):
-            if isinstance(p, BaseException) or p.status != 200 or p.blank or not re.search(rf"(?<![\d.]){re.escape(v)}(?!\d)", f"{p.title}\n{p.text}"):
+            if isinstance(p, BaseException) or p.status != 200 or p.blank or not re.search(version_form(v), f"{p.title}\n{p.text}"):
                 continue
             head = f"{p.title} {h.url}"
             about = bool(number.search(head)) and not EARLY.search(head)
-            said = day_said(f"{p.date or ''}\n{p.text}", release["releaseDate"])
+            said = day_said(f"{p.date or ''}\n{p.stated}\n{p.text}", release["releaseDate"])
+            about = about or bool(said and patch.search(head)) and not EARLY.search(head)
             if not said and about and IS_OUT.search(p.text[:900]) and not TO_COME.search(p.text[:900]):  # its own date, near the one the index has
                 near = [d for d in (p.date, find_date(p.text[:300]), find_date(p.text[:1200])) if d and -40 <= (date.fromisoformat(d) - day).days <= 75]
                 said = near[0] if near else ""
             if said:
-                good.append((1.5 * about - 2 * bool(LISTING.search(h.url)) + 0.5 * bool(TOLD_AT.search(head)) + 0.5 * (said == release["releaseDate"]) + 0.3 * (p.date == said) - 0.1 * i, i, h, p, said))
+                names_it = re.search(rf"\b{re.escape(label.split()[-1])}\W{{1,3}}(?:version |v)?{version_form(v)}", p.title, re.I)  # "Duck 12 is here", rather than "Partners cheer for Duck, now at 12"
+                good.append((1.5 * about - 2 * bool(LISTING.search(h.url)) + 0.5 * bool(TOLD_AT.search(head)) + 0.6 * bool(names_it) + 0.6 * bool(names_it and SAYS_OUT.search(p.title)) + 0.5 * (said == release["releaseDate"]) - min(1, abs((date.fromisoformat(said) - day).days) / 40) + 0.3 * (said in (p.date, *re.findall(r"published (\S{10})", p.stated))) - 0.04 * i, i, h, p, said, about))
+        if __import__("os").environ.get("FLAME_DEBUG"):
+            print("CAND", label, v, release["releaseDate"], *(f"\n     {'dead' if isinstance(p, BaseException) else p.status} {'' if isinstance(p, BaseException) else p.date} {next((f'{g[0]:.1f} said {g[4]}' for g in good if g[1] == i), '-')} | {h.url[:120]}" for i, (h, p) in enumerate(zip(own, pages))), flush=True)
         if not good:
             return None
-        _, _, h, p, said = max(good)
-        return Hit(h.url, p.title, "", said, 0, sure=f"The maker's own word on {label} {v}, first released {said}")
+        _, _, h, p, said, about = max(good)
+        return Hit(h.url, p.title, "", said, 0 if about else 5, sure=f"The maker's own word on {label} {v}, first released {said}")
 
     async def _recorded(self, name: str) -> list[dict]:
         """Every version of a program that Wikidata records."""
@@ -282,7 +311,7 @@ class Releases:
         if not told or not told[0][1] or re.search(r"\bgithub(?:usercontent)?\.com/", told[0][0]):
             try:
                 if h := await asyncio.wait_for(self._announced(label, release, sites), 9):
-                    told.insert(0, (h.url, h.date, h.sure))
+                    told.insert(1 if h.rank and told and told[0][1] else 0, (h.url, h.date, h.sure))  # a page that only mentions the release comes after one about it
             except Exception:
                 pass  # what the known addresses gave has to do
         return told
@@ -302,7 +331,7 @@ class Releases:
                     page = await self.load(url)
                 except Exception:
                     return None
-                return page if page.status == 200 and not page.blank and re.search(rf"(?<![\d.]){re.escape(r['name'])}(?!\d)", f"{page.title}\n{page.text}") else None
+                return page if page.status == 200 and not page.blank and re.search(version_form(r["name"]), f"{page.title}\n{page.text}") else None
             page = await read(r["link"]) if r["link"] else None
             links = [u for u, text in (page.links if page else []) if TOLD_AT.search(f"{text} {u}") and re.search(rf"(?<!\d){number}(?!\d)", u.split("//")[-1])]
             pages = [(u, p) for u, p in zip(dict.fromkeys(links), await asyncio.gather(*map(read, list(dict.fromkeys(links))[:3]))) if p]
@@ -352,7 +381,7 @@ class Releases:
             policy = "" if "archive.org" in policy or policy.endswith(".pdf") else policy
             if ends and policy:
                 return [Hit(policy, f"{label}: supported versions", "", None, 0, sure=f"{label}'s own page on how long each version is supported"), self._table(name, label)]
-            sites = {_site(u) for u in [*(about.get("links") or {}).values(), *((r.get("latest") or {}).get("link") or "" for r in about["releases"][:12])] if u and not re.search(r"archive\.org|wikipedia|endoflife|jsdelivr|github\.com/endoflife", u)}
+            sites = {_site(u) for u in [*(about.get("links") or {}).values(), *((r.get("latest") or {}).get("link") or "" for r in about["releases"][:12])] if u and not re.search(r"archive\.org|wikipedia|endoflife|jsdelivr|githubusercontent|npmjs|pypi\.org|github\.com/endoflife", u)}
             releases = about["releases"]
             if re.search(r"\b(?:minor|feature|point)\b", query, re.I) and all("." not in r["name"] and re.match(r"\d+\.[1-9]", (r.get("latest") or {}).get("name") or "") for r in wanted):
                 try:  # the index has one line for all of 8.x, and the question is about the steps in between
@@ -367,7 +396,9 @@ class Releases:
                     break
                 releases = [r | {"releaseDate": days.get(r["name"], r["releaseDate"])} for r in releases]  # by the maker's word it came out later than the index has it
                 wanted = self.choose(query, releases)
-        except Exception:
+        except Exception as e:
+            if __import__("os").environ.get("FLAME_DEBUG"):
+                __import__("traceback").print_exc()
             return []  # the web search is still running
         wanted = [r | {"releaseDate": days.get(r["name"], r["releaseDate"])} for r in wanted]
         lts = {r["name"] for r in releases if r.get("isLts")}

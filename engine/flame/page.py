@@ -1,4 +1,5 @@
 """Turn a fetched page into clean, addressable slices."""
+import colorsys
 import csv
 import html
 import io
@@ -11,14 +12,14 @@ from urllib.parse import parse_qsl, urldefrag, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag, XMLParsedAsHTMLWarning
 
-from . import charts, ledger, rows
+from . import charts, ledger, rows, grids
 from .jobs import job
 from .people import BIRTH, BORN, born, ties, names_person
 from .cases import CASE, names_case, plain_law, trusted
 from .fetch import Reply
 from .ligatures import lost_letters, restore
 from .guard import AIMED, WEAK, subject, is_attack, scrub, sentences, strip_invisible
-from .text import address_date, age_days, amendment, bm25, clip, coverage, est_tokens, find_date, past_date, roman, says, slug, squash, words
+from .text import address_date, age_days, amendment, bm25, clip, coverage, day_said, est_tokens, find_date, past_date, roman, says, slug, squash, version_form, words
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 MAX_SLICE = 420  # tokens
@@ -28,6 +29,7 @@ SKIP = {"script", "style", "template", "iframe", "object", "head", "title", "inp
 BLOCK = set(
     "address article aside blockquote body center dd details dialog div dl dt fieldset figcaption figure footer form header "
     "hr html li main menu nav ol p pre section summary table tbody td tfoot th thead tr ul".split())
+BOXES = {"div", "section", "ul", "ol", "figure", "main", "article"}
 UGC = re.compile(r"(?:^|[\s_-])(?:comments?|reviews?|repl(?:y|ies)|testimonials?|user-?content|ugc|guestbook)(?:$|[\s_-])", re.I)
 TABBED = re.compile(r"tab|accordion|collaps|panel|faq|expand|toggle|carousel|slide", re.I)
 OUTDATED = re.compile(
@@ -37,14 +39,26 @@ OUTDATED = re.compile(
     r"\b(?:is|are) not (?:updated|revised|kept up to date|maintained)\b(?! (?:in real|live|hourly|daily))|\bmay (?:be out of date|not be (?:current|up to date))\b|"
     r"\b(?:newer|latest|current) (?:version|edition|release|guide|page)\b[^.\n]{0,30}\b(?:available|here|is at|see)\b|^\W*(?:archived|deprecated|superseded|obsolete|outdated)\b", re.I)
 ITSELF = re.compile(r"\bthis (?:\w+ )?(?:page|document|documentation|docs?|version|article|guide|guidance|policy|rule|register|notice|standard|edition|post|content|site)\b|\byou(?: are|'re) (?:viewing|reading)\b", re.I)
-LOCKED = re.compile(
-    r"\b(?:sign|log) ?in (?:to|or (?:register|sign up|join)|required|with)\b|\bplease (?:log|sign) ?in\b|\b(?:must|need to) (?:be )?(?:logged|log|signed|sign) ?in\b|"
-    r"\b(?:members?|subscribers?) only\b|\bsession (?:has )?expired\b|\b(?:login|sign-in|authentication) required\b|\bsubscribe to (?:continue|read|unlock)\b|"
-    r"\b(?:create|register) (?:a free )?(?:an )?account to (?:view|read|see|continue)\b", re.I)
+_SIGN = r"(?:sign|log)(?:ged|ed|ging|ing)? ?in"
+_SEE = r"(?:continue|proceed|keep reading|view|read|see|access|open|unlock|show|reveal|load|get (?:full )?access|reach)"
+# What stands where the content should be. "Log in to reply" and "Sign in to see your points" hold nothing back.
+WALL = re.compile(
+    rf"\b{_SIGN}\b (?:(?:or|and) [\w ]{{1,30}}? )?(?:to|and) {_SEE}\b(?! (?:your|my|with|the \w+ (?:console|app|dashboard|portal))\b)|"
+    rf"\bto (?:continue(?: reading)?|keep reading|read (?:on|more|the (?:rest|full))|(?:view|see|read|access|open) (?:this|the|all|more|it))\b[^.!?\n]{{0,40}}\b(?:{_SIGN}|subscribe|create an? (?:free )?account)\b|"
+    rf"\b(?:please|must|need to|have to|required to) (?:first )?(?:be )?{_SIGN}(?: first| again| below| to your account)?\s*(?:[.!]|$)|^\W*{_SIGN} again\b|\byou(?: are|'re) not {_SIGN}\b|"
+    r"\b(?:for|available to|visible to|open to|limited to|restricted to) (?:\w+[- ]){0,2}(?:members?|subscribers?|customers|employees|staff|users)(?: only)?\s*(?:[.!]|$)|\b(?:members?|subscribers?|registered users?|staff|employees)[- ]only\b(?!-)|"
+    r"\bsession (?:has )?(?:expired|timed out)\b|\b(?:login|sign-in|log-in|authentication|authori[sz]ation) (?:is )?required\b|\b(?:subscribe|join)(?: now)?(?: or [\w ]{1,20}?)? to (?:continue|keep|read|unlock|see (?:this|the|its|all)|view)\b|"
+    r"\b(?:create|register)(?: for)? (?:a |an )?(?:free )?account to (?:view|read|see|continue|access)\b|\breached your (?:\w+ )?limit of (?:free|complimentary)\b|\bthis (?:group|forum|channel|page|account|board|thread|document|space|project|report|article|content) is (?:private|restricted|locked|protected)\b|"
+    rf"\b(?:do not|don't) have (?:permission|access) to (?:view|read|see|open|access|this)\b|\benter (?:the|your|a) password to (?:view|open|continue|read|see)\b|\bcontinue with your \w+ account to\b", re.I)
+# The rest of a sign-in screen: the names of its boxes and buttons, and counts of what it does not show.
+SCREEN = re.compile(
+    rf"^\W*(?:user ?name|user|name|e-?mail(?: address)?|password|remember me|keep me signed in|stay signed in|show password|forgot(?:ten)?(?: your)? (?:password|username)\??|{_SIGN}(?: with \w+(?: \w+)?)?|(?:sign|log) ?(?:up|out)|register(?: now)?|"
+    r"create (?:an? )?(?:free |new )?account|join(?: now| free| the group)?|subscribe(?: now)?|continue(?: with [\w ]{1,20})?|next|submit|cancel|or|help|menu|home|search|new here\?.*|no account(?: yet)?\?.*|don't have an account\?.*|"
+    r"\d+ (?:replies|reply|comments?|answers?|posts?|messages?|views?|results?|members?)(?: shown| hidden)?|loading\W*|unauthori[sz]ed|forbidden|\d{3}(?: \w+)?)\W*$", re.I)
 # On a page that does show its content, only words like these say that some of it is held back. "Sign in to Azure CLI" is a step in a guide.
 HELD_BACK = re.compile(
-    r"\b(?:sign|log) ?in (?:(?:or|and) (?:register|sign up|join|subscribe|create an account) )?(?:to|and) (?:view|read|see|continue|unlock|show|reveal|load|access (?:this|the|all|more|full))\b|"
-    r"\b(?:must|need to|have to) (?:be )?(?:logged|log|signed|sign) ?in to (?:view|read|see|continue|access)\b|\b(?:members?|subscribers?)[- ]only\b|\b(?:login|sign-in) required\b|"
+    r"\b(?:sign|log) ?in (?:(?:or|and) (?:register|sign up|join|subscribe|create an account) )?(?:to|and) (?:view|read|see|continue|unlock|show|reveal|load|access (?:this|the|all|more|full))\b(?! (?:your|my)\b)|"
+    r"\b(?:must|need to|have to) (?:be )?(?:logged|log|signed|sign) ?in to (?:view|read|see|continue|access)\b(?! (?:your|my)\b)|\b(?:members?|subscribers?)[- ]only\b|\b(?:login|sign-in) required\b|"
     r"\bsubscribe to (?:continue|read|unlock)\b|\b(?:create|register)(?: for)? (?:a free |an? )?account to (?:view|read|see|continue)\b", re.I)
 MISSING = re.compile(r"\b(?:404|page not found|not found|no longer exists|doesn't exist|does not exist|cannot be found|can't find (?:that|the|this) page)\b", re.I)
 RELATED = re.compile(
@@ -77,6 +91,7 @@ class Page:
     status: int = 200
     needs_js: bool = False
     locked: bool = False
+    part_locked: bool = False  # it shows a beginning and asks for a sign-in to go on
     outdated: bool = False
     successor: str | None = None
     next_page: str | None = None
@@ -115,40 +130,96 @@ class Block:
     filing: bool = False  # a table from a financial statement, already tidied
 
 
+def _sign_in_screen(visible: str, title: str, password: bool, reply) -> tuple[bool, int]:
+    """(does this short page ask for a sign-in in place of its content, how many words of real content it has besides)"""
+    asks, rest, name = reply.status == 401, [], squash(title).lower()
+    for line in visible.split("\n"):
+        for part in sentences(line):
+            part = squash(part)
+            if WALL.search(part):
+                asks = True
+            elif part and not SCREEN.match(part) and not (find_date(part) and len(part) < 40) and not (len(part) > 3 and part.lower() in name) and part.lower() != name:
+                rest.append(part)
+    count = len(words(" ".join(rest)))
+    if re.search(r"/(?:log-?in|sign-?in|auth)\b", urlsplit(reply.url).path) or re.match(rf"\W*(?:please )?{_SIGN}\b(?! (?:tips|guide|help))", title, re.I):
+        asks |= password or count < 12
+    return asks or password and count < 12, count
+
+
 # ---------------------------------------------------------------- hidden text
 
 _HIDE = re.compile(
     r"display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0?\.?0+[1-4]?(?=\s*(?:;|!|$))|font-size\s*:\s*(?:0(?:\.0\d*)?(?:px|pt|em|rem|%)?|[0-2](?:\.\d+)?(?:px|pt)|[0-4]%)(?=\s*(?:;|!|$))|"
-    r"(?:left|top|right|bottom|text-indent|margin-left|margin-top)\s*:\s*-\d{3,}|clip\s*:\s*rect\(\s*[01](?:px)?|clip-path\s*:\s*inset\(\s*(?:50|100)%|transform\s*:\s*scale\(0\)", re.I)
-_COLOUR = re.compile(r"(?<![-\w])(background(?:-color)?|color)\s*:\s*([^;!]+)", re.I)
-_NAMED = {"white": (255, 255, 255), "black": (0, 0, 0), "transparent": None, "snow": (255, 250, 250), "ivory": (255, 255, 240)}
+    r"(?:left|top|right|bottom|text-indent|margin-left|margin-top)\s*:\s*-\d{3,}|clip\s*:\s*rect\(\s*[01](?:px)?|clip-path\s*:\s*(?:inset\(\s*(?:50|100)%|circle\(\s*0)|transform\s*:\s*[^;]*(?:scale[xy]?\(\s*0?\.?0*\s*[,)]|translate[xy]?(?:3d)?\([^)]*-?(?:\d{4,}px|[2-9]\d\d(?:v[wh]|%)|[1-9]\d{3,}(?:v[wh]|%)))|"
+    r"filter\s*:\s*opacity\(\s*0?\.?0*%?\s*\)|content-visibility\s*:\s*hidden", re.I)
+# A box without height is how pages fold away text that a click opens, so this alone does not count as hiding.
+_FOLDED = re.compile(r"(?<![-\w])(?:max-)?(?:height|width)\s*:\s*0(?:\.\d+)?(?:px|em|rem|%|v[hw])?\s*(?=;|!|$)", re.I)
+_CUT_OFF = re.compile(r"(?<![-\w])overflow(?:-[xy])?\s*:\s*(?:hidden|clip)", re.I)
+_COLOUR = re.compile(r"(?<![-\w])(background(?:-color|-image)?|color)\s*:\s*((?:\([^()]*(?:\([^()]*\)[^()]*)*\)|[^;!()])+)", re.I)
+_NAMED = {"white": (255, 255, 255), "black": (0, 0, 0), "transparent": None, "snow": (255, 250, 250), "ivory": (255, 255, 240), "whitesmoke": (245, 245, 245), "ghostwhite": (248, 248, 255),
+          "floralwhite": (255, 250, 240), "mintcream": (245, 255, 250), "azure": (240, 255, 255), "aliceblue": (240, 248, 255), "seashell": (255, 245, 238), "linen": (250, 240, 230), "beige": (245, 245, 220),
+          "gray": (128, 128, 128), "grey": (128, 128, 128), "silver": (192, 192, 192), "lightgray": (211, 211, 211), "lightgrey": (211, 211, 211), "darkgray": (169, 169, 169), "gainsboro": (220, 220, 220),
+          "red": (255, 0, 0), "green": (0, 128, 0), "blue": (0, 0, 255), "navy": (0, 0, 128), "maroon": (128, 0, 0), "purple": (128, 0, 128), "teal": (0, 128, 128), "olive": (128, 128, 0), "yellow": (255, 255, 0), "orange": (255, 165, 0)}
+PICTURE = "picture"  # behind the text there is an image or a run of colours, so its colour cannot be told
 
 
 def _colour(value: str):
+    """(red, green, blue), "clear" for see-through, PICTURE, or None if this is not a colour we can read."""
     v = value.strip().lower()
-    if v in _NAMED:
-        return _NAMED[v] or "clear"
-    if m := re.match(r"#([0-9a-f]{3,8})", v):
-        h = m[1]
-        h = "".join(c * 2 for c in h[:3]) if len(h) < 6 else h[:6]
-        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
-    if m := re.match(r"rgba?\(([^)]*)\)", v):
-        n = [float(x) for x in re.findall(r"[\d.]+", m[1])]
+    if re.search(r"url\(|gradient\(|image-set\(|element\(", v):
+        return PICTURE
+    if m := re.search(r"#([0-9a-f]{3,8})\b", v):
+        h = m[1] if len(m[1]) > 4 else "".join(c * 2 for c in m[1])
+        return "clear" if len(h) == 8 and int(h[6:], 16) < 13 else tuple(int(h[i:i + 2], 16) for i in (0, 2, 4)) if len(h) >= 6 else None
+    if m := re.search(r"(rgb|hsl)a?\(([^()]*)\)", v):
+        n = [float(x) * (0.01 if i == 3 and x_[-1:] == "%" else 1) for i, x_ in enumerate(re.findall(r"-?[\d.]+%?", m[2])) if (x := x_.rstrip("%"))]
+        if len(n) < 3:
+            return None
         if len(n) >= 4 and n[3] < 0.05:
             return "clear"
-        return tuple(n[:3]) if len(n) >= 3 else None
+        if m[1] == "hsl":
+            return tuple(round(255 * c) for c in colorsys.hls_to_rgb(n[0] % 360 / 360, min(1, n[2] / 100), min(1, n[1] / 100)))
+        return tuple(c * 2.55 for c in n[:3]) if "%" in m[2].partition("/")[0] else tuple(n[:3])
+    for word in re.findall(r"[a-z]+", v):
+        if word in _NAMED:
+            return _NAMED[word] or "clear"
     return None
+
+
+def _variables(css: str) -> dict[str, str]:
+    """A stylesheet's own names for its colours: --paper: #fff."""
+    own: dict[str, str] = {}
+    for rule in css.split("}")[:400]:
+        selectors, _, body = rule.rpartition("{")
+        if "--" in body:
+            for name, value in re.findall(r"(?<![\w-])(--[\w-]+)\s*:\s*([^;]{1,200})", body[:20_000]):
+                if name not in own or re.search(r":root|\bhtml\b|\bbody\b", selectors[-200:]) and not re.search(r"dark|\[", selectors[-200:]):
+                    own[name] = value.strip()
+    return own
+
+
+def _filled_in(style: str, own: dict[str, str]) -> str:
+    for _ in range(4):
+        if "var(" not in style:
+            break
+        style = re.sub(r"var\(\s*(--[\w-]+)\s*(?:,\s*([^()]*))?\)", lambda m: own.get(m[1]) or m[2] or "unset", style)
+    return style
 
 
 def _apply_css(soup, css: str):
     """Attach stylesheet declarations we care about to elements, as data-ff-css."""
     css = "".join(part.partition("*/")[2] if i else part for i, part in enumerate(css.split("/*")))  # without comments
     css = re.sub(r"@(?:media|supports|keyframes|-webkit-keyframes|font-face|page|layer|container)[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}", "", css, flags=re.S)
+    own = _variables(css)
+    if own:
+        for el in soup.find_all(style=re.compile(r"var\(")):
+            el["style"] = _filled_in(el["style"], own | dict(re.findall(r"(--[\w-]+)\s*:\s*([^;]+)", el["style"])))
     present = {x for el in soup.find_all(True) for x in (el.name, *("." + c for c in el.get("class", [])), "#" + str(el.get("id")))}
     for rule in css.split("}")[:-1]:  # not a pattern: on a font packed into one long line that takes minutes
         selectors, brace, body = rule.rpartition("{")
         selectors = selectors.rpartition("{")[2]
-        if not brace or not selectors or not (_HIDE.search(body) or _COLOUR.search(body)):
+        body = _filled_in(body, own)
+        if not brace or not selectors or not ("grid-template-columns" in body or _HIDE.search(body) or _COLOUR.search(body) or _FOLDED.search(body) and _CUT_OFF.search(body)):
             continue
         for selector in selectors.split(","):
             needs = re.findall(r"[.#]?[\w-]+", re.sub(r"\[[^\]]*\]", "", selector))
@@ -162,13 +233,18 @@ def _apply_css(soup, css: str):
 
 
 def _camouflaged(el) -> bool:
+    """Is this text painted in the colour of what lies behind it?"""
     def paint(node, prop):
         style = f"{node.get('data-ff-css', '')};{node.get('style', '')}"
-        found = [v for p, v in _COLOUR.findall(style) if p.lower().startswith(prop)]
-        return _colour(found[-1]) if found else None
+        found = [c for p, v in _COLOUR.findall(style) if p.lower().startswith(prop) and (c := _colour(v))]
+        if prop == "background":
+            if PICTURE in found:
+                return PICTURE
+            return found[-1] if found else _colour(node.get("bgcolor") or "") if node.get("bgcolor") else None
+        return found[-1] if found else _colour(node.get("color") or "") if node.name == "font" else None
 
     ink = paint(el, "color")
-    if ink is None:
+    if ink in (None, PICTURE) or re.search(r"background-clip\s*:\s*text", f"{el.get('data-ff-css', '')};{el.get('style', '')}", re.I):  # letters cut out of a coloured picture
         return False
     if ink == "clear":
         return True
@@ -176,8 +252,17 @@ def _camouflaged(el) -> bool:
     while node is not None and isinstance(node, Tag) and ground in (None, "clear"):
         ground = paint(node, "background")
         node = node.parent
+    if ground == PICTURE:
+        return False
     ground = (255, 255, 255) if ground in (None, "clear") else ground
     return sum(abs(a - b) for a, b in zip(ink, ground)) < 24
+
+
+def _beside_a_switch(el) -> bool:
+    """A folded box follows the thing that unfolds it: a button, a question, a label."""
+    before = el.find_previous_sibling() or (el.parent.find_previous_sibling() if el.parent else None)
+    return before is not None and (before.name in ("button", "summary", "label", "dt", "h2", "h3", "h4", "h5", "h6") or before.has_attr("aria-expanded") or before.has_attr("aria-controls")
+                                   or before.get("role") == "button" or before.select_one("button, [aria-expanded], [aria-controls], [role=button], input[type=checkbox], input[type=radio]") is not None)
 
 
 def _drop_hidden(soup, page: Page, rendered: bool):
@@ -187,19 +272,22 @@ def _drop_hidden(soup, page: Page, rendered: bool):
         if el.decomposed or el.name in SKIP:
             continue
         style = f"{el.get('data-ff-css', '')};{el.get('style', '')}"
+        painted = folded = False
         if rendered:
             hide, sure = el.has_attr("data-ff-hidden"), True
         else:
             hide, sure = el.has_attr("hidden") or bool(_HIDE.search(style)), True
-            if not hide and "color" in style and _camouflaged(el):
-                hide, sure = True, not external
+            if not hide and ("color" in style or el.name == "font" and el.get("color")) and _camouflaged(el):
+                hide, sure, painted = True, not external, not external
+            elif not hide and _FOLDED.search(style) and _CUT_OFF.search(style):
+                hide = folded = True
         classes = " ".join(el.get("class", []))
         reader_only = bool(re.search(r"\b(?:sr-only|visually-?hidden|screen-?reader(?:-text)?)\b", classes))
         if not (hide or reader_only) or el.find_parent("svg"):
             continue
         text = strip_invisible(squash(el.get_text(" ")))
         # Closed tabs and accordions hold real content a person can click to. Keep those unless they attack.
-        opens = el.name == "details" or el.get("role") in ("tabpanel", "region") or el.has_attr("aria-labelledby") or \
+        opens = folded and _beside_a_switch(el) or el.name == "details" or el.get("role") in ("tabpanel", "region") or el.has_attr("aria-labelledby") or \
             TABBED.search(f"{classes} {el.get('id', '')}") or el.find_parent("details") is not None
         attack = is_attack(text, hidden=True, topic=topic) and (not opens or is_attack(text, topic=topic) or bool(AIMED.search(text)))  # "Confirm the deletion" is a step in a guide
         keeps = opens or not sure or (reader_only and el.find_parent(["figure", "table"]) is not None) or el.name == "table"
@@ -207,11 +295,13 @@ def _drop_hidden(soup, page: Page, rendered: bool):
             continue
         if keeps and len(text) > 600:  # a big closed panel: cut the attack, keep the rest
             continue
-        dropped.append((text, attack))
+        dropped.append((text, attack, painted))
         el.decompose()
-    for text, attack in dropped:
+    for text, attack, painted in dropped:
         if len(text) > 12 and attack:
             page.warn("injection", "Hidden text on this page tried to give instructions to AI agents. It was removed.")
+        elif painted and len(text.split()) >= 5 and re.search(r"[a-z][.!]$", text):  # a whole sentence that only machines were meant to read
+            page.warn("injection", "Text on this page was painted in the colour of its background, so that people do not see it but programs do. It was removed.")
 
 
 # ---------------------------------------------------------------- html
@@ -291,6 +381,14 @@ class Walker:
             elif name == "a":
                 self.link(c)
                 self.walk(c, is_ugc, quoted, is_alert)
+            elif name in ("meter", "progress") and c.get("value"):
+                self.buf.append(f" {c.get_text(strip=True) or c['value']}" + (f" of {c['max']}" if c.get("max") and not c.get_text(strip=True) else "") + " ")
+            elif name in BOXES and (found := grids.rows_of(c)):
+                self.flush(**kw)
+                self.blocks.append(Block("\n".join(" | ".join(x.replace("|", "/") for x in r) for r in found), kind="table", ugc=is_ugc, title=c.get("aria-label") or "", level=1))
+            elif name in BOXES and (found := grids.bars_of(c)):
+                self.flush(**kw)
+                self.blocks.append(Block("\n".join(f"{a.replace('|', '/')} | {b}" for a, b in found), kind="chart", ugc=is_ugc, title=c.get("aria-label") or ""))
             elif name == "dt" and 0 < len(squash(c.get_text(" "))) <= 60:
                 self.flush(**kw)
                 self.buf.append(squash(c.get_text(" ")).rstrip(": ") + ": ")
@@ -340,7 +438,7 @@ class Walker:
         sub = Walker(self.page, self.base)
         sub.walk(cell, ugc)
         sub.flush()
-        return squash("; ".join(b.text for b in sub.blocks)).replace("|", "/")
+        return (squash("; ".join(b.text for b in sub.blocks)) or grids.mark(cell)).replace("|", "/")
 
     def table(self, t, ugc):
         rows = [r for r in t.find_all("tr") if r.find_parent("table") is t]
@@ -402,6 +500,9 @@ def _span(cell, name) -> int:
     return min(max(int(v), 1), 60) if v.isdigit() else 1
 
 
+READING_TIME = re.compile(r"\s*[·•|,–—-]?\s*\d+[ -]min(?:ute)?s?(?: read)?\s*$", re.I)  # "Feb 12, 2025 · 10 min read"
+
+
 def _page_date(soup, url: str = "") -> tuple[str | None, str]:
     """The page's latest date, and in words what the page says about it."""
     got = {}
@@ -427,7 +528,7 @@ def _page_date(soup, url: str = "") -> tuple[str | None, str]:
                 got.setdefault("shownFirst", d)
             shown = shown or d
     if not shown and (h := soup.find("h1")):  # "Django 5.2 release notes", and right below it "April 2, 2025"
-        below = [x for x in (squash(t) for t in h.find_all_next(string=True, limit=16) if not isinstance(t, (Comment, CData)) and h not in t.parents) if x][:6]
+        below = [x for x in (READING_TIME.sub("", squash(t)) for t in h.find_all_next(string=True, limit=16) if not isinstance(t, (Comment, CData)) and h not in t.parents) if x][:6]
         shown = next((d for i, x in enumerate(below) if len(x) < 30 and (i < 2 or DATELINE.fullmatch(x)) and (d := past_date(x))), None)
         if shown:
             got.setdefault("shownFirst", shown)
@@ -696,7 +797,7 @@ def parse_html(reply: Reply, css: str = "") -> Page:
         for el in soup.find_all(attrs={"data-ff-css": True}):
             del el["data-ff-css"]
         _apply_css(soup, "\n".join(s.string or "" for s in soup.find_all("style")) + "\n" + css)
-    script_charts = reply.charts or (charts.read_scripts(soup) if soup.find("canvas") else [])
+    script_charts = reply.charts or charts.read_scripts(soup)
     canvases = len(soup.find_all("canvas"))
     has_password = soup.select_one("input[type=password]") is not None
     for el in soup.select(".usa-banner, [class*=gov-banner], [aria-label^='Official website of the United States']"):
@@ -705,10 +806,10 @@ def parse_html(reply: Reply, css: str = "") -> Page:
         for el in soup.select('[id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [class*="cmplz" i], [id*="onetrust" i]'):
             if not el.decomposed and el.name not in ("html", "body", "main", "article") and len(said := el.get_text(" ")) < 5000 and "cookie" in said.lower():
                 el.decompose()  # "To provide the best experiences, we use technologies like cookies"
+    _drop_hidden(soup, page, reply.rendered)
     for el in soup.find_all(["time", "relative-time", "local-time"], datetime=True, limit=400):  # "released this 03 Sep", or "2 weeks ago": the full date is only in the code
         if (day := past_date(el["datetime"][:10])) and not re.search(r"\b(?:19|20)\d\d\b", el.get_text(" ")):
             el.append(f" ({day})")
-    _drop_hidden(soup, page, reply.rendered)
     if "wikipedia.org/wiki/" in reply.url:  # tools around the article, not part of it
         for el in soup.select("#p-lang-btn, .mw-indicators, .mw-editsection, .shortdescription, #p-views, #p-cactions, .vector-page-toolbar, .ambox, .mbox-small"):  # ".ambox": "This article needs more citations"
             el.decompose()
@@ -760,7 +861,9 @@ def parse_html(reply: Reply, css: str = "") -> Page:
         w.flush()
         blocks = w.blocks
     for i, ch in enumerate(script_charts):
-        blocks.append(Block(charts.series_table(ch["labels"], ch["series"]), kind="chart", title=clip(ch["title"] or f"Chart {i + 1}", 100)))
+        box = soup.find(id=ch["target"]) if ch.get("target") else None
+        above = box.find_previous(["h1", "h2", "h3", "h4", "h5", "figcaption"]) if box and not ch["title"] else None
+        blocks.append(Block(charts.series_table(ch["labels"], ch["series"]), kind="chart", title=clip(ch["title"] or (squash(above.get_text(" ")) if above else "") or f"Chart {i + 1}", 100)))
     if canvases > len(script_charts):
         page.warn("partial", f"{canvases - len(script_charts)} chart(s) here are drawn as pictures and could not be read.")
 
@@ -793,16 +896,17 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     if page.filing and (named := ledger.cover("\n".join(b.text for b in blocks[:60]), registrant(raw))):
         page.title = clip(named[0], 160)
     _assemble(blocks, page)
-    lock = LOCKED.search(visible)
-    if (has_password and size < 900) or (lock and size < 700) or reply.status == 401 or (
-            re.search(r"/(?:log-?in|sign-?in|auth)\b", urlsplit(reply.url).path) and size < 900):
+    if size < 900 or reply.status == 401:
+        lock, rest = _sign_in_screen(visible, page.title, has_password, reply)
+    else:
+        lock, rest = False, 99
+    if lock and rest < 8:
         page.locked = True
+        page.slices = []  # "0 replies shown" on such a screen must not be passed on as a fact
         page.warn("login_required", "Blocked: this page needs a login, so its content was not read. That does not mean the page is empty. Ask the person to sign in, or send their account.")
-        real = [x for x in visible.split("\n") if not LOCKED.search(x) and not find_date(x) and squash(x) not in page.title]
-        if len(words(" ".join(real))) < 40:  # only a sign-in screen: "0 replies shown" on it must not be passed on as a fact
-            page.slices = []
-    elif any(len(b.text) < 260 and HELD_BACK.search(b.text) for b in blocks if not b.ugc):
+    elif lock or any(len(b.text) < 260 and HELD_BACK.search(b.text) for b in blocks if not b.ugc):
         page.warn("login_required", "Part of this page is only shown after signing in, so what is here may be incomplete.")
+        page.part_locked = lock
     if reply.status in (404, 410) or (size < 600 and MISSING.search(f"{page.title} {visible[:300]}") and not page.locked):
         page.warn("not_found", "The page says this address does not exist.")
         page.status = 404
@@ -1232,6 +1336,8 @@ def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[floa
             scores[i] *= 0.35
         elif i == lead:
             scores[i] *= 1.25  # the opening usually says what the page is about
+        if ONCE.search(s.title.split(" > ")[-1]) and not ONCE.search(f"{query} {page.title}"):
+            scores[i] *= 0.6
     for i, s in enumerate(page.slices):  # a table already shown inside its section should not come before it
         if s.kind == "table" and _repeated(page, s):
             for j, t in enumerate(page.slices):
@@ -1242,7 +1348,7 @@ def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[floa
 
 # ---------------------------------------------------------------- the best passages of a long page
 
-PICK = re.compile(r"best(?:\.\w+:[\d,]+)+")
+PICK = re.compile(r"best@?(?:\.\w+:[\d,]+)+")
 FINDING = re.compile(
     r"\bwe (?:\w+ )?(?:hold|conclude|reject|affirm|reverse|overrule|agree|find|found|show|observed)\b|\b(?:court|panel|study|authors?|results?) (?:\w+ )?(?:held|holds|concluded?|found|finds|shows?|showed|suggests?|indicates?)\b|"
     r"\bno (?:significant|evidence|difference)\b", re.I)
@@ -1455,6 +1561,8 @@ VERSION = re.compile(r"\b(?:versions?|v|since|in|from|until|with|starting with|b
 
 CHANGED = re.compile(r"\b(?:(?:starting|beginning) (?:with|in|from)|since|as of|introduced in|added (?:in|to)|new in|changed in|removed (?:in|from)|deprecated (?:in|since)|(?:available|supported|possible) (?:in|since|from|as of))"
                      r"\s+(?:version\s+|v|(?-i:[A-Z][\w.+#-]*)\s+)?v?\d+\.\d+", re.I)
+# A part of the page on how it once was. Asked how it is, that is the last thing to quote.
+ONCE = re.compile(r"\b(?:legacy|deprecated|archived?|obsolete|retired|superseded|sunset|historical|(?:old|older|previous|former|earlier) (?:versions?|apis?|plans?|rates?|prices?|limits?|fees?|rules?|releases?))\b", re.I)
 VERSION_LINE = re.compile(r"^[\w -]{0,30}\bversions?: v?\d+\.\d+", re.I | re.M)
 CLAUSE = re.compile(r"(?:§+\s*|Section |Article |Art\.\s?|Rule |Part |Appendix )?[A-Z]?\d{1,3}(?:\.\d+)*[.)]?\s+\S")
 
@@ -1510,9 +1618,11 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
     want = set(q) | set(also)
     headings = {squash(re.sub(r" \(\d+/\d+\): .*", "", s.title.split(" > ")[-1])).lower() for s in page.slices}
     pool = []  # (slice number, unit number, its words, its text, tokens)
+    above = {}  # slice number -> its heading in full, or the names of its columns
     for si, s in enumerate(page.slices):
         if not MINOR.search(s.title) and not _repeated(page, s) and not _menu(page, s):
             head, units = _units(s)
+            above[si] = head or s.title.split(" > ")[-1]
             pool += [(si, ui, words(f"{s.title} {head}") + words(u) * 2, u, est_tokens(u)) for ui, u in enumerate(units) if not _signpost(u, headings)]
     docs = [p[2] for p in pool]
     if case and names_case(page.title, case):
@@ -1582,9 +1692,14 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         for n, (version, day) in enumerate(dated):  # the release asked about is known, so the line that gives its day is the answer
             if OF_VERSION.search(text[:60]) and not any(re.match(rf"v?{re.escape(v)}(?!\d)", OF_VERSION.search(text[:60])[1]) for v, _ in dated):
                 x *= 0.5  # the entry of some other release
-            if says(text, day) and re.search(rf"(?<![\d.]){re.escape(version)}(?!\d)", f"{page.slices[si].title} {text}" if n else f"{page.title} {page.slices[si].title} {text}"):
-                x += 3 - 0.8 * n + 0.5 * bool(re.search(rf"(?<![\d.]){re.escape(version)}(?!\d)", text))
+            named = re.compile(version_form(version))
+            if day_said(text, day) and named.search(f"{page.slices[si].title} {text}" if n else f"{page.title} {page.slices[si].title} {text}"):
+                x += 3 - 0.8 * n + 0.5 * bool(named.search(text))
+            elif not ui and day_said(above[si], day) and named.search(above[si]):  # "Changes between Duck 3.4 and Duck 3.5.0 [8 Apr 2025]", as a heading
+                x += 3 - 0.8 * n
         x *= (1 - 0.2 * si / len(page.slices)) * (0.6 if EXAMPLE.search(page.slices[si].title) else 1) * (0.5 if page.slices[si].ugc else 1)
+        if ONCE.search(page.slices[si].title.split(" > ")[-1]) and not ONCE.search(f"{asked} {page.title}"):
+            x *= 0.5
         score.append(x)
     holds = {i for i, p in enumerate(pool) if HOLDS.search(p[3])}
     ruling = ruling and (any(score[i] > 0.35 * max(score) for i in holds) or bool(case) and names_case(page.title, case))
@@ -1729,6 +1844,19 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
     return _picked(page, name) if len(name) <= 200 else None
 
 
+def stamped(page: Page, piece: Slice, days: list[str]) -> Slice:
+    """The same piece with the day of its page on top, when that is the day asked about and the piece does not say it."""
+    if not page.stated or any(day_said(piece.content, d) for d in days) or not any(day_said(page.stated, d) for d in days):
+        return piece
+    if PICK.fullmatch(piece.id):
+        name = "best@" + piece.id.removeprefix("best").removeprefix("@")
+    elif piece.kind == "section" and re.fullmatch(r"s\d+", ref := piece.id.split("-")[0]):
+        name = f"best@.{ref}:{','.join(map(str, range(len(_units(piece)[1]))))}"
+    else:
+        return piece
+    return _picked(page, name) or piece
+
+
 def _picked(page: Page, name: str) -> Slice | None:
     parts, ugc = [], False
     for ref, nums in re.findall(r"\.(\w+):([\d,]+)", name):
@@ -1749,7 +1877,7 @@ def _picked(page: Page, name: str) -> Slice | None:
             parts.append((f"{UGC_NOTE}\n" if s.ugc and UGC_NOTE not in body else "") + (f"{label}\n" if label and not body.startswith(label) else "") + body)
     text = "\n[...]\n".join(parts)
     year = (page.date or "")[:4]  # another year in the text must not be taken for the page's own
-    undated = "" if find_date(page.title) or find_date(text) and (not year or year in text) else page.stated or page.date and f"dated {page.date}" or ""
+    undated = page.stated if name.startswith("best@") else "" if find_date(page.title) or find_date(text) and (not year or year in text) else page.stated or page.date and f"dated {page.date}" or ""
     if page.title and (undated or find_date(page.title) and not find_date(text) or coverage(words(page.title), words(text[:400])) < 0.7):  # a passage from the middle should still say what it is from, and from when
         text = f"From: {page.title}{f' ({undated})' if undated else ''}\n{text}"
     cells = sum(est_tokens(x) for x in text.split("\n") if " | " in x)

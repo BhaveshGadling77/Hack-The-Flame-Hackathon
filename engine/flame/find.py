@@ -7,7 +7,7 @@ from dataclasses import replace
 from urllib.parse import urldefrag, urlsplit
 
 from .cases import ABOUT_IT, CASE, another_decision, archived, by_citation, cited_report, is_ruling, names_case, official_copy, readable, trusted, worth_reading_first
-from .editions import BEFORE, Editions, by_year, gather_quietly, newer, newest_year, series, years_asked
+from .editions import BEFORE, Editions, by_year, gather_quietly, looks_back, newer, newest_year, series, stages, years_asked
 from .releases import Releases
 from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
@@ -15,9 +15,9 @@ from .filings import Filings
 from .guard import is_attack, scrub
 from .jobs import BESIDE, has_facts, its_page, job, subject
 from .laureates import look_up as laureates
-from . import contents, registries, versions
+from . import contents, registries, roles, timeline, versions
 from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
-from .page import FITS, RELATED, Page, _subject, answering_table, item_rows, states
+from .page import FITS, RELATED, Page, _subject, answering_table, item_rows, states, WALL
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .standards import look_up as standards
 from .text import address_date, age_days, amendment, bm25, clip, coverage, squash, words
@@ -41,11 +41,13 @@ ROLES = [
 ]
 VAGUE = set(words("local large small plan planner setting set up team manager person someone lead head senior junior new open"))
 PRIMARY = re.compile(r"\b(?:statutes?|legislation|legislature|gazette|courts?|ordinances)\b", re.I)
-WANTS_TEST = re.compile(r"\b(?:real|actual|hands-on|independent|first-?hand)\b.{0,20}\b(?:tests?|data|results?|experience|numbers?)\b|\b(?:tested|measured|benchmark\w*|in practice)\b", re.I)
+HOW_TO = re.compile(r"\b(?:add|install|set(?:ting)? ?up|configur\w+|use|using|enabl\w+|upgrad\w+|migrat\w+|deploy\w*|connect|integrat\w+|get(?:ting)? started|quick ?start|how (?:do|to|can))\b", re.I)
+GUIDE = re.compile(r"\b(?:docs?|documentation|guide|install\w*|get(?:ting)?[- ]started|quick ?start|reference|manual|tutorial|setup|upgrad\w+|migrat\w+)\b", re.I)
+WANTS_TEST = re.compile(r"\b(?:stud(?:y|ies)|trials?|experiments?|evidence)\b|\b(?:real|actual|hands-on|independent|first-?hand)\b.{0,20}\b(?:tests?|data|results?|experience|numbers?)\b|\b(?:tested|measured|benchmark\w*|in practice)\b", re.I)
 LISTICLE = re.compile(r"\b(?:top|best)\s+\d+\b|\b\d+\s+(?:best|top)\b|\bultimate (?:guide|list)\b|\bbest\b.{0,40}\b(?:20\d\d|ranked|reviewed)\b", re.I)
 AFFILIATE = re.compile(r"affiliate|earn(?:s)? (?:a |us )?(?:small )?commission|sponsored (?:post|content|by)|paid partnership|we may (?:earn|receive|be compensated)", re.I)
 FIRSTHAND = re.compile(
-    r"\b(?:we|i)(?:'ve| have)? (?:ran|run|measured|tested|benchmarked|timed|compared|recorded|deployed|used)\b|\b(?:our|my) (?:tests?|benchmarks?|measurements?|results?|setup|methodology)\b|\braw (?:data|results)\b|\btest (?:setup|rig)\b", re.I)
+    r"\b(?:we|i)(?:'ve| have)? (?:ran|run|measured|tested|benchmarked|timed|compared|recorded|deployed|used|assigned|surveyed|sampled|randomi[sz]ed|recruited|enrolled|interviewed|observed|counted|weighed)\b|\bassigned (?:at random|randomly)\b|\b(?:our|my) (?:tests?|benchmarks?|measurements?|results?|setup|methodology)\b|\braw (?:data|results)\b|\btest (?:setup|rig)\b", re.I)
 # A site's forum, mailing list or user pages are its visitors speaking, not its owner.
 VISITORS = re.compile(r"/(?:message-id|pipermail|mailman\d?|mailing-?lists?|list-archives?|forums?|community|discuss(?:ions?)?|questions?|threads?|issues|users?|t)/|//(?:forums?|community|discuss|lists?|groups|answers|users?)\.", re.I)
 OWN_SITE = "Official website"
@@ -83,6 +85,7 @@ class Finder:
         self.editions = Editions(engine.fetcher)
         self.releases = Releases(engine.fetcher, lambda url: engine.load(url, render=False), lambda q: self.web.search(q), lambda site, q: self.web.within(site, q))
         self.shut: set[str] = set()  # addresses that refused us
+        self.members_only: set[str] = set()  # site searches that only answer after signing in
         self.preparing: set[asyncio.Task] = set()
 
     async def find(self, query: str, role=None, freshness=None, source=None, account=None, so_far: list | None = None) -> dict:
@@ -91,6 +94,8 @@ class Finder:
         role_words, role_hint = _role(role)
         search_url = (source or {}).get("search_url")
         late: list[asyncio.Task] = []  # lookups that are still under way when the reading starts
+        # Somebody whose job says nothing about the page they need. A private site's question is not repeated elsewhere.
+        heard = asyncio.create_task(self._heard(query, role, days, bool(search_url))) if role and not account and not job(role_words) else None
         if search_url:
             hits = await self._site(search_url, query, role, account)
         else:
@@ -111,7 +116,14 @@ class Finder:
             so_far[:] = [{"url": h.url, "title": clip(scrub(h.title)[0] or "Untitled", 160), "date": h.date, "trust": 0.5,
                           "why": clip(h.sure or "Found by search, but there was no time to read it.", 300)} for h in order[:6]]
         pages = await self._read(order[:24 if search_url else 16], hits, query, search_url, account, start, bool(days or role), late)
-        results = self._rank(hits, pages, about, role, role_words, days, 10 if search_url else MOST)
+        theirs = roles.related(role) if role and not job(role_words) else {}
+        if heard:
+            await asyncio.wait({heard}, timeout=max(0.01, start + (7 if search_url else LAST_MOMENT) - time.monotonic()))
+            theirs = roles.related(role, heard.result()) if heard.done() and not heard.cancelled() and not heard.exception() else theirs
+            heard.cancel()
+        results = self._rank(hits, pages, about, role, role_words, days, 10 if search_url else MOST, theirs)
+        if search_url and (search_url, session.key if (session := self.engine.fetcher.session(account, search_url)) else "") in self.members_only and all("needs a login" in r["why"] or urlsplit(r["url"]).path in ("", "/") for r in results):
+            return {"error": {"code": "blocked", "message": "This site's search needs a login, so nothing was searched. That does not mean there is nothing. Ask the person to sign in, or send their account."}}
         any_exact = any(r["exact"] for r in results[:1])
         if role_words:  # /inspect is not told the role, so remember whose answer each page is
             for r in results[:3]:
@@ -128,6 +140,17 @@ class Finder:
         for r in results[:3]:  # these are opened next, so have them ready
             self._prepare(r["url"], account)
         return {"results": results}
+
+    async def _heard(self, query: str, role: str, days, own_site: bool) -> dict[str, float]:
+        """What the web talks about when this question is asked for this person."""
+        if own_site:
+            both = await asyncio.gather(self.web.search(f"{query} for {role}", main=False), self.web.search(query, main=False))
+        else:  # these are being asked anyway
+            asked, end = [(f"{subject(query, _role(role)[0])} {role}", days), (query, days)], time.monotonic() + 9
+            while not all(k in self.web.memo for k in asked) and time.monotonic() < end:
+                await asyncio.sleep(0.05)
+            both = [self.web.memo.get(k, []) for k in asked]
+        return roles.echo(*([f"{h.title} {h.snippet}" for h in hits] for hits in both)) if all(both) else {}
 
     def _prepare(self, url: str, account=None, full: bool = True):
         task = asyncio.create_task(self.engine.load(url, account, full=full))
@@ -156,6 +179,13 @@ class Finder:
                 try:
                     reply = await self.engine.fetcher.get(u, session, timeout=9)
                     hits = read_results(reply)
+                    if "html" in reply.ctype and (reply.status == 401 or WALL.search(re.sub(r"<[^>]+>", " ", reply.text()[:200_000]))) and (await self.engine._parse(reply)).locked:
+                        hits = []
+                        if session and session.allows(u) and (await self.engine.fetcher.login(session) or await self.engine.fetcher.login(session, "browser")):
+                            hits = read_results(reply := await self.engine.fetcher.get(u, session, timeout=9))
+                        if not hits:
+                            self.members_only.add((search_url, session.key if session else ""))
+                            continue
                     if not hits and "html" in reply.ctype and b"<script" in reply.body:
                         hits = read_results(await self.engine.fetcher.render(u, session, 6))
                 except Exception:
@@ -381,7 +411,7 @@ class Finder:
 
     # -------------------------------------------------------- ranking
 
-    def _rank(self, hits, pages, query, role, role_words, days, most) -> list[dict]:
+    def _rank(self, hits, pages, query, role, role_words, days, most, theirs=None) -> list[dict]:
         q, whole = words(_core(query, _role(role)[1]) if role else query), words(query)
         cards = []
         for h in hits:
@@ -404,6 +434,10 @@ class Finder:
         rel, docs = bm25(q, [c["doc"] for c in cards]), [c["doc"] for c in cards]
         for_role = bm25(role_words, docs) if role_words else [0] * len(cards)
         for_role = [x * coverage(q, d) for x, d in zip(for_role, docs)]  # suiting the job only counts on pages about the question
+        for_person, on_topic = [], roles.topic(query)
+        if theirs:  # not a job with known needs, but somebody: which text talks about their world?
+            for_person = roles.fit(theirs, [words(c["body"])[:6000] for c in cards], set(whole))
+            for_person = [x * min(1, coverage(on_topic, d) * 1.25) ** 2 for x, d in zip(for_person, docs)]
         top, role_top = max(rel) or 1, max(for_role) or 1
         names = words(" ".join(_names(query)))
         case, need = CASE.search(query), job(role_words)
@@ -468,6 +502,8 @@ class Finder:
             if role_words:
                 # What the maker's own page has for a known job was just looked up in it. How often it uses the job's words says little more.
                 score += (0.25 if need and need.facts and owner else 0.65) * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
+            if for_person:
+                score += 2 * for_person[i] / (max(for_person) or 1) - (1 - coverage(on_topic, c["doc"]))
             if known and page and (about == 1 or not names and cov >= 0.7):
                 score += 0.3
             if who and not h.sure:  # a question about the person's life wants biographies, one about the thing wants pages about the thing
@@ -480,11 +516,15 @@ class Finder:
             elif owner and (wanted := versions.asked(query)) and versions.edition(h.url) == wanted:
                 score += 0.4
                 why.append(f"the maker's own manual for version {wanted}")
+            if general and owner and cov >= 0.5 and names and HOW_TO.search(query) and GUIDE.search(f"{c['title']} {name} {urlsplit(h.url).path}"):  # how to use it: the maker's own guide, not what somebody wrote about it once
+                score += 0.45
             if fit >= FITS:  # it has the very rows and columns asked about
                 score += 0.5 + 0.3 * min(fit - FITS, 3)
                 why.append("has a table with the rows and columns asked about")
             score -= 0.35 * chatter + 0.3 * (originals and not official and not h.sure)
-            score += (0.25 if WANTS_TEST.search(query) else 0.05) * tested - 0.25 * (listicle or paid)
+            score += (0.6 if WANTS_TEST.search(query) else 0.05) * tested - 0.25 * (listicle or paid)
+            if owner and names and about < 0.8 and COMPARES.search(query):  # one maker's page, when two things are to be compared
+                score -= 0.35
 
             if h.sure:  # looked up by name in the publisher's own index, so there is nothing to guess
                 score, trust = score + 1.5 - 0.35 * order_found[id(h)], trust + 0.35
@@ -521,7 +561,7 @@ class Finder:
                     score -= 0.15
                     why.append("needs a login")
                 if "injection" in codes:
-                    score, trust = score - 0.1, trust - 0.15
+                    score, trust = score - 0.05, trust - 0.15
                     why.append("contained text aimed at AI agents, removed")
             age = age_days(c["date"])
             if days:
@@ -541,7 +581,7 @@ class Finder:
                     score -= 0.1 if not passed else 0.3 if age < 800 else 0.6
                     why.insert(0, f"from {c['date'][:4]}" + (", so it may not be the latest" if passed else ", and nothing newer from this publisher was found"))
                 later = [c2["title"] for c2 in good if c2 is not c and newer(c["title"], c2["title"])]
-                if later and not BEFORE.search(query):
+                if later and not looks_back(query):
                     score -= 0.35
                     why.insert(0, f"an older edition: there is {clip(later[0], 60)}")
             elif age and age > 1500 and not (h.sure or case or years_asked(query)) and any(c2["date"] and age_days(c2["date"]) < 700 for c2 in cards):
@@ -550,6 +590,11 @@ class Finder:
                 score -= 0.3
             c |= {"owner": owner, "itself": itself, "person": bool(who) and names_person(who, c["title"]), "fit": fit, "vouched": official or known, "copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
 
+        if not role_words and not case:  # "the most recent", or "the one before": which edition is each page about?
+            for i, (more, note) in stages(query, [(c["hit"].url, c["title"], c["date"] or "", c["vouched"] and not c["spam"], coverage(q, c["doc"])) for c in cards]).items():
+                if not cards[i]["hit"].sure:
+                    cards[i]["score"] += more
+                    cards[i]["why"].insert(0, note)
         if not role_words and not case:  # a question about a year or a namesake wants pages that say it, on the subject itself
             said = [c["page"] and states(c["page"], query, who) for c in cards]
             for c, x in zip(cards, said):
@@ -557,6 +602,12 @@ class Finder:
                     c["score"] += 0.45 if x else -0.45
                     c["score"] -= 0.4 * bool(_beside(c["title"], whole)[0] and ENCYCLOPEDIA.search(host(c["hit"].url)))  # "Suicides at the Golden Gate Bridge" is not its history
                     c["why"][:0] = ["states what is asked"] if x else []
+        if not case:  # what applies now goes before what it replaced and what is still to come
+            on_it = [c for c in cards if c["page"] and not c["hit"].sure and not ENCYCLOPEDIA.search(host(c["hit"].url)) and c["page"].status == 200 and not c["page"].locked]
+            for i, (j, note) in timeline.replaced(query, [(c["hit"].url, c["title"], c["date"], c["body"]) for c in on_it]).items():
+                on_it[j]["score"] = max(on_it[j]["score"], on_it[i]["score"] + 0.05)
+                on_it[i]["score"] -= 0.3
+                on_it[i]["why"].insert(0, note)
         first_at = {}
         for i in sorted(range(len(cards)), key=lambda i: cards[i]["score"]):
             first_at[host(cards[i]["hit"].url)] = i
@@ -806,8 +857,24 @@ KEEPERS = [(re.compile(rf"\b(?:{names})\b"), site) for names, site in (
     (r"(?:UK|United Kingdom|British)\b.*\bAct (?:1[89]|20)\d\d|Act (?:1[89]|20)\d\d\b.*\b(?:UK|United Kingdom)", "legislation.gov.uk"))]
 
 
+# Who brings out the figures, reports and prizes that people ask the newest of. What others wrote about them is soon out of date.
+PUBLISHERS = [(re.compile(rf"\b(?:{names})\b"), site) for names, site in (
+    (r"FOMC|Federal Reserve|[Ff]ederal funds", "federalreserve.gov"), ("ECB|European Central Bank", "ecb.europa.eu"), ("Bank of England|Bank Rate", "bankofengland.co.uk"),
+    ("RBI|Reserve Bank of India", "rbi.org.in"), ("BLS|Employment Situation|Consumer Price Index Summary", "bls.gov"), (r"IRS|401\(k\)", "irs.gov"), ("SSA|Social Security", "ssa.gov"),
+    ("FBI|IC3|Internet Crime Report", "ic3.gov fbi.gov"), ("World Happiness Report", "worldhappiness.report"), ("IPCC", "ipcc.ch"), ("WHO|World Health Organization", "who.int"),
+    ("UNHCR", "unhcr.org"), ("UNESCO", "unesco.org"), ("UNICEF", "unicef.org"), ("IMF|World Economic Outlook", "imf.org"), ("World Bank", "worldbank.org"), ("WTO", "wto.org"), ("OECD", "oecd.org"),
+    ("FAO|State of Food Security", "fao.org"), ("IEA|World Energy Outlook", "iea.org"), ("SIPRI", "sipri.org"), ("Freedom House|Freedom in the World", "freedomhouse.org"),
+    ("Transparency International|Corruption Perceptions Index", "transparency.org"), ("UNDP|Human Development (?:Report|Index)", "undp.org"), ("WMO|State of the Global Climate", "wmo.int"),
+    ("Global Carbon (?:Budget|Project)", "globalcarbonbudget.org"), ("CDC", "cdc.gov"), ("FDA", "fda.gov"), ("CBO", "cbo.gov"), ("EIA", "eia.gov"), ("ONS|Office for National Statistics", "ons.gov.uk"),
+    ("Eurostat", "ec.europa.eu"), ("ACM|Turing Award", "acm.org"), ("Abel Prize", "abelprize.no"), ("Pulitzer", "pulitzer.org"), ("Booker Prize", "thebookerprizes.com"), ("Fields Medal", "mathunion.org"),
+    ("Nobel", "nobelprize.org"), ("NeurIPS|NIPS", "neurips.cc"), ("ICML", "icml.cc"), ("ICLR", "iclr.cc"), ("CVPR|ICCV", "thecvf.com"), ("AAAI", "aaai.org"), ("KDD", "kdd.org"),
+    ("Stack Overflow Developer Survey", "survey.stackoverflow.co"), ("OWASP", "owasp.org"), ("CWE", "cwe.mitre.org"), ("CISA", "cisa.gov"), ("TOP500", "top500.org"), ("TIOBE", "tiobe.com"),
+    ("DORA|State of DevOps", "dora.dev"), ("Octoverse", "github.blog"), ("ISO \\d+", "iso.org"), ("IUCN|Red List", "iucnredlist.org"))]
+
+
 def _kept_by(query: str) -> list[str]:
-    return next((sites.split() for names, sites in KEEPERS if names.search(query)), [])
+    tables = [KEEPERS, PUBLISHERS] if newest_year(query) or looks_back(query) else [KEEPERS]
+    return next((sites.split() for table in tables for names, sites in table if names.search(query)), [])
 
 
 async def founding(query: str) -> list[Hit]:
@@ -818,6 +885,10 @@ async def founding(query: str) -> list[Hit]:
     page, title = ("constitution-transcript", "The Constitution of the United States: A Transcription") if not nth else \
         ("bill-of-rights-transcript", "The Bill of Rights: A Transcription") if nth <= 10 else ("amendments-11-27", "The Constitution: Amendments 11-27")
     return [Hit(f"https://www.archives.gov/founding-docs/{page}", title, "", None, 0, sure="The National Archives' own transcript")]
+
+
+OF_ANY_SITE = set("docs doc documentation help support blog status app web site online developers developer dev learn shop store official forum community news inc hq team".split())
+COMPARES = re.compile(r"\b(?:vs\.?|versus|or|compared? (?:to|with)|than|between|differences?)\b", re.I)
 
 
 def _owns(name: str, query: str) -> bool:
@@ -834,6 +905,10 @@ def _owns(name: str, query: str) -> bool:
     parts = labels[-1].split("-") if name.endswith(TEST_SITES) else labels[-2:-1]
     named = {w.lower() for w in _names(query)}
     first = re.match(r"\W*(\w+)", query)
+    if name.endswith(TEST_SITES):  # "mail-reviewer" is not the maker of Juniper Mail
+        parts = [p for p in parts if not re.fullmatch(r"p?(?=[a-f]*\d)[0-9a-f]{6,}", p) and p not in OF_ANY_SITE]
+        if not set(parts) <= set(re.findall(r"[a-z0-9]+", query.lower())):
+            return False
     if any(len(p) > 3 and (p in named or (first and p == first[1].lower())) for p in parts):
         return True
     # Names of several words, or with a dot in them: stackoverflow.com, nodejs.org, worldhappiness.report

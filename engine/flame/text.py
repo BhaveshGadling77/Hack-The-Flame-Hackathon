@@ -127,6 +127,12 @@ def day_said(text: str, day: str) -> str:
     return next((d for d in (day, next_day(day), next_day(day, -1)) if _written(text, d)), "")
 
 
+def version_form(version: str) -> str:
+    """A pattern for this version as people write it: 12.0 is also just called 12, but 12.1 is not."""
+    whole = re.sub(r"(?:\.0)+$", "", version)
+    return rf"(?<![\d.]){re.escape(whole)}(?:\.0)*(?!\.?\d)" if whole != version else rf"(?<![\d.]){re.escape(version)}(?!\d)"
+
+
 def _written(text: str, day: str) -> bool:
     y, m, d = day.split("-")
     month = next(k for k, n in MONTHS.items() if n == int(m))

@@ -114,24 +114,29 @@ class Filings:
                     return int(hit["_id"]), entity
         return None
 
-    async def _annual_only(self, number: int, since: str) -> list[dict]:
-        found = await self._json(f"https://efts.sec.gov/LATEST/search-index?q=%22annual%20report%22&forms=10-K,10-K405,20-F,40-F&ciks={number:010d}"
+    async def _by_search(self, number: int, since: str, forms: str = "10-K,10-K405,20-F,40-F") -> list[dict]:
+        """The reports of one kind that a company filed around a date, from the search over all filings."""
+        since = since or f"{time.gmtime().tm_year - 2}-01-01"
+        found = await self._json(f"https://efts.sec.gov/LATEST/search-index?q=%22{'quarterly' if forms == '10-Q' else 'annual'}%20report%22&forms={forms}&ciks={number:010d}"
                                  f"&dateRange=custom&startdt={since}&enddt={int(since[:4]) + 2}-03-31")
         rows = [(h["_id"].partition(":"), h["_source"]) for h in found["hits"]["hits"]]
         rows = [{"form": s["file_type"], "period": s["period_ending"] or "", "filed": s["file_date"], "id": i, "doc": doc} for (i, _, doc), s in rows
-                if s["file_type"] in ("10-K", "10-K405", "20-F", "40-F")]
+                if s["file_type"] in forms.split(",")]
         return sorted(rows, key=lambda r: r["filed"], reverse=True)
 
-    async def _list(self, number: int, since: str) -> list[dict]:
+    async def _list(self, number: int, since: str, quarter: bool = False) -> list[dict]:
         """A company's periodic reports, newest first, going back far enough to hold the date asked for."""
         if number not in self.lists:
-            self.lists[number] = [await self._json(f"https://data.sec.gov/submissions/CIK{number:010d}.json")]
+            try:
+                self.lists[number] = [await self._json(f"https://data.sec.gov/submissions/CIK{number:010d}.json")]
+            except Exception:  # the list is refusing us or out of order; the search is a service of its own
+                return await self._by_search(number, since, "10-Q" if quarter else "10-K,10-K405,20-F,40-F")
         book = self.lists[number]
         first = book[0]["filings"]
         if since and (not first["recent"]["filingDate"] or first["recent"]["filingDate"][-1] > since):
             older = [f["name"] for f in first["files"] if f["filingTo"] >= since]
             if len(older) > 3:  # banks file thousands of papers a year, so ask for the annual reports alone
-                return await self._annual_only(number, since)
+                return await self._by_search(number, since)
             older = [n for n in older if n not in [b.get("name") for b in book[1:]]]
             for name, page in zip(older, await asyncio.gather(*(self._json(f"https://data.sec.gov/submissions/{n}") for n in older))):
                 book.append({"name": name, "rows": page})
@@ -152,7 +157,7 @@ class Filings:
                 return []
             quarter = not form and QUARTER.search(query) or form and form[1].lower().replace("-", "") == "10q"
             day, year = _date_wanted(query), _year_wanted(query)
-            listed = await self._list(who[0], f"{day[:4] if day else year}-01-01" if day or year else "")
+            listed = await self._list(who[0], f"{day[:4] if day else year}-01-01" if day or year else "", bool(quarter))
             kinds = ("10-Q",) if quarter else ("10-K", "10-K405", "20-F", "40-F")
             rows = [r for r in listed if r["form"] in kinds] or [r for r in listed if not r["form"].endswith("/A")]
             asked = await self._pick(rows, day, year, bool(quarter), query, who[0])

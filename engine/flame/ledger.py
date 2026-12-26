@@ -156,7 +156,7 @@ def line_items(tables: list[tuple[str, str]], query: str, whose: str = "", most:
     dates = {find_date(m[0]) for m in re.finditer(r"[A-Z][a-z]+ \d{1,2},? \d{4}|\d{1,2} [A-Z][a-z]+ \d{4}|\d{4}-\d\d-\d\d", query)} - {None}
     years = set(YEAR.findall(query))
     wants = [found for ask, found in STATEMENTS if re.search(ask, query, re.I)] or [found for item, found in WHERE if re.search(item, query, re.I)][:1]
-    company = set(_terms(whose)) | {"compani", "company"}  # "The Coca-Cola Company" in a share price table is not a line item
+    company = set(_terms(whose)) | {"compani", "company"} | set(_terms("corporation corp incorporated inc co limited ltd plc group holdings"))  # "NVIDIA Corporation" in a share price table is not a line item
     company |= {w for w in asked if set(re.split(r"[-.']", w)) <= company}
     scored = []
     for n, (title, content) in enumerate(tables):
@@ -172,12 +172,14 @@ def line_items(tables: list[tuple[str, str]], query: str, whose: str = "", most:
                 if group - asked or group & ORDINARY or group <= company:
                     group = set()
                 continue
-            name = set(_terms(label)) | group
+            name, part = set(_terms(label)) | group, under
             solid = name - LOOSE
+            if re.match(r"\W*total\b", label, re.I):  # the sum closes its group
+                group = under = set()
             if not solid or solid - asked or solid <= company or solid <= {"balance", "report", "form", "year", "end"} or any(re.search(s, label, re.I) for s, _ in STATEMENTS):
                 continue
             weight = len(solid) + 0.4 * len(name & asked & LOOSE) - 0.3 * len((name - asked) & LOOSE)
-            weight += bool(under and under <= asked and under & ORDINARY and not solid & ORDINARY)  # "Intelligent Cloud", in the part headed "Revenue"
+            weight += bool(part and part <= asked and part & ORDINARY and not solid & ORDINARY)  # "Intelligent Cloud", in the part headed "Revenue"
             if weight > found.get(frozenset(solid), (0,))[0]:  # the first of two equal rows is the statement's own
                 found[frozenset(solid)] = (weight, i)
                 word_for_word.discard(frozenset(solid))

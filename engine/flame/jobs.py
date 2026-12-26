@@ -18,17 +18,18 @@ def _job(ask: str, page: str, *facts: tuple[str, str]) -> Job:
 
 
 JOBS = {
-    "pricing": _job("pricing", r"\bpric(?:e|es|ing)\b|\bbilling\b|\bfree tier\b",
+    "pricing": _job("pricing", r"\bpric(?:e|es|ing)\b|\bbilling\b|\bfree tier\b|\bplans\b",
                     (r"(?:\d|\bmillion|\bone)\b[^.\n]{0,70}\bfree\b|\bfree\b[^.\n]{0,90}(?:\d|\bmillion|\bone\b)", r"free\b|included\b|allowance"),
                     (r"[$€£]\s?\d[\d.,]*[^\n]{0,60}(?:\bper\b|/|\beach\b|\bmonth)", r"pric|costs?\b|rates?\b"),
                     (r"\b(?:rounded up|minimum (?:charge|commitment|duration)|you (?:are|are only|only) (?:charged|billed|pay)|pay (?:only )?for)\b", r"minimum|charge|bill")),
-    "security": _job("security encryption", r"\bsecur\w*|\bencrypt\w*|\bdata protection\b|\bisolation\b",
+    "security": _job("security encryption", r"\bsecur\w*|\bencrypt\w*|\bdata protection\b|\bisolation\b|\btrust cent(?:er|re)\b",
                      (r"\bcustomer[- ](?:managed|supplied|owned)\b[^.\n]{0,60}\bkeys?\b|\bkeys?\b[^.\n]{0,40}\bcustomer[- ]managed\b", r"keys?\b|encrypt"),
                      (r"\b(?:hypervisor|virtual machine monitor|VMM|micro-?VMs?|gVisor|Firecracker|KVM|hardware[- ](?:backed|based|virtuali\w+))\b", r"isolat|sandbox|virtual"),
                      (r"\b(?:sandbox\w*|(?:tenants?|customers?|instances?|functions?|containers?|tasks?|pods?|workloads?|projects?|databases?)\b[^.\n]{0,60}\bisolat\w+|isolat\w+[^.\n]{0,60}\b(?:tenants?|customers?|instances?|functions?|tasks?|pods?|workloads?|environments?|projects?|databases?))\b", r"isolat|sandbox|tenan"),
                      (r"\bencrypt\w*[^.\n]{0,80}\b(?:at rest|by default|AES)|\bat rest\b[^.\n]{0,60}\bencrypt", r"encrypt|at rest"),
                      (r"\b(?:IAM|RBAC|least[- ]privilege|managed identit\w+|service accounts?|access control)\b", r"access|identit|IAM\b|permission|auth"),
                      (r"\b(?:in transit|TLS|HTTPS)\b", r"in transit|TLS\b|HTTPS\b"),
+                     (r"\b(?:SOC ?[123]|ISO(?:/IEC)? ?27\d{3}|PCI[- ]DSS|FedRAMP|HIPAA|penetration tests?|pen ?tests?)\b", r"SOC\b|ISO\b|complian|certificat|audit"),
                      (r"\b(?:patch\w*|security (?:fix|update|bug)\w*|vulnerabilit\w+)\b[^.\n]{0,100}\b(?:\d+ (?:hours?|days?|weeks?)|weekly|monthly|daily|automatically|as soon as)\b", r"patch|vulnerabilit|updates?\b|bugs?\b")),
     "limits": _job("memory CPU timeout size limits quotas", r"\b(?:limits?|quotas?|constraints)\b",
                    (r"\bmemory\b[^\n]{0,120}\b\d[\d,.]*\s?[MGT]i?B\b|\b\d[\d,.]*\s?[MGT]i?B\b[^.\n]{0,60}\bmemory\b", r"memory"),
