@@ -121,6 +121,25 @@ class WebSearch:
             self.memo[key] = hits
         return hits
 
+    async def within(self, site: str, query: str) -> list[Hit]:
+        """Results from one site only, or nothing when no provider with a key can do that."""
+        key = (site, query)
+        if key in self.memo:
+            return self.memo[key]
+        for name, ask in (("YDC_API_KEY", self._you), ("BRAVE_API_KEY", self._brave), ("SERPER_API_KEY", self._serper)):
+            if not os.environ.get(name):
+                continue
+            try:
+                raw = await asyncio.wait_for(ask(f"site:{site} {query[:330]}", None, os.environ[name]), 4.5)
+            except Exception as e:
+                self.last_error = f"{ask.__name__.strip('_')}: {type(e).__name__}"
+                continue
+            hits = [Hit(u.split("#")[0], squash(t or ""), squash(s or "")[:600], past_date(d), i) for i, (u, t, s, d) in enumerate(raw) if netloc(str(u)).endswith(site)]
+            if hits:
+                self.memo[key] = hits
+                return hits
+        return []
+
     async def _json(self, method, url, **kw):
         r = await self.http.request(method, url, follow_redirects=True, timeout=7, **kw)
         r.raise_for_status()
