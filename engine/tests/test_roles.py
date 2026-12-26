@@ -1,5 +1,5 @@
 """What a page gives to someone with a certain job. All products and numbers are invented."""
-from flame.find import _role
+from flame.find import MOST, _role
 from flame.page import Page, Slice, as_tables, best_passages
 
 CHAT = "The harbour master walks along the pier every evening and greets the crews of all the ships that came in. " * 3
@@ -54,3 +54,7 @@ def test_a_second_choice_is_kept_short():
 
 def test_column_names_are_given_once():
     assert as_tables("Size | Price\nbig | $3\nSize | Price\nsmall | $1").count("Size") == 1
+
+
+def test_no_more_results_than_an_agent_reads():
+    assert MOST == 3

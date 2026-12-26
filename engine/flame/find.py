@@ -71,7 +71,7 @@ LOOKUPS_BY = 8.0  # when the reading starts even if a lookup is still under way.
 
 
 GATE = re.compile(r"[/.?&](?:log-?in|sign-?in|sso|auth|consent|captcha|challenge)\b", re.I)  # a page that stands in the way of the one asked for
-MOST = 5  # results. An agent reads the first few, and pays for all of them.
+MOST = 3  # results. An agent reads the first few, and pays for all of them.
 CAREFUL = re.compile(r"no longer current|needs a login|aimed at AI agents|different decision|about another case|job advert|older|latest|nothing newer|could not be read|not checked|repeats text|not a source|affiliate|undated|Not opened|still loading", re.I)
 
 
@@ -625,6 +625,8 @@ class Finder:
                 cards, most = named[:1] + [c for c in exact if c is not named[0]], 1 if len(named[0]["page"].text) < 36_000 else 2
             else:
                 cards, most = exact + [c for c in cards if c["fit"] < FITS], 3
+        elif most == MOST and not role_words and not case and cards and cards[0]["hit"].sure and cards[0]["page"]:
+            most = 2  # looked up by name at its source, so one more page to check it against is enough
         out = []
         for c in cards[:most]:
             title = scrub(c["title"])[0]
