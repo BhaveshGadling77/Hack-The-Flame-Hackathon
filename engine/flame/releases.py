@@ -13,7 +13,7 @@ LTS = re.compile(r"\bLTS\b|\blong[- ]term[- ](?:support|release)", re.I)
 RELEASE = re.compile(r"\b(?:releases?|released|came out|launch(?:ed)?|general(?:ly)? availab\w+)\b", re.I)
 ENDS = re.compile(r"\bend[- ]of[- ](?:life|support|maintenance)\b|\bEOL\b|\bsupport(?:ed)? (?:ends?|until|till)\b|\b(?:stop|end)s? (?:being )?support(?:ed|ing)?\b", re.I)
 VERSION = re.compile(r"\b(?:versions?|series|releases?|branch(?:es)?)\b", re.I)
-BEFORE = re.compile(r"\b(?:previous|prior|preceding|second[- ](?:newest|latest)|(?:one|series|version|release|LTS) before)\b", re.I)
+BEFORE = re.compile(r"\b(?:previous|prior|preceding|second[- ](?:newest|latest)|(?:one|series|version|release|LTS) (?:just |right )?before)\b(?:(?: to)?(?: the)?(?: very)? (?:newest|latest|most recent|current)\b)?", re.I)
 BOTH = re.compile(r"\b(?:two|both|newest|latest|most recent|current)\b", re.I)
 ABOUT_MONEY = re.compile(r"\b(?:press|earnings|news) releases?\b|\b(?:sales|revenues?|price|stock|shares?|10-?[kq])\b", re.I)
 WORDS = set("go express ember surface office consul vault nomad tails chef puppet salt bun composer commerce pixel chrome react next rust ruby swift kindle neo eclipse couchbase tower horizon".split())
@@ -25,7 +25,7 @@ DATES = re.compile(r"\b(?:as of|by|on|before|until)?\s*(?:[A-Z][a-z]{2,8}\.? \d{
 NOTES = {
     "nodejs": ["https://nodejs.org/en/blog/release/v{f}"],
     "ubuntu": ["https://documentation.ubuntu.com/release-notes/{v}/", "https://wiki.ubuntu.com/Releases"],
-    "go": ["https://go.dev/doc/devel/release", "https://go.dev/doc/go{v}"],
+    "go": ["https://go.dev/blog/go{v}", "https://go.dev/doc/devel/release", "https://go.dev/doc/go{v}"],
     "kubernetes": ["https://kubernetes.io/blog/{y}/{m}/{d}/kubernetes-v{v-}-release/"],
     "debian": ["https://www.debian.org/News/{y}/{y}{m}{d}"],
     "ruby": ["https://www.ruby-lang.org/en/news/{y}/{m}/{d}/ruby-{f-}-released/"],
@@ -34,8 +34,22 @@ NOTES = {
     "rails": ["https://guides.rubyonrails.org/{v_}_release_notes.html"],
     "linux": ["https://www.kernel.org/category/releases.html"],
     "oracle-jdk": ["https://www.oracle.com/java/technologies/javase/{v}-relnote-issues.html", "https://www.oracle.com/java/technologies/javase/{v}all-relnotes.html"],
+    "sqlite": ["https://www.sqlite.org/releaselog/{v_}_0.html"],
     "openssl": ["https://openssl-library.org/news/openssl-{v}-notes/"],
 }
+
+
+# Publishers whose own list of releases is finer than the index's: there "SQLite 3" is one line.
+OWN_LIST = {"sqlite": "https://www.sqlite.org/chronology.html"}
+
+
+def series_in(text: str) -> list[dict]:
+    """Every x.y series in a list of dated releases, with the day its first release came out."""
+    first: dict[str, tuple] = {}
+    for day, version in re.findall(r"^\W*(\d{4}-\d\d-\d\d)\W+v?(\d+(?:\.\d+)+)\b", text, re.M):
+        name = ".".join(version.split(".")[:2])
+        first[name] = min(first.get(name, (day, version)), (day, version))
+    return [{"name": n, "releaseDate": day, "latest": {}} for n, (day, _) in first.items()]
 
 
 def says(text: str, day: str) -> bool:
@@ -148,6 +162,9 @@ class Releases:
             if name not in self.known:
                 self.known[name] = await self._json(f"{name}/")
             about = self.known[name]
+            if name in OWN_LIST and not about.get("own"):
+                own = series_in("\n".join(s.content for s in (await self.load(OWN_LIST[name])).slices))
+                about = self.known[name] = about | ({"own": True, "releases": own} if own else {})
             wanted = self.choose(query, about["releases"])
             if not wanted:
                 return []

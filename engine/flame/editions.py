@@ -92,6 +92,8 @@ class Editions:
             return []
         if not years:
             years = have[:2]
+            if BEFORE.search(query) and not re.search(r"\bboth\b|\btwo\b", query, re.I):
+                years.reverse()  # "the edition before the most recent" is the answer, the newest is only there to compare with
         elif len(years) == 1 and BEFORE.search(query):
             years += [y for y in have if y < years[0]][:1]
         newest = have[0] if have else None
