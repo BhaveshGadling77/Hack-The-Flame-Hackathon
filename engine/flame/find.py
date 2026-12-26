@@ -2,6 +2,7 @@
 import asyncio
 import re
 import time
+from collections import Counter
 from dataclasses import replace
 from urllib.parse import urldefrag, urlsplit
 
@@ -12,7 +13,7 @@ from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
 from .guard import is_attack, scrub
-from .jobs import BESIDE, has_facts, its_page, job
+from .jobs import BESIDE, has_facts, its_page, job, subject
 from .laureates import look_up as laureates
 from . import contents, registries, versions
 from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
@@ -100,12 +101,13 @@ class Finder:
                 return {"error": {"code": "internal", "message": f"Web search is unavailable, so nothing was searched. {clip(self.web.last_error, 160)}"}}
             return {"results": []}
 
-        order = _prerank(hits, query, role_words)
+        about = subject(query, role_words)
+        order = _prerank(hits, about, role_words)
         if so_far is not None:  # if the call runs out of time, this is still an answer
             so_far[:] = [{"url": h.url, "title": clip(scrub(h.title)[0] or "Untitled", 160), "date": h.date, "trust": 0.5,
                           "why": clip(h.sure or "Found by search, but there was no time to read it.", 300)} for h in order[:6]]
         pages = await self._read(order[:24 if search_url else 16], hits, query, search_url, account, start, bool(days or role))
-        results = self._rank(hits, pages, query, role, role_words, days, 10 if search_url else MOST)
+        results = self._rank(hits, pages, about, role, role_words, days, 10 if search_url else MOST)
         any_exact = any(r["exact"] for r in results[:1])
         if role_words:  # /inspect is not told the role, so remember whose answer each page is
             for r in results[:3]:
@@ -166,9 +168,10 @@ class Finder:
     async def _web(self, query, role, hint, days) -> list[Hit]:
         asks, begun = [query], time.monotonic()
         if role:
-            product, need = " ".join(_names(query)), job(_role(role)[0])
-            asks = [f"{query} {role}"] + ([f"{product} {need.ask}" if product and need else f"{query} {' '.join(hint.split()[:3])}"] if hint else []) + asks
-            if hint and (core := _core(query, hint)) != query:
+            about, need = subject(query, _role(role)[0]), job(_role(role)[0])
+            product = " ".join(_names(about))
+            asks = [f"{about} {role}"] + ([f"{product} {need.ask}" if product and need else f"{query} {' '.join(hint.split()[:3])}"] if hint else []) + asks
+            if hint and (core := _core(about, hint)) != about:
                 asks.append(f"{core} {' '.join(hint.split()[:2])}")
         elif len(query) > 70:
             asks.append(" ".join(w for w in re.findall(r"[\w'.-]+", query) if words(w))[:200])
@@ -234,10 +237,9 @@ class Finder:
     async def _from_index(self, hits, query, role) -> list[Hit]:
         """The pages that the maker's own manual lists for just what this job needs, whether or not a search returned them."""
         names = words(" ".join(_names(query)))
-        manuals = sorted((h for h in hits if MANUAL.search(h.url) and _owns(host(h.url), query)), key=lambda h: h.rank - 9 * coverage(names, words(f"{h.title} {h.url}")))
-        if not manuals:
+        shelves = _manuals([h for h in hits if MANUAL.search(h.url) and _owns(host(h.url), query)], names)
+        if not shelves:
             return []
-        shelves = list({contents.folders(h.url)[0]: h.url for h in manuals[::-1]}.values())[::-1][:3]  # the best page of up to three manuals
         folder, pages = next((x for x in await asyncio.gather(*(contents.pages_of(self.engine.fetcher, u) for u in shelves)) if x[1]), ("", []))
         role_words, hint = _role(role)
         whole_site = urlsplit(folder).path.count("/") < 3  # it lists other products as well
@@ -431,7 +433,8 @@ class Finder:
                 on_it = its_page(need, h.url, c["title"], names)
                 score += 1.1 * on_it - 0.4 * bool(BESIDE.search(h.url)) + 1.0 * (on_it > 0.4 and page is not None) * has_facts(need, page.text if page else "")
             if role_words:
-                score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
+                # What the maker's own page has for a known job was just looked up in it. How often it uses the job's words says little more.
+                score += (0.25 if need and need.facts and owner else 0.65) * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
             if known and page and (about == 1 or not names and cov >= 0.7):
                 score += 0.3
             if who and not h.sure:  # a question about the person's life wants biographies, one about the thing wants pages about the thing
@@ -527,6 +530,10 @@ class Finder:
         for i, original in copies.items():  # a copy never outranks the page it repeats
             if (j := first_at.get(original)) is not None and j != i and j not in copies:
                 cards[i]["score"] = min(cards[i]["score"], cards[j]["score"] - 0.01)
+        homes = Counter(_owner(_address(c)) for c in cards if c["owner"] and c["page"])
+        for c in cards:  # one page on two of the maker's sites ("quack.com/pricing", "quack.eu/pricing"): the main site is the one that most of the others are on
+            if c["owner"] and any(homes[_owner(_address(o))] > homes[_owner(_address(c))] and _path(o) == _path(c) != "" for o in cards if o["owner"] and o["page"]):
+                c["score"] -= 0.4
         cards.sort(key=lambda c: -c["score"])
         at = [i for i, c in enumerate(cards) if c["hit"].sure and c["page"]]  # looked up in a set order: the release asked for, then its neighbour
         for i, c in zip(at, sorted((cards[i] for i in at), key=lambda c: order_found[id(c["hit"])])):
@@ -568,7 +575,7 @@ class Finder:
         seen, kept = set(), []
         for c in cards:  # one page in five languages, or under two addresses, is one page
             parts = urlsplit(c["hit"].url)
-            same = {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/|$)", "", parts.path).rstrip("/"), "" if len(c["body"]) > 300 and c["page"] else parts.query, c["body"][:1500])}
+            same = {(_owner(_address(c)), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/|$)", "", parts.path).rstrip("/"), "" if len(c["body"]) > 300 and c["page"] else parts.query, c["body"][:1500])}
             same |= {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/)", "", parts.path).rstrip("/"), parts.query)}
             same |= {(_owner(c["hit"].url), c["title"], c["body"][:1500])} if len(c["body"]) > 1500 else set()
             same |= {urldefrag(c["hit"].url)[0]} if len(c["body"]) > 1500 else set()
@@ -594,6 +601,10 @@ class Finder:
             out.append({"url": _address(c), "title": clip("Untitled" if not title or is_attack(title) else title, 100), "date": c["date"],
                         "trust": round(c["trust"], 2), "why": _brief(c["why"]), "exact": c["fit"] >= FITS})
         return out
+
+
+def _path(card) -> str:
+    return urlsplit(_address(card)).path.strip("/").lower()
 
 
 def _address(card) -> str:
@@ -706,6 +717,16 @@ def _prerank(hits, query, role_words) -> list[Hit]:
     return sorted(hits, key=lambda h: -score[id(h)])
 
 
+def _manuals(hits: list[Hit], names: list[str]) -> list[str]:
+    """One page each of up to three manuals, the best first. A manual that knows only half of the name is about something else."""
+    about = {id(h): coverage(names, words(f"{h.title} {h.url}")) if names else 1.0 for h in hits}
+    best: dict[str, str] = {}
+    for h in sorted(hits, key=lambda h: h.rank):
+        if about[id(h)] == max(about.values()):
+            best.setdefault(contents.folders(h.url)[0], h.url)
+    return list(best.values())[:3]
+
+
 def _names(query: str) -> list[str]:
     """Proper names in the question: capitalised words that are not just the start of a sentence."""
     if case := CASE.search(query):
@@ -714,7 +735,8 @@ def _names(query: str) -> list[str]:
     for m in re.finditer(r"[A-Z][\w'-]*", query):
         before = query[: m.start()].rstrip()
         first = not before or (before[-1] in ".?!" and not re.search(r"\b(?:vs?|Dr|Mr|Mrs|Ms|St|No)\.$", before))
-        if words(m.group()) and len(m.group()) > 1 and (not first or re.match(r"[^.?!]*?\s+(?:v\.?\s+)?[A-Z]", query[m.end():])):
+        alone = m.group() == query.strip() or bool(re.search(r"[a-z][A-Z]", m.group()))  # "Quackle", "QuackCloud pricing"
+        if words(m.group()) and len(m.group()) > 1 and (not first or alone or re.match(r"[^.?!]*?\s+(?:v\.?\s+)?[A-Z]", query[m.end():])):
             out.append(m.group())
     return out
 
@@ -792,7 +814,7 @@ def _copies(cards, case=None, makers=()) -> dict[int, str]:
         for j in order[:pos]:
             small = min(len(grams[i]), len(grams[j]))
             twice = own[i] and own[j]  # one ruling filed under two case numbers
-            if _owner(cards[i]["hit"].url) == _owner(cards[j]["hit"].url) and i not in lists and not twice:
+            if (_owner(cards[i]["hit"].url) == _owner(cards[j]["hit"].url) or i in makers and j in makers) and i not in lists and not twice:
                 continue  # one publisher repeating itself is not a fake second opinion
             alike = 0.8 if twice else 0.12 if i in lists and j in lists else 0.3  # the same picks in the same order is copying, even if reworded
             same_list = min(len(picks[i]), len(picks[j])) >= 4 and picks[i][:4] == picks[j][:4]
