@@ -16,7 +16,7 @@ from .cases import CASE, names_case, trusted
 from .fetch import Reply
 from .ligatures import lost_letters, restore
 from .guard import WEAK, is_attack, scrub, sentences, strip_invisible
-from .text import age_days, bm25, clip, coverage, est_tokens, find_date, past_date, slug, squash, words
+from .text import address_date, age_days, bm25, clip, coverage, est_tokens, find_date, past_date, slug, squash, words
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 MAX_SLICE = 420  # tokens
@@ -29,10 +29,12 @@ BLOCK = set(
 UGC = re.compile(r"(?:^|[\s_-])(?:comments?|reviews?|repl(?:y|ies)|testimonials?|user-?content|ugc|guestbook)(?:$|[\s_-])", re.I)
 TABBED = re.compile(r"tab|accordion|collaps|panel|faq|expand|toggle|carousel|slide", re.I)
 OUTDATED = re.compile(
-    r"\b(?:superseded|replaced) by\b|\bno longer (?:current|maintained|supported|in force|valid|applies|up to date)\b|"
+    r"\b(?:superseded|replaced) by\b|\bno longer (?:current|in force|valid|applies|up to date)\b|"
+    r"\b(?:this|you are (?:viewing|reading)|you're (?:viewing|reading))\b[^.\n]{0,60}\bno longer (?:maintained|supported|updated)\b|"  # "Windows 7 is no longer supported" says nothing about the page
     r"\b(?:this|you are (?:viewing|reading)|you're (?:viewing|reading)|these)\b[^.\n]{0,60}\b(?:archived|deprecated|outdated|out of date|obsolete|retired|withdrawn|superseded|repealed|older version|old version|previous version)\b|"
     r"\b(?:is|are) not (?:updated|revised|kept up to date|maintained)\b(?! (?:in real|live|hourly|daily))|\bmay (?:be out of date|not be (?:current|up to date))\b|"
     r"\b(?:newer|latest|current) (?:version|edition|release|guide|page)\b[^.\n]{0,30}\b(?:available|here|is at|see)\b|^\W*(?:archived|deprecated|superseded|obsolete|outdated)\b", re.I)
+ITSELF = re.compile(r"\bthis (?:\w+ )?(?:page|document|documentation|docs?|version|article|guide|guidance|policy|rule|register|notice|standard|edition|post|content|site)\b|\byou(?: are|'re) (?:viewing|reading)\b", re.I)
 LOCKED = re.compile(
     r"\b(?:sign|log) ?in (?:to|or (?:register|sign up|join)|required|with)\b|\bplease (?:log|sign) ?in\b|\b(?:must|need to) (?:be )?(?:logged|log|signed|sign) ?in\b|"
     r"\b(?:members?|subscribers?) only\b|\bsession (?:has )?expired\b|\b(?:login|sign-in|authentication) required\b|\bsubscribe to (?:continue|read|unlock)\b|"
@@ -205,6 +207,11 @@ def _attrs(el) -> str:
     return " ".join([*el.get("class", []), el.get("id") or "", el.get("itemprop") or ""])
 
 
+def by_visitors(attrs: str) -> bool:
+    """Is this the comments or reviews part of a page? "comment-list" is. A post named "on-our-paper-review-process" is not."""
+    return any(UGC.search(t) and len(re.split(r"[-_]+", t)) <= 4 and not re.match(r"(?:category|tag|postname|term|topic|author|has|no|with|hide|show)-|comments?-(?:open|closed|off)", t, re.I) for t in attrs.split())
+
+
 class Walker:
     def __init__(self, page: Page, base: str):
         self.page, self.base = page, base
@@ -231,7 +238,7 @@ class Walker:
             if not isinstance(c, Tag) or c.name in SKIP:
                 continue
             name, attrs = c.name, _attrs(c)
-            is_ugc = ugc or bool(UGC.search(attrs)) or "Review" in str(c.get("itemtype", ""))
+            is_ugc = ugc or by_visitors(attrs) or "Review" in str(c.get("itemtype", ""))
             is_alert = alert or c.get("role") in ("alert", "status", "note") or bool(
                 re.search(r"\b(?:alert|banner|notice|warning|callout|deprecat\w*|admonition)\b", attrs, re.I))
             if (name in ("nav", "footer") or name == "header" and _masthead(c)) and not is_alert:
@@ -394,7 +401,7 @@ def _page_date(soup) -> str | None:
                 got["shownUpdate"] = max(d, got.get("shownUpdate") or "")
             shown = shown or d
     first = next((past_date(t.get("datetime") or t.get_text()) for t in soup.find_all("time")
-                  if not UGC.search(" ".join(_attrs(p) for p in t.parents if isinstance(p, Tag)))), None)
+                  if not by_visitors(" ".join(_attrs(p) for p in t.parents if isinstance(p, Tag)))), None)
     return got.get("shownUpdate") or got.get("dateModified") or got.get("datePublished") or shown or first
 
 
@@ -570,7 +577,7 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     page.title = clip(short_caption(scrub(squash(title) or (squash(h1.get_text(" ")) if h1 else ""), False, "")[0]), 160)
     base = soup.find("base", href=True)
     base_url = urljoin(reply.url, base["href"]) if base else reply.url
-    page.date = _page_date(soup)
+    page.date = _page_date(soup) or address_date(reply.url)
     body = soup.body or soup
     if re.search(r"\bv\. ", page.title) and (not page.date or trusted(reply.url)):  # a ruling: "Decided: August 5, 2008"
         opening = "\n".join(x.strip() for x in body.get_text("\n")[:12000].split("\n") if x.strip())
@@ -641,7 +648,7 @@ def parse_html(reply: Reply, css: str = "") -> Page:
         if b.ugc or b.kind in ("table", "chart") or len(b.text) > 500:
             continue
         seen += 1
-        if (b.alert or seen <= 6) and OUTDATED.search(b.text):
+        if (b.alert and (seen <= 12 or ITSELF.search(b.text)) or seen <= 6) and OUTDATED.search(b.text):
             page.outdated = True
             page.successor = b.href or max(((coverage(words(t), words(b.text)), u) for u, t in page.links if len(words(t)) > 1), default=(0, None), key=lambda p: p[0])[1]
             if not b.href and page.successor and not any(u == page.successor and coverage(words(t), words(b.text)) > 0.6 for u, t in page.links):
@@ -689,15 +696,23 @@ def parse_html(reply: Reply, css: str = "") -> Page:
 SPLIT_WORD = re.compile("[\x02\xad\ufffe]\n?")  # what PDFs leave behind where a word was split over two lines
 
 
+def _plain_blocks(texts, fix) -> list[Block]:
+    return [Block(t, n, k) for n, text in enumerate(texts)
+            for k, t in [("heading", f"Page {n + 1}"), *(("text", x) for x in _paragraphs(fix(SPLIT_WORD.sub("", text.replace("\r", "")))))]]
+
+
 def parse_pdf(reply: Reply, quick: bool = False) -> Page:
+    if reply.texts is not None:  # a very large one, read in place
+        page = _finish_pdf(reply, reply.meta, _plain_blocks(reply.texts, restore if lost_letters(" ".join(reply.texts[:8])) else str), quick)
+        if len(reply.texts) < reply.count:
+            page.warn("partial", f"This PDF is very large ({reply.large // 1_000_000} MB). Pages 1 to {len(reply.texts)} of {reply.count} were read so far. Ask again in a minute for the rest.")
+        return page
     import pdfplumber
     import pypdfium2
     fast = pypdfium2.PdfDocument(reply.body)
     fix = restore if lost_letters(" ".join(fast[n].get_textpage().get_text_bounded() for n in range(min(len(fast), 8)))) else str
     if quick or len(fast) > 40:  # layout analysis is slow, so only short documents get it
-        return _finish_pdf(reply, fast.get_metadata_dict(), [
-            Block(t, n, k) for n in range(min(len(fast), 60 if quick else 1500))
-            for k, t in [("heading", f"Page {n + 1}"), *(("text", x) for x in _paragraphs(fix(SPLIT_WORD.sub("", fast[n].get_textpage().get_text_bounded().replace("\r", "")))))]], quick)
+        return _finish_pdf(reply, fast.get_metadata_dict(), _plain_blocks((fast[n].get_textpage().get_text_bounded() for n in range(min(len(fast), 60 if quick else 1500))), fix), quick)
     blocks = []
     with pdfplumber.open(io.BytesIO(reply.body)) as pdf:
         meta = pdf.metadata or {}

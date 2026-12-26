@@ -29,6 +29,10 @@ class Reply:
     body: bytes
     rendered: bool = False
     charts: list = field(default_factory=list)
+    large: int = 0  # the size of a PDF that is too large to fetch whole. `body` then holds only its first part.
+    texts: list | None = None  # the text of its pages, once read
+    count: int = 0  # how many pages it has
+    meta: dict = field(default_factory=dict)
 
     @property
     def ctype(self) -> str:
@@ -135,13 +139,18 @@ class Fetcher:
                     if r.status_code in (301, 302, 303):
                         method, data = "GET", None
                     continue
-                body = await self._body(r, method)
-                return Reply(url, r.status_code, {k.lower(): v for k, v in r.headers.items()}, body)
+                body, large = await self._body(r, method)
+                return Reply(url, r.status_code, {k.lower(): v for k, v in r.headers.items()}, body, large=large)
         raise Blocked("Too many redirects.")
 
-    async def _body(self, r, method: str) -> bytes:
-        """Read a reply. If a large file crawls in, fetch the rest of it in several parts at once instead of giving up on it."""
+    async def _body(self, r, method: str) -> tuple[bytes, int]:
+        """Read a reply. If a large file crawls in, fetch the rest of it in several parts at once instead of giving up on it.
+        A PDF that would still take too long is left to be read in place: then its size is returned with what has arrived."""
         chunks, total = [], int(r.headers.get("content-length") or 0)
+        whole_file = method == "GET" and r.status_code == 200 and r.headers.get("accept-ranges") == "bytes" and not r.headers.get("content-encoding")
+        pdf = "pdf" in r.headers.get("content-type", "")
+        if whole_file and pdf and total > MAX_BYTES:
+            return b"", total
 
         async def read():
             size = 0
@@ -150,24 +159,25 @@ class Fetcher:
                 size += len(chunk)
                 if size > MAX_BYTES:
                     break
-        if not (method == "GET" and r.status_code == 200 and 400_000 < total <= MAX_BYTES and r.headers.get("accept-ranges") == "bytes"
-                and not r.headers.get("content-encoding")):
+        if not (whole_file and 400_000 < total <= MAX_BYTES):
             await read()
-            return b"".join(chunks)
+            return b"".join(chunks), 0
         whole, rest = asyncio.create_task(read()), None
         try:
             await asyncio.wait({whole}, timeout=2.5)
             if not whole.done() and sum(map(len, chunks)) < total * 0.6:
                 have = b"".join(chunks)
+                if pdf and total > 8_000_000 and (total - len(have)) / max(1, len(have) / 2.5 * 4) > 9:
+                    return have, total
                 rest = asyncio.create_task(self._parts(r, len(have), total))
                 while not (whole.done() and rest.done()):
                     await asyncio.wait({t for t in (whole, rest) if not t.done()}, return_when=asyncio.FIRST_COMPLETED)
                     if rest.done() and not rest.exception():
-                        return have + rest.result()
+                        return have + rest.result(), 0
                     if whole.done() and not whole.exception():
                         break
             await whole
-            return b"".join(chunks)
+            return b"".join(chunks), 0
         finally:
             for t in (whole, rest):
                 if t and not t.done():
@@ -186,6 +196,26 @@ class Fetcher:
                 raise RuntimeError("This site does not send files in parts.")
             return got.content
         return b"".join(await asyncio.gather(*(part(a) for a in range(start, total, step))))
+
+    def piece(self, reply: Reply, session: Session | None = None):
+        """A function that fetches any part of this file."""
+        headers = {"Accept-Encoding": "identity"}
+        if session and session.allows(reply.url) and session.cookies:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in session.cookies.items())
+
+        async def fetch(a: int, b: int) -> bytes:
+            for attempt in range(3):
+                try:
+                    await self.check(reply.url)
+                    got = await self.http.get(reply.url, headers=headers | {"Range": f"bytes={a}-{b - 1}"})
+                    if got.status_code == 206 and len(got.content) == b - a:
+                        return got.content
+                except httpx.TransportError:
+                    if attempt == 2:
+                        raise
+                await asyncio.sleep(0.2 * attempt)
+            raise RuntimeError("This site does not send files in parts.")
+        return fetch
 
     async def get(self, url: str, session: Session | None = None, timeout=None) -> Reply:
         for attempt in (0, 1):

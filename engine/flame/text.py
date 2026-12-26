@@ -100,5 +100,14 @@ def past_date(text: str | None) -> str | None:
     return d if d and date.fromisoformat(d) <= date.today() + timedelta(days=1) else None
 
 
+_IN_ADDRESS = re.compile(r"(?<!\d)(20[0-3]\d)([-/]?)(0[1-9]|1[0-2])\2(0[1-9]|[12]\d|3[01])(?!\d)")
+
+
+def address_date(url: str) -> str | None:
+    """Press releases and news often carry their date in the address: /2026/12/09/ or statement20261209a.htm"""
+    m = _IN_ADDRESS.search(url)
+    return past_date(f"{m[1]}-{m[3]}-{m[4]}") if m else None
+
+
 def age_days(iso: str | None) -> int | None:
     return (date.today() - date.fromisoformat(iso)).days if iso else None

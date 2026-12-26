@@ -3,6 +3,7 @@ import asyncio
 import re
 from datetime import date
 
+from .text import words
 from .web import Hit
 
 NEWEST = re.compile(r"\b(?:most recent|(?:the )?(?:very )?(?:latest|newest)|current(?:ly)?|this year'?s?|up[- ]to[- ]date|as of (?:now|today))\b", re.I)
@@ -23,6 +24,34 @@ def by_year(query: str) -> list[str]:
         return []
     core, year = re.sub(r"\s+", " ", NEWEST.sub(" ", query)).strip(), date.today().year
     return [f"{core} {year}", f"{core} {year - 1}"]
+
+
+ORDINALS = {w: n for n, w in enumerate("first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth".split(), 1)}
+
+
+def series(title: str) -> dict[str, tuple]:
+    """The numbers that place this in a series: a year, an edition ("Fourth", "12th", "AR6") or a version ("PostgreSQL 19.1")."""
+    out = {}
+    if years := [int(y) for y in re.findall(r"(?<![\d.])(20[0-3]\d)(?![\d.])", title) if int(y) <= date.today().year + 1]:
+        out["year"] = (max(years),)
+    if m := re.search(r"\b(\d{1,3})(?:st|nd|rd|th)\b|\b(" + "|".join(ORDINALS) + r")\b|\bAR(\d)\b", title, re.I):
+        out["edition"] = (int(m[1] or m[3] or ORDINALS[m[2].lower()]),)
+    if m := re.search(r"\b(?:[A-Z][\w.]*[A-Za-z]|version|release)(?:\s*\(20\d\d\))?[\s:(]+v?(\d{1,2}(?:\.\d{1,3}){0,2})(?![\d%])\b", title):
+        out["version"] = tuple(map(int, m[1].split(".")))
+    return out
+
+
+def newer(title: str, other: str) -> bool:
+    """Is `other` a later item of the same series as `title`? "IPCC Fourth Assessment Report" -> "Sixth Assessment Report"."""
+    mine, theirs = series(title), series(other)
+    kind = next((k for k in ("year", "edition", "version") if k in mine and k in theirs), None)
+    n = min(len(mine[kind]), len(theirs[kind])) if kind else 0  # "26" and "26.13" may well be the same one
+    if kind is None or theirs[kind][:n] <= mine[kind][:n]:
+        return False
+    a, b = ({w for w in words(t.split(" | ")[0].split(" - ")[0]) if not re.search(r"\d", w) and w not in ORDINALS} for t in (title, other))
+    if kind == "version":  # the same product is enough
+        return bool(set(words(title)[:1]) & b or set(words(other)[:1]) & a)
+    return len(a & b) >= 2 and len(a & b) / min(len(a), len(b)) >= 0.6 or bool(a) and a == b
 
 
 def newest_year(query: str) -> bool:

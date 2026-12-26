@@ -5,14 +5,14 @@ import time
 from urllib.parse import urlsplit
 
 from .cases import CASE, another_decision, archived, by_citation, names_case, official_copy, readable, trusted, worth_reading_first
-from .editions import Editions, by_year, gather_quietly, newest_year
+from .editions import BEFORE, Editions, by_year, gather_quietly, newer, newest_year, series, years_asked
 from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
 from .guard import is_attack, scrub
 from .page import RELATED, Page
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, look_up as encyclopedia
-from .text import age_days, bm25, clip, coverage, words
+from .text import address_date, age_days, bm25, clip, coverage, words
 from .web import Hit, WebSearch, fill_search_url, read_results
 
 # What each kind of job usually needs from a page. The role's own words are always used too.
@@ -38,6 +38,11 @@ LISTICLE = re.compile(r"\b(?:top|best)\s+\d+\b|\b\d+\s+(?:best|top)\b|\bultimate
 AFFILIATE = re.compile(r"affiliate|earn(?:s)? (?:a |us )?(?:small )?commission|sponsored (?:post|content|by)|paid partnership|we may (?:earn|receive|be compensated)", re.I)
 FIRSTHAND = re.compile(
     r"\b(?:we|i)(?:'ve| have)? (?:ran|run|measured|tested|benchmarked|timed|compared|recorded|deployed|used)\b|\b(?:our|my) (?:tests?|benchmarks?|measurements?|results?|setup|methodology)\b|\braw (?:data|results)\b|\btest (?:setup|rig)\b", re.I)
+# A site's forum, mailing list or user pages are its visitors speaking, not its owner.
+VISITORS = re.compile(r"/(?:message-id|pipermail|mailman\d?|mailing-?lists?|list-archives?|forums?|community|discuss(?:ions?)?|questions?|threads?|issues|users?|t)/|//(?:forums?|community|discuss|lists?|groups|answers|users?)\.", re.I)
+OWN_SITE = "Official website"
+SEARCH_PAGE = re.compile(r"[?&](?:s|search|keyword|search_query)=[^&]+|/search(?:/|\?|$)", re.I)
+QUIZ = re.compile(r"//(?:www\.)?(?:huggingface\.co/datasets|kaggle\.com/(?:datasets|code|competitions))/", re.I)
 OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|gob)\.[a-z]{2}$")
 
 
@@ -89,8 +94,8 @@ class Finder:
             self._prepare(r["url"], account)
         return {"results": results}
 
-    def _prepare(self, url: str, account=None):
-        task = asyncio.create_task(self.engine.load(url, account, full=True))
+    def _prepare(self, url: str, account=None, full: bool = True):
+        task = asyncio.create_task(self.engine.load(url, account, full=full))
         self.preparing.add(task)
         task.add_done_callback(lambda t: (self.preparing.discard(t), t.cancelled() or t.exception()))
 
@@ -143,7 +148,14 @@ class Finder:
         lookups = [self.filings.look_up(query), self.editions.look_up(query)]
         if not role and not case:
             lookups.append(encyclopedia(self.engine.fetcher, query))
-        originals = asyncio.create_task(gather_quietly(*lookups, patience=8))
+
+        async def begin(lookup):
+            found = await lookup
+            for h in found or []:
+                if h.sure:  # certain to be read, so start now instead of after the web search
+                    self._prepare(h.url, full=False)
+            return found
+        originals = asyncio.create_task(gather_quietly(*map(begin, lookups), patience=8))
         tasks = [asyncio.create_task(self.web.search(q, days)) for q in asks]
         for patience in (5, 4.5):  # don't let one slow search use up the time needed to read pages
             await asyncio.wait(tasks, timeout=patience)
@@ -154,7 +166,7 @@ class Finder:
             t.cancel()
         hits = [h for hits in [*(x or [] for x in await originals), *got] for h in hits]
         for h in hits:
-            h.url = readable(h.url)
+            h.url = readable(re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url))  # "https://anything@site.org/" is just site.org
         return by_citation(query) + hits
 
     async def _read(self, first, hits, query, search_url, account, start) -> dict[str, Page]:
@@ -179,7 +191,7 @@ class Finder:
                         self.shut.add(h.url)
                 elif not (page := t.result()).blank or page.locked or page.status in (404, 410):
                     pages[h.url] = page
-                    if t in promising or h in first:
+                    if t in promising or h in first or h.title == OWN_SITE:
                         fresh[h.url] = page
                 else:  # loaded but blank: not evidence of anything
                     self.shut.add(h.url)
@@ -198,15 +210,22 @@ class Finder:
     def _follow(self, pages: dict[str, Page], hits, query, search_url) -> list[Hit]:
         """One hop: newer versions, amendments, notices and original sources that search did not return."""
         q, known, out, case = words(query), {h.url.rstrip("/") for h in hits}, {}, CASE.search(query)
+        wants_newest = newest_year(query)
         for url, page in pages.items():
+            about_it = coverage(words(page.title.split(" - ")[0]), q) == 1
             for link, text in page.links:
                 if link.rstrip("/") in known or link in out or link == page.url:
+                    continue
+                if about_it and re.fullmatch(r"official (?:web)?site", text.strip(), re.I) and ENCYCLOPEDIA.search(host(url)):
+                    out[link] = (4, Hit(link, OWN_SITE, rank=3))  # the encyclopedia says whose word counts on this
                     continue
                 same = netloc(link) == netloc(url) or (host(link).endswith(TEST_SITES) and host(url).endswith(TEST_SITES))
                 if not same or re.search(r"\.(?:png|jpe?g|gif|css|js|zip|svg)$|/(?:login|logout|signup|search|cart)\b", link):
                     continue
                 score = 1.5 * coverage(q, words(text)) + bool(RELATED.search(text)) + 3 * (link == page.successor)
                 score += 3 * (trusted(url) and names_case(text, case))  # a law library's summary, linking to the full ruling
+                if wants_newest and (at := series(text)) and newer(page.title, text):
+                    score += 2 + max(v[0] for v in at.values()) / 10_000  # a later edition of the page we have
                 if score >= (0.5 if search_url else 1.8):
                     out[link] = (score, Hit(link, text, rank=6))
         return [h for _, h in sorted(out.values(), key=lambda p: -p[0])[: 8 if search_url else 4]]
@@ -223,10 +242,14 @@ class Finder:
             title = (page.title if page else "") or h.title
             own = [s.content for s in page.slices if not s.ugc] if page else []
             body = "\n".join(own) if own else (page.text if page else "") or h.snippet
+            if not h.sure and quotes_the_question(query, h.url, f"{h.snippet}\n{body}"):
+                continue  # a list of test questions with their answers is not a source for any of them
             cards.append({"hit": h, "page": page, "title": title, "body": body, "doc": words(title) * 3 + words(h.snippet) + words(body)[:6000],
-                          "date": (page.date if page else None) or h.date})
+                          "date": (page.date if page else None) or h.date or address_date(h.url)})
         if not cards:
             return []
+        wants_newest = newest_year(query) or bool(days)
+        good = [c for c in cards if c["page"] and coverage(q, c["doc"]) >= 0.6] if wants_newest else []
         rel, docs = bm25(q, [c["doc"] for c in cards]), [c["doc"] for c in cards]
         for_role = bm25(role_words, docs) if role_words else [0] * len(cards)
         for_role = [x * coverage(q, d) for x, d in zip(for_role, docs)]  # suiting the job only counts on pages about the question
@@ -243,10 +266,10 @@ class Finder:
             h, page, text = c["hit"], c["page"], f"{c['title']}\n{c['body']}"
             name, why = host(h.url), []
             listicle = bool(LISTICLE.search(c["title"])) or urlsplit(h.url).path.count("top-10") > 0
-            paid = h.ad or (page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"]))
+            paid = h.ad or not ENCYCLOPEDIA.search(name) and ((page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"])))
             tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) >= 10 and not (paid and listicle)
             court = official_copy(h.url) and about_case(query, text)
-            owner = (_owns(name, query) or court) and not listicle
+            owner = (_owns(name, query) and not (VISITORS.search(h.url) and not name.endswith(TEST_SITES)) or court) and not listicle
             official = bool(OFFICIAL.search(name)) and not (case and name.endswith(".edu")) or owner  # a university's article on a case is not the case
             library = bool(case) and not official and trusted(h.url) and names_case(text[:1500], case)
             primary = not official and bool(PRIMARY.search(name.replace("-", " ")))  # where a rule itself is published, not talk about it
@@ -327,6 +350,19 @@ class Finder:
                     why.append(f"older than the {days} days asked for")
             elif c["date"] and len(dates) > 1 and dates[0] != dates[-1]:
                 score += 0.06 * dates.index(c["date"]) / (len(dates) - 1)
+            if wants_newest and official:  # on what is current, the owner's word counts most
+                score += 0.15
+            if wants_newest and not h.sure:
+                if age and age > 400:  # it was the latest once. If its own publisher has nothing newer here, it may still be.
+                    passed = not official or any(c2["date"] and age_days(c2["date"]) < age - 300 and _owner(c2["hit"].url) == _owner(h.url) for c2 in good)
+                    score -= 0.1 if not passed else 0.3 if age < 800 else 0.6
+                    why.insert(0, f"from {c['date'][:4]}" + (", so it may not be the latest" if passed else ", and nothing newer from this publisher was found"))
+                later = [c2["title"] for c2 in good if c2 is not c and newer(c["title"], c2["title"])]
+                if later and not BEFORE.search(query):
+                    score -= 0.35
+                    why.insert(0, f"an older edition: there is {clip(later[0], 60)}")
+            elif age and age > 1500 and not (h.sure or case or years_asked(query)) and any(c2["date"] and age_days(c2["date"]) < 700 for c2 in cards):
+                score -= 0.08
             c |= {"copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
 
         first_at = {}
@@ -348,6 +384,15 @@ class Finder:
             if other:
                 cards.remove(other)
                 cards.insert(2, other)
+        seen, kept = set(), []
+        for c in cards:  # one page in five languages, or under two addresses, is one page
+            parts = urlsplit(c["hit"].url)
+            same = {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/|$)", "", parts.path).rstrip("/"), "" if len(c["body"]) > 300 and c["page"] else parts.query, c["body"][:1500])}
+            same |= {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/)", "", parts.path).rstrip("/"), parts.query)}
+            if not same & seen:
+                kept.append(c)
+            seen |= same
+        cards = kept
         cards = cards[:5] + [c for c in cards[5:] if coverage(q, c["doc"]) >= 0.35]  # padding costs the agent tokens
         if days and any(c["date"] and age_days(c["date"]) <= days for c in cards):
             cards = [c for c in cards if not c["date"] or age_days(c["date"]) <= days]
@@ -357,6 +402,13 @@ class Finder:
             out.append({"url": c["hit"].url, "title": clip("Untitled" if not title or is_attack(title) else title, 160), "date": c["date"],
                         "trust": round(c["trust"], 2), "why": clip("; ".join(c["why"]) + ".", 300)})
         return out
+
+
+def quotes_the_question(query: str, url: str, text: str) -> bool:
+    if QUIZ.search(url):
+        return True
+    said = re.sub(r"\W+", " ", query.lower()).strip()
+    return len(said.split()) >= 12 and said[:90] in re.sub(r"\W+", " ", text.lower()) and len(re.findall(r"\b(?:answer|question|prompt|dataset)s?\b", text, re.I)) >= 3
 
 
 def about_case(query: str, text: str) -> bool:
@@ -381,7 +433,10 @@ def _role(role) -> tuple[list[str], str]:
 def _dedupe(hits: list[Hit]) -> list[Hit]:
     best: dict[str, Hit] = {}
     for h in hits:
+        if SEARCH_PAGE.search(h.url) and not OFFICIAL.search(host(h.url)) or re.match(r"search results?\b", h.title, re.I):
+            continue  # some site's own list of search results, not a page about anything
         key = re.sub(r"^https?://(?:www\.)?|[?&]utm_[^&]*|/(?:index\.(?:md|html?))?$", "", h.url.split("#")[0])
+        key = re.sub(r"(?<=[^/])/(?:id|da|de|es|fr|nl|it|pt|pl|sv|fi|no|tr|ru|ja|ko|zh|ar|vi|cs|hu|ro|uk|hi)(?:-[a-z]{2})?(?=/)", "", key, flags=re.I) if f"{key.split('/')[0]}/en" not in key else key
         if key not in best:
             best[key] = h
         else:
@@ -401,6 +456,11 @@ def _prerank(hits, query, role_words) -> list[Hit]:
     names = words(" ".join(_names(query)))
     named = {id(h): coverage(names, words(f"{h.title} {h.snippet[:300]} {h.url}")) for h in hits}
     case = bool(CASE.search(query))
+    for h in sorted((h for h in hits if _owns(host(h.url), query) and not VISITORS.search(h.url)), key=lambda h: h.rank)[:5]:
+        named[id(h)] += 1.2  # what the owner of the subject says about it is always worth reading
+    for h in hits:
+        if ENCYCLOPEDIA.search(host(h.url)) and (title := words(re.split(r" - | \| ", h.title)[0])) and coverage(title, words(query)) == 1:
+            named[id(h)] += 1.2
     score = {id(h): 9 * bool(h.sure) + 1.5 * (case and worth_reading_first(h.url)) * named[id(h)] + x / ta + 0.7 * y / tb + 0.9 / (1 + h.rank / 3) + 0.8 * named[id(h)] - 0.4 * h.ad for h, x, y in zip(hits, a, b)}
     return sorted(hits, key=lambda h: -score[id(h)])
 
@@ -424,7 +484,18 @@ def _owns(name: str, query: str) -> bool:
     parts = labels[-1].split("-") if name.endswith(TEST_SITES) else labels[-2:-1]
     named = {w.lower() for w in _names(query)}
     first = re.match(r"\W*(\w+)", query)
-    return any(len(p) > 3 and (p in named or (first and p == first[1].lower())) for p in parts)
+    if any(len(p) > 3 and (p in named or (first and p == first[1].lower())) for p in parts):
+        return True
+    # Names of several words, or with a dot in them: stackoverflow.com, nodejs.org, worldhappiness.report
+    run, runs = [], [[]]
+    for w in re.findall(r"[^\s,;:()\"“”?!]+", query):
+        run = runs[-1]
+        if w[:1].isupper():
+            run.append(re.sub(r"[^a-z0-9]", "", w.lower()))
+        elif run:
+            runs.append([])
+    joined = {"".join(r[i:j]) for r in runs for i in range(len(r)) for j in range(i + 1, len(r) + 1) if j - i > 1 or len(r[i]) > 5}
+    return not name.endswith(TEST_SITES) and len(labels) > 1 and bool({labels[-2], labels[-2] + labels[-1]} & {x for x in joined if len(x) > 5})
 
 
 def _owner(url: str) -> str:

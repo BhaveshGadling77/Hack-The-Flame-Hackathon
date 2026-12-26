@@ -13,6 +13,7 @@ from urllib.parse import urldefrag, urljoin
 
 from .fetch import Blocked, Fetcher, Reply, host, netloc
 from .guard import scrub
+from .large import LargePdf
 from .page import RELATED, Page, Slice, best_passages, focused_rows, item_rows, get_slice, is_pdf, parse, rank_slices, thread_note
 from .text import clip, coverage, words
 
@@ -45,8 +46,10 @@ class Engine:
         self.loading: dict[tuple, asyncio.Task] = {}
         self.getting: dict[tuple, asyncio.Task] = {}
         self.kept: dict[tuple, tuple[float, Reply]] = {}  # large downloads of the last few minutes
+        self.large: dict[tuple, LargePdf] = {}  # PDFs that are read in place
         self.seen: dict[tuple, list[str]] = {}
         self.css: dict[str, str] = {}
+        self.finishing: set[asyncio.Task] = set()
         self.given: dict[tuple, float] = {}  # when /inspect or /open last handed out this page
         self.asked: dict[tuple, list[str]] = {}  # (url, query) -> what the role that was given this result cares about
         # Reading a page is pure computation. In other processes it can't stall the requests that arrive meanwhile.
@@ -121,7 +124,7 @@ class Engine:
             task = self.getting[key] = asyncio.create_task(self._download(url, session))
             task.add_done_callback(lambda t: (self.getting.pop(key, None), t.cancelled() or t.exception()))
         reply = await asyncio.shield(task)
-        if reply.status == 200 and len(reply.body) > 200_000:
+        if reply.status == 200 and (len(reply.body) > 200_000 or reply.large):
             self.kept[key] = (time.monotonic(), reply)
             while sum(len(r.body) for _, r in self.kept.values()) > 150_000_000:
                 del self.kept[next(iter(self.kept))]
@@ -140,7 +143,7 @@ class Engine:
         except (OSError, ValueError, KeyError):
             pass
         reply = await self.fetcher.get(url, session)
-        if reply.status == 200 and reply.body:
+        if reply.status == 200 and reply.body and not reply.large:
             def keep():
                 SHELF.mkdir(parents=True, exist_ok=True)
                 part = file.with_suffix(f".{os.getpid()}")
@@ -161,6 +164,8 @@ class Engine:
             return page
         if reply.status >= 500:
             raise RuntimeError(f"The site had an error (HTTP {reply.status}).")
+        if reply.large:
+            return await self._read_in_place(reply, session, quick)
         css = await self._styles(reply) if "html" in reply.ctype else ""
         page = await self._parse(reply, css, quick)
         if CHALLENGE.search(page.title) and len(page.text) < 1500:
@@ -178,6 +183,28 @@ class Engine:
                 page.warn("partial", "This page needs a browser to load fully and that failed, so content may be missing.")
         elif page.needs_js:
             page.warn("partial", "This page builds its content with JavaScript.")
+        return page
+
+    async def _read_in_place(self, reply: Reply, session, quick: bool) -> Page:
+        """A PDF too large to download: read as many of its pages as there is time for, and go on with the rest afterwards."""
+        key = (reply.url, session.key if session and session.allows(reply.url) else "")
+        pdf = self.large.get(key)
+        if pdf is None:
+            pdf = self.large[key] = LargePdf(self.fetcher.piece(reply, session), reply.large, reply.body)
+            while len(self.large) > 8:
+                del self.large[next(iter(self.large))]
+        whole = await pdf.read(60 if quick else 1500, 13 if quick else 15)
+        if not pdf.texts:
+            raise asyncio.TimeoutError
+        page = await self._parse(replace(reply, body=b"%PDF-", texts=list(pdf.texts), count=pdf.count, meta=pdf.meta), "", quick)
+        if not whole and not quick:
+            async def rest():
+                if await pdf.read(1500, 45):  # the next call gets all of it
+                    for k in [k for k in self.pages if k[0] == reply.url]:
+                        del self.pages[k]
+            task = asyncio.create_task(rest())
+            self.finishing.add(task)
+            task.add_done_callback(lambda t: (self.finishing.discard(t), t.cancelled() or t.exception()))
         return page
 
     async def _styles(self, reply) -> str:
