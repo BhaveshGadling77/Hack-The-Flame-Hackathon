@@ -150,7 +150,7 @@ def looks_like(rows: list[str], wanted: str) -> bool:
 
 def line_items(tables: list[tuple[str, str]], query: str, whose: str = "", most: int = 2) -> list[tuple[int, list[int]]]:
     """Which rows of which statements hold the items named in the question: [(table number, row numbers), ...], best first."""
-    asked = set(_terms(query))
+    asked, said = set(_terms(query)), f" {' '.join(_terms(query))} "
     if re.search(r"\bcapital (?:expenditures?|spending)\b|\bcapex\b", query, re.I):
         asked |= set(_terms("purchases additions payments of property plant and equipment capital expenditures"))
     dates = {find_date(m[0]) for m in re.finditer(r"[A-Z][a-z]+ \d{1,2},? \d{4}|\d{1,2} [A-Z][a-z]+ \d{4}|\d{4}-\d\d-\d\d", query)} - {None}
@@ -164,7 +164,7 @@ def line_items(tables: list[tuple[str, str]], query: str, whose: str = "", most:
         at = next((i for i, x in enumerate(lines) if " | " in x), None)
         if at is None:
             continue
-        rows, found, group, under = lines[at + 1:], {}, set(), set()
+        rows, found, group, under, word_for_word = lines[at + 1:], {}, set(), set(), set()
         for i, row in enumerate(rows):
             label, *values = row.split(" | ")
             if not any(VALUE.fullmatch(v.strip()) and re.search(r"\d", v) for v in values):
@@ -180,8 +180,14 @@ def line_items(tables: list[tuple[str, str]], query: str, whose: str = "", most:
             weight += bool(under and under <= asked and under & ORDINARY and not solid & ORDINARY)  # "Intelligent Cloud", in the part headed "Revenue"
             if weight > found.get(frozenset(solid), (0,))[0]:  # the first of two equal rows is the statement's own
                 found[frozenset(solid)] = (weight, i)
+                word_for_word.discard(frozenset(solid))
+                if len(terms := _terms(label)) > 1 and f" {' '.join(terms)} " in said:  # "Assets" alone is in every such question
+                    word_for_word.add(frozenset(solid))
         # "Total assets" also matches the "Assets" inside a longer name that matched better, so keep the longest.
-        keep = {k: v for k, v in found.items() if not any(k < other for other in found)}
+        # But "Cash and cash equivalents" and "Short-term investments", both asked for by name, are not to be answered with a line that adds them up.
+        keep = {k: v for k, v in found.items() if not any(k < other and (other in word_for_word or k not in word_for_word) for other in found)}
+        if len(named_lines := [k for k in keep if k in word_for_word]) > 1:
+            keep = {k: v for k, v in keep.items() if k in word_for_word or not k <= frozenset().union(*named_lines)}
         if not keep or max(w for w, _ in keep.values()) < 1:
             continue
         head = f"{title} {lines[at]}"
