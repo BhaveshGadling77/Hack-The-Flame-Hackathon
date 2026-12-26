@@ -29,14 +29,24 @@ def subjects(query: str) -> list[str]:
     return list(dict.fromkeys(names + phrases))[:8]
 
 
+FILLER = {"overall", "final", "full", "complete", "entire", "official", "all"}
+YEAR = re.compile(r"(?:1[5-9]|20)\d\d")
+
+
 def phrases(query: str) -> list[str]:
-    """Runs of the question's own words that could be an article's title, longest first: "2010 United States census"."""
-    w, out = re.findall(r"[^\s,;:()\"“”?!]+", query), []
-    for n in range(7, 1, -1):
-        for run in (w[i:i + n] for i in range(len(w) - n + 1)):
-            if any(c[:1].isupper() for c in run) and run[0].lower() not in STOP and run[-1].lower() not in STOP and any(re.fullmatch(r"(?:1[5-9]|20)\d\d", c) for c in run):
-                out.append(" ".join(run))
-    return out
+    """Runs of the question's own words that could be an article's title, likeliest first: "2010 United States census".
+
+    Titles start with the year and leave things out: "2000 Sydney Summer Olympics overall medal table" is filed as "2000 Summer Olympics medal table"."""
+    said = re.findall(r"[^\s,;:()\"“”?!]+", query)
+    first, later = [], []
+    for w in ([x for x in said if x.lower() not in FILLER], said):
+        for n in range(7, 1, -1):
+            for run in (w[i:i + n] for i in range(len(w) - n + 1)):
+                if any(c[:1].isupper() for c in run) and run[0].lower() not in STOP and run[-1].lower() not in STOP and any(YEAR.fullmatch(c) for c in run):
+                    (first if YEAR.fullmatch(run[0]) else later).append(run)
+    fewer = [run[:j] + run[j + 1:] for run in first if len(run) > 3 for j in range(1, len(run) - 1) if run[j][:1].isupper() and not run[-1][:1].isupper()]
+    unique = lambda runs: list(dict.fromkeys(" ".join(r) for r in runs))
+    return list(dict.fromkeys(unique(first)[:9] + unique(fewer)[:7] + unique(later)[:3]))
 
 
 def article(title: str) -> str:
@@ -50,7 +60,7 @@ async def by_title(fetcher, query: str) -> list[Hit]:
     """The articles that carry the very names in the question. Searching for "population of Wyoming" finds its towns first.
 
     Asks for each address itself. Wikipedia's API would take them all at once, but allows a client without a contact address 10 requests a minute."""
-    asked = list(dict.fromkeys(phrases(query)[:8] + subjects(query)))[:14]
+    asked = list(dict.fromkeys(phrases(query) + subjects(query)))[:22]
 
     async def exists(title: str) -> bool:
         if title not in THERE:

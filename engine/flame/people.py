@@ -29,7 +29,8 @@ PERSON_WORDS = set(words("biography birth year date born when what who person li
 
 
 def ties(query: str) -> list[tuple]:
-    return [t for t in TIES if re.search(t[0], query, re.I)]
+    year = re.search(r"\b(?:years?|when|dates?)\b", query, re.I) and not BIRTH.search(query)  # "year founded" asks for the year, not for the founder
+    return [t for t in TIES if re.search(t[0], query, re.I) and not (year and not re.search(r"\bwho\b|namesake|\bnamed (?:for|after)|(?:er|or)s?\b", re.search(t[0], query, re.I)[0], re.I))]
 
 
 def _named_in(page, tie) -> list[tuple[str, str]]:
@@ -92,7 +93,8 @@ async def look_up(fetcher, load, query: str, web=None) -> list[Hit]:
     for h, page, tie, address, name, title in named:
         if address in people:
             thing_name = page.title.split(" - ")[0]
-            person = Hit(address, people[address].title, "", None, 0, sure=f"The article on {thing_name} names {name} as {tie[3]}")
-            source = Hit(h.url, page.title, "", None, 0, sure=f"Says who {re.sub('^(?:its|the) ', 'the ', tie[3])} is: {name}")
-            return [person, source] if BIRTH.search(query) else [source, person]
+            who = re.sub(r"\s*\([^)]*\)", "", title)
+            if BIRTH.search(query):  # the life of the person, and not once more the page about the thing
+                return [Hit(address, people[address].title, "", None, 0, who=who, sure=f"The article on {thing_name} names {name} as {tie[3]}")]
+            return [Hit(h.url, page.title, "", None, 0, who=who, sure=f"Says who {re.sub('^(?:its|the) ', 'the ', tie[3])} is: {name}")]
     return []
