@@ -7,7 +7,7 @@ import math
 import re
 import warnings
 from dataclasses import dataclass, field, replace
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, urldefrag, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag, XMLParsedAsHTMLWarning
 
@@ -290,9 +290,9 @@ class Walker:
                 self.walk(c, is_ugc, quoted, is_alert)
             elif name == "dt" and 0 < len(squash(c.get_text(" "))) <= 60:
                 self.flush(**kw)
-                self.buf.append(squash(c.get_text(" ")).rstrip(":") + ": ")
+                self.buf.append(squash(c.get_text(" ")).rstrip(": ") + ": ")
             elif name in BLOCK:
-                if not (name == "dd" and len(self.buf) == 1 and len(squash(c.get_text(" "))) <= 160):
+                if not (name == "dd" and sum(bool(x.strip()) for x in self.buf) == 1 and self.buf[0].endswith(": ") and len(squash(c.get_text(" "))) <= 160):
                     self.flush(**kw)
                 sub = {"ugc": is_ugc, "quoted": quoted or name == "blockquote", "alert": is_alert}
                 if name == "li":
@@ -593,6 +593,23 @@ MORE = re.compile(r"\s*(?:load|show|view|see)\s+(?:\d+\s+)?(?:more|all|older|ear
 MEDIA = {"img", "script", "iframe", "video", "audio", "source", "picture", "link", "a", "button", "embed", "object", "input", "style", "svg"}
 
 
+def moved_to(reply: Reply) -> str:
+    """Where a page leads that only says "Click here to be redirected". Sites leave those behind when they move."""
+    if reply.status != 200 or "html" not in reply.ctype or len(reply.body) > 30_000:
+        return ""
+    raw = reply.text()
+    text = re.sub(r"<(script|style)\b.*?</\1\s*>|<!--.*?-->", " ", raw, flags=re.S | re.I)
+    tag = re.search(r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh\b[^>]*>", text, re.I)
+    to = tag and re.search(r"content\s*=\s*(?:\"\s*(\d+)[^\">]*?url\s*=\s*'?([^\"'>]+)|'\s*(\d+)[^'>]*?url\s*=\s*\"?([^\"'>]+))", tag[0], re.I)
+    if not to or int(to[1] or to[3]) > 5 or len(squash(re.sub(r"<[^>]+>", " ", text))) > 400:
+        return ""
+    at = (to[2] or to[4]).strip()
+    if raw.count(at) < 2 and re.search(r"<noscript\b(?:(?!</noscript).)*http-equiv\s*=\s*[\"']?refresh", raw, re.S | re.I):
+        return ""  # only for readers without scripts, and not where everyone else is sent: "please turn on JavaScript"
+    at = urljoin(reply.url, html.unescape(at))
+    return at if at.startswith("http") and urldefrag(at)[0] != urldefrag(reply.url)[0] else ""
+
+
 def _unfilled(d) -> bool:
     """A box that scripts still have to fill. Pictures and adverts that load late are not a reason to start a browser."""
     late = re.search(r"\.(?:png|jpe?g|gif|webp|avif|svg|mp4|webm)\b|^data:|lazy|\bbg\b|image|video|youtube|vimeo|\bads?\b", " ".join([*d.get("class", []), str(d.get("data-src") or "")]), re.I)
@@ -652,6 +669,10 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     has_password = soup.select_one("input[type=password]") is not None
     for el in soup.select(".usa-banner, [class*=gov-banner], [aria-label^='Official website of the United States']"):
         el.decompose()  # "Here's how you know", at the top of every page of the US government
+    if not re.search(r"cookie|consent|privacy", page.title, re.I):
+        for el in soup.select('[id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [class*="cmplz" i], [id*="onetrust" i]'):
+            if not el.decomposed and el.name not in ("html", "body", "main", "article") and len(said := el.get_text(" ")) < 5000 and "cookie" in said.lower():
+                el.decompose()  # "To provide the best experiences, we use technologies like cookies"
     _drop_hidden(soup, page, reply.rendered)
     if "wikipedia.org/wiki/" in reply.url:  # tools around the article, not part of it
         for el in soup.select("#p-lang-btn, .mw-indicators, .mw-editsection, .shortdescription, #p-views, #p-cactions, .vector-page-toolbar"):
@@ -1143,7 +1164,7 @@ def get_slice(page: Page, slice_id: str) -> Slice | None:
     return same[0] if len(same) == 1 else None
 
 
-MINOR = re.compile(r"(?:^|> )(?:references|see also|external links|further reading|gallery|bibliography|notes|related (?:articles|posts|content|stories|links|resources)|you (?:may|might) (?:also )?(?:like|be interested)|recommended|more (?:from|stories)|read next|trending|was this helpful)\b", re.I)
+MINOR = re.compile(r"(?:^|> )(?:references|see also|external links|further reading|gallery|bibliography|notes|related (?:articles|posts|content|stories|links|resources)|you (?:may|might) (?:also )?(?:like|be interested)|recommended|more (?:from|stories)|read next|trending|was this helpful|explore (?:more|our|all|other|prizes|the site))\b", re.I)
 
 
 def _menu(page: Page, s: Slice) -> bool:
@@ -1325,7 +1346,7 @@ def _units(s: Slice) -> tuple[str, list[str]]:
         if s.kind != "table":
             columns = "" if " | " not in line else columns or line
         for part in (_pieces(line) if est_tokens(line) > UNIT and s.kind != "table" else [line]):
-            if cur and est_tokens(cur) + est_tokens(part) > UNIT:
+            if cur and (est_tokens(cur) + est_tokens(part) > UNIT or re.fullmatch(r"\W*(?:table of )?contents\W*", part, re.I)):
                 out.append(cur.removesuffix(f"\n{columns}") if columns else cur)
                 cur = f"{columns}\n{part}" if columns and part != columns else part  # rows make no sense without their column names
             else:
@@ -1345,14 +1366,63 @@ def _totals(pool, q: list[str]) -> list[int]:
     return sorted((i for i, n in said.items() if n >= 3 and n >= most - 1), key=lambda i: -said[i])[:3]
 
 
+NUMBERED = re.compile(r"\b(?!(?:RFC|PEP|ISO|FY|v|in|of|the|and|or|to|by|for|top|first|last|next)\b)([A-Za-z]{3,})\s+(\d{1,3}(?:\.\d+)*)\b(?!\s*(?:%|,\d))", re.I)
+
+
+def _of_that_number(title: str, named: list[tuple[str, str]]) -> float:
+    """1 for a section with the very number the question names ("5.7. UUID Version 7" for "UUID version 7"), -1 for one with another number."""
+    for word, number in named:
+        if re.fullmatch(r"sections?|articles?|chapters?|clauses?|rules?|parts?|items?", word, re.I):
+            if re.search(rf"(?:^|> )\W*(?:{word}\s+)?{re.escape(number)}(?![\d]|\.\d)", title, re.I):
+                return 1.0
+        elif here := re.findall(rf"\b{re.escape(word)}\s+(\d{{1,3}}(?:\.\d+)*)\b", title, re.I):
+            return 1.0 if number in here else -1.0
+    return 0.0
+
+
+# "the newest one as of March 1, 2025 on the official blog": when to look back from and where to look, neither of which the text itself will say.
+LOOK_BACK = re.compile(r"\bas of (?:the )?(?:end of )?(?:[A-Z][a-z]{2,8}\.? (?:\d{1,2}(?:st|nd|rd|th)?,? )?\d{4}|\d{1,2} [A-Z][a-z]{2,8}\.?,? \d{4}|\d{4}(?:-\d\d-\d\d)?|now|today)\b")
+NOT_SAID = set(words("official blog announcement news post page site website log notes newest latest recent previous first initial original stable feature series major minor version line"))
+ANNOUNCES = re.compile(r"\bannounc\w+|\b(?:happy|pleased|proud|excited|thrilled|delighted) to\b|\b(?:is|are) (?:now |finally )?(?:available|out|released|here)\b|\bavailability of\b|\breleased? (?:of|on)\b", re.I)
+def _asked_for(page: Page, query: str) -> list[bool]:
+    """"Duck.MAX_LAKES value" is about the page on the one, and in it about the section called "Value"."""
+    titled, asked = set(words(re.split(r" [-|–—] ", page.title)[0])), set(words(query))
+    if not titled or coverage(list(titled), list(asked)) < 0.75:
+        return [False] * len(page.slices)
+    leaves = [set(words(s.title.split(" > ")[-1])) for s in page.slices]
+    return [bool(x) and x <= asked - titled for x in leaves]
+
+
 KIND_WORDS = set(words("accepted proposal enhancement official documentation document specification standard rfc pep section"))
 VERSION = re.compile(r"\b(?:versions?|v|since|in|from|until|with|starting with|before|after|(?-i:[A-Z][\w+#.]*))[\s:]{1,2}(?:Python |Node\S* |version )?v?\d+\.\d+", re.I)
 
 
+CHANGED = re.compile(r"\b(?:(?:starting|beginning) (?:with|in|from)|since|as of|introduced in|added (?:in|to)|new in|changed in|removed (?:in|from)|deprecated (?:in|since)|(?:available|supported|possible) (?:in|since|from|as of))"
+                     r"\s+(?:version\s+|v|(?-i:[A-Z][\w.+#-]*)\s+)?v?\d+\.\d+", re.I)
+VERSION_LINE = re.compile(r"^[\w -]{0,30}\bversions?: v?\d+\.\d+", re.I | re.M)
+CLAUSE = re.compile(r"(?:§+\s*|Section |Article |Art\.\s?|Rule |Part |Appendix )?[A-Z]?\d{1,3}(?:\.\d+)*[.)]?\s+\S")
+
+
+def _indivisible(s: Slice) -> bool:
+    """A numbered clause of a standard or a law, or a card of facts ("Born: ...", "Died: ..."). Half of one can say something else than the whole."""
+    return bool(CLAUSE.match(s.title.split(" > ")[-1])) or sum(bool(re.match(r"[A-Z][\w ()/-]{2,45}: \S", x)) for x in s.content.split("\n")) >= 3
+
+
+def _sample(text: str) -> bool:
+    """A log entry, a policy or a program printed as an example."""
+    lines = [x.strip() for x in text.split("\n") if x.strip() and not x.startswith("```")]
+    code = r"[\"'{}\[\]<]|[\w.-]+:\s*(?:[\"'{\[]|$)|(?:resource|module|import|from|def|const|let|var|return|export|aws|gcloud|az|kubectl|curl|npm|docker)\b|\$ |[\w.]+\s*=\s"
+    return len(lines) > 3 and sum(bool(re.match(code, x)) for x in lines) >= 0.6 * len(lines)
+
+
 def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0, who: str = "") -> Slice | None:
     """One slice holding the passages that together answer the question, wherever on the page they are."""
+    useful = [si for si, s in enumerate(page.slices) if not MINOR.search(s.title) and not _repeated(page, s) and not _menu(page, s)]
+    if 1 < len(useful) <= 12 and sum(page.slices[si].tokens for si in useful) <= (620 if also else ENOUGH + 40) and not any(page.slices[si].ugc for si in useful) and not CASE.search(query):
+        return _picked(page, "best" + "".join(f".{page.slices[si].id.split('-')[0].replace('.', '_')}:{','.join(map(str, range(len(_units(page.slices[si])[1]))))}" for si in useful))  # so short that it can go out whole
     small = (sum(s.tokens for s in page.slices) < 900 or len(page.slices) < 3) and max((s.tokens for s in page.slices), default=0) <= ENOUGH + 40
-    if small and (len(page.slices) < 2 or CASE.search(query) or not (_events(query) or ties(query) or BIRTH.search(query))):
+    asked_for = not also and _asked_for(page, query)  # the sections whose very name is in the question
+    if small and not also and not any(asked_for) and (len(page.slices) < 2 or CASE.search(query) or not (_events(query) or ties(query) or BIRTH.search(query))):
         return None
     budget = budget or (620 if also else ENOUGH)  # a job usually needs more than one fact
     floor = 0.33 if also else 0.4
@@ -1361,6 +1431,11 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         # Inside the judgment itself the parties are named on every page, so only the legal question tells passages apart.
         topic = re.sub(r"\([^)]*\d{4}\)|\b\d+ [A-Z][\w. ]{1,14}? \d+\b", " ", query.replace(case[0], " "))
         query = topic if len(set(words(topic))) >= 3 else query
+    newest = bool(re.search(r"\b(?:newest|latest|current|most recent|LTS)\b", asked, re.I))
+    looks_back = newest and not also and bool(LOOK_BACK.search(asked)) and bool(re.search(r"\breleas\w+|\bversions?\b|\bseries\b", asked, re.I))
+    if looks_back:
+        said = [w for w in re.findall(r"\S+", LOOK_BACK.sub(" ", query)) if set(words(w)) - NOT_SAID and not re.search(r"\w\.(?:org|com|net|io|dev)\b", w)]
+        query = " ".join(said) if words(" ".join(said)) else query
     q = words(query)
     if not also and not case and not (_events(asked) or ties(asked) or BIRTH.search(asked)):
         own = set(words(re.split(r" \| ", page.title)[0]))
@@ -1369,6 +1444,8 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
             q = rest
     if not also and not case and len(rest := [w for w in q if w not in KIND_WORDS]) >= 2 and re.search(r"\b(?:RFC|PEP|proposal|standard|specification)\b", asked):
         q = rest
+    if re.search(r"\bversions?\b(?!\s+v?\d)", asked, re.I) and len(rest := [w for w in q if w not in words("version")]) >= 2:
+        q = rest  # the word itself says nothing: what counts is a number after it
     want = set(q) | set(also)
     headings = {squash(re.sub(r" \(\d+/\d+\): .*", "", s.title.split(" > ")[-1])).lower() for s in page.slices}
     pool = []  # (slice number, unit number, its words, its text, tokens)
@@ -1383,9 +1460,11 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         return None
     ruling = bool(re.search(r"\w vs?\.? [A-Z]", asked))
     argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", asked, re.I))
-    versions = bool(re.search(r"\bversions?\b|\b(?:introduced|added|available|removed|supported) (?:in|since)\b", asked, re.I))
+    versions = bool(re.search(r"\bversions?\b(?!\s+v?\d)|\b(?:introduced|added|available|removed|supported) (?:in|since)\b", asked, re.I))
+    if versions and not also:
+        budget = max(budget, 300)  # a change has more than one of them: when it came, and since when it can be tried
     titled = set(words(re.split(r" \| ", page.title)[0]))
-    counting, dating = bool(WANTS_COUNT.search(asked)), bool(WANTS_DATE.search(asked))
+    counting, dating = bool(WANTS_COUNT.search(asked)), looks_back or bool(WANTS_DATE.search(asked))
     birth = bool(BIRTH.search(asked)) and any(BORN.search(p[3]) for p in pool if p[0] < 8)
     year = str(born(page) or "") if birth else ""  # their own, not their father's
     events = set() if birth or argued else _events(asked)
@@ -1401,16 +1480,25 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         return [x / (max(a) or 1) + 0.9 * y / (max(b) or 1) for x, y in zip(a, b)]
     section = both([words(s.title) * 2 + words(s.content) for s in page.slices])
     names = [set(words(s.title.split(" > ")[-1])) for s in page.slices]
+    numbered = NUMBERED.findall(asked)
+    just_that = [_of_that_number(s.title, numbered) if numbered else 0.0 for s in page.slices]
+    if asked_for and any(asked_for):
+        just_that = [max(n, 1.0) if asked_for[si] else n for si, n in enumerate(just_that)]
     score = []
-    newest = bool(re.search(r"\b(?:newest|latest|current|most recent|LTS)\b", asked, re.I))
     for own, (si, ui, _, text, _) in zip(both(docs), pool):
-        x = 0.65 * own + 0.35 * section[si] + 0.3 * len(names[si] & want) / (len(names[si]) or 1)
+        x = 0.65 * own + 0.35 * section[si] + 0.3 * len(names[si] & want) / (len(names[si]) or 1) + 0.4 * just_that[si]
         x += 0.45 * (argued and own > 0.35 and bool(FINDING.search(text))) + 0.4 * (money and own > 0 and bool(MONEY.search(text)))
         x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
         if versions and VERSION.search(text) and (own > 0.1 or len(titled & set(words(text))) > 1):  # "paper boats need version 3.9" on the page about paper boats
-            x += 0.5
+            x += 0.5 + 0.35 * bool(CHANGED.search(text))  # "starting with Python 3.9, ..." says when it came, "requires Python 3.9" only what it needs
+        if versions and VERSION_LINE.search(text):  # "Python-Version: 3.12", in the header of a proposal
+            x += 0.9
+        if also and _sample(text):
+            x *= 0.35
         if dating and own > 0.2 and find_date(text):
             x += 0.25 + 0.3 * any(find_date(m[0]) for m in IS_DATED.finditer(text)) + 0.2 * (si < 3 and bool(find_date(text[:160])))
+        if looks_back and si < 4 and ANNOUNCES.search(text) and titled & set(words(text)):  # "We are happy to announce the release of Duck 5.2"
+            x += 0.9
         if dating and si < 3 and not birth and DATELINE.search(text):  # "Posted by the team, 13 August 2024", under the headline
             x += 0.9
         if events and (said := told[ui, si])[0] > 0:
@@ -1448,20 +1536,32 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
                 left.discard(second)
                 budget = max(budget, min(spent + UNIT, 300))
     most = max(sum(rarity[t] for t in want & set(d)) for d in docs) or 1
+    numbers = [{n for m in CHANGED.finditer(p[3]) for n in re.findall(r"\d+\.\d+", m[0])} if versions else set() for p in pool]  # the versions in which something changed
 
     def gain(i):
         hits = want & set(docs[i])
         new = sum(rarity[t] for t in hits - seen) / most
         crowd = sum(pool[j][0] == pool[i][0] for j in picked)  # a third passage from one section adds less than a first from another
         fact = money and bool(MONEY.search(pool[i][3])) and sum(bool(MONEY.search(pool[j][3])) for j in picked) < 3
-        return (score[i] * (0.8 if fact or new else 0.5) + 0.6 * new) * (0.75 if crowd > 1 else 1)  # and a new part of the question beats more of the same
+        change = bool(numbers[i] - set().union(*(numbers[j] for j in picked)))  # "starting with 3.9" next to "starting with 3.7"
+        named = just_that[pool[i][0]] > 0  # more of the very section the question names, before anything from elsewhere
+        return (score[i] * (0.8 if fact or new or change or named else 0.5) + 0.6 * new + 0.4 * change + 0.2 * named) * (0.75 if crowd > 1 and not named else 1)  # and a new part of the question beats more of the same
     must = set()
+    flat = [re.sub(r"\s*\n\s*", " ; ", re.sub(r"\^\d+\b", "", p[3])) if " | " in p[3] else p[3] for p in pool]
+    leaves = [re.sub(r" \(\d+/\d+\): .*", "", s.title.split(" > ")[-1]) for s in page.slices]
+    for i in sorted(i for i in left if asked_for and asked_for[pool[i][0]] and page.slices[pool[i][0]].tokens <= 230 and not page.slices[pool[i][0]].ugc)[:3]:
+        if spent + pool[i][4] <= budget:
+            picked.append(i)
+            must.add(i)
+            left.discard(i)
+            seen |= want & set(docs[i])
+            spent += pool[i][4]
     if need := job(list(also)):  # first one statement of each kind this job looks for, as far as the page has them
         budget = max(budget, 700)
-        for fact in need.facts:
-            has = [i for i in left if fact.search(pool[i][3]) and not page.slices[pool[i][0]].ugc]
-            if has and not any(fact.search(pool[i][3]) for i in picked):
-                i = max(has, key=lambda i: score[i] + 0.3 * len(fact.findall(pool[i][3])[:3]))
+        for fact, head in zip(need.facts, need.heads):
+            has = [i for i in left if fact.search(flat[i]) and not page.slices[pool[i][0]].ugc]
+            if has and not any(fact.search(flat[i]) for i in picked):
+                i = max(has, key=lambda i: score[i] + 0.25 * len(fact.findall(flat[i])[:4]) + 0.6 * bool(head.search(leaves[pool[i][0]])))
                 if spent + pool[i][4] <= budget:
                     picked.append(i)
                     must.add(i)
@@ -1500,19 +1600,19 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         chosen.setdefault(pool[i][0], []).append(pool[i][1])
     if not also and not ruling:
         for si in chosen:
-            if page.slices[si].tokens <= (140 if birth or tied or events else 100) and page.slices[si].kind == "section":
+            if page.slices[si].tokens <= (230 if _indivisible(page.slices[si]) else 140 if birth or tied or events else 100) and page.slices[si].kind == "section":
                 chosen[si] = list(range(len(_units(page.slices[si])[1])))
     main = max(chosen, key=lambda si: sum(p[4] for i, p in enumerate(pool) if i in picked and p[0] == si))
     inside = sum(pool[i][4] for i in picked if pool[i][0] == main)
     best_there = max(score[i] for i in picked if pool[i][0] == main)
     alone = not any(pool[i][0] != main and (i in must or score[i] >= best_there) for i in picked)  # a short sentence elsewhere can be the answer
     if not ruling and alone and inside > 0.8 * spent and page.slices[main].tokens <= spent * 1.3:
-        return page.slices[main] if events or tied or birth else None  # one ordinary slice already does the job
+        return page.slices[main] if events or tied or birth or dating else None  # one ordinary slice already does the job
     leaf = [] if also else words(re.sub(r"^\W*[\dA-Z.]+\s+", "", page.slices[main].title.split(" > ")[-1]))
     if not (ruling or counting or events or tied or birth) and len(set(leaf)) >= 2 and coverage(leaf, q) >= 0.75 and page.slices[main].tokens <= 450 and not page.slices[main].ugc:
         rest = {si: us for si, us in chosen.items() if si != main}  # and it may take the place of half sentences from elsewhere
         if inside >= 0.4 * spent or not rest:
-            chosen = {main: list(range(len(_units(page.slices[main])[1])))}
+            chosen = {main: list(range(len(_units(page.slices[main])[1])))} | {si: us for si, us in rest.items() if asked_for and asked_for[si]}
     name = "best" + "".join(f".{page.slices[si].id.split('-')[0].replace('.', '_')}:{','.join(map(str, sorted(us)))}" for si, us in sorted(chosen.items()))
     return _picked(page, name) if len(name) <= 200 else None
 

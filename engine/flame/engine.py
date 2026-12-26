@@ -14,7 +14,7 @@ from urllib.parse import urldefrag, urljoin
 from .fetch import Blocked, Fetcher, Reply, host, netloc
 from .guard import scrub
 from .large import LargePdf
-from .page import RELATED, Page, Slice, as_tables, best_passages, parse_plain_copy, focused_rows, item_rows, get_slice, is_pdf, parse, rank_slices, thread_note
+from .page import RELATED, Page, Slice, as_tables, best_passages, parse_plain_copy, focused_rows, item_rows, get_slice, is_pdf, moved_to, parse, rank_slices, thread_note
 from .reference import ENCYCLOPEDIA
 from .text import clip, coverage, est_tokens, find_date, words
 
@@ -103,6 +103,8 @@ class Engine:
             task.add_done_callback(lambda t: (self.loading.pop(key, None), t.cancelled() or t.exception()))
         page = await asyncio.shield(task)  # a caller that gives up still leaves the page cached for its retry
         self.pages[key] = (time.monotonic(), page)
+        if session is None and (at := urldefrag(page.url)[0]) != url:  # it was forwarded: the same page under its own address
+            self.pages[(at, *key[1:])] = (time.monotonic(), page)
         if len(self.pages) > 400:
             for k in sorted(self.pages, key=lambda k: self.pages[k][0])[:100]:
                 del self.pages[k]
@@ -161,7 +163,10 @@ class Engine:
         return reply
 
     async def _read(self, url, session, render, quick=False, again=False) -> Page:
-        reply = await (self.fetcher.get(url, session) if again else self._get(url, session))
+        for _ in range(3):
+            reply = await (self.fetcher.get(url, session) if again else self._get(url, session))
+            if not (url := moved_to(reply)):
+                break
         if reply.status in (403, 429, 503) and (reply.status != 503 or CHALLENGE.search(reply.text()[:4000])):
             page = await self._parse(reply)
             if not page.locked:
