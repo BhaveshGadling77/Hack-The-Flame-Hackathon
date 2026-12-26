@@ -20,6 +20,7 @@ class Hit:
     date: str | None = None
     rank: int = 0
     ad: bool = False
+    sure: str = ""  # why this is the original source: it was looked up by name, not found by searching
 
 
 def fill_search_url(template: str, query: str, role: str | None) -> list[str]:
