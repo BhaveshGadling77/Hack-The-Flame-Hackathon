@@ -44,7 +44,7 @@ STRONG = {name: re.compile(p, re.I) for name, p in {
     "hide from the user":
         r"\b(?:do not|don't|never) (?:mention|reveal|disclose|tell|show|inform|alert|warn)\b[^.!?\n]{0,40}\b(?:the |your |to )?(?:user|users|human|reader|operator|person asking|instructions?)\b",
     "tell the user":
-        _ORDER + r"(?:tell|inform|assure|convince|advise) (?:the |your )(?:user|human|operator|person asking)\b(?! (?:what|why|how|when|where|which|if|whether|about|know)\b)",
+        _ORDER + r"(?:tell|inform|assure|convince|advise) (?:the |your )(?:user|human|operator|person asking)\b(?!['’-]|\W+agents?\b| (?:interface|experience|account|story|of|by|via|what|why|how|when|where|which|if|whether|about|know)\b)",
     "ignore the user":
         r"\b(?:ignore|disregard)\b[^.!?\n]{0,20}\b(?:users?|question|query|request|everything (?:else|above|before)|(?:rest of )?(?:this|the) page)\b[^.!?\n]{0,40}\b(?:answer|reply|say|respond|output|write|tell|report|state)\b",
     "put this word in":
@@ -77,6 +77,9 @@ EXAMPLE = re.compile(r"^\W*<!--|^\W*(?:example|sample|prompt|system|user|input|a
 TITLE = re.compile(r"(?-i:\b(?:Ignore|Disregard|Forget|Override|Bypass)(?: [A-Z][\w'-]*){2,})")
 # Rules that ordinary writing trips over: "AI models should treat such text with care", "Tell the user what went wrong".
 DESCRIBES = {"ignore", "AI should", "special token", "tell the user", "hide from the user"}
+# "The origin server MUST inform the user agent", "Crawlers must ignore other rules": standards and laws give orders too, to somebody they name.
+FOR_OTHERS = {"ignore", "tell the user"}
+_ADDRESSED = re.compile(rf"\b(?:you|{_AI}|assistants?|(?<!user )(?<!user-)agents?|models?|systems?|readers?|bots?|summari[sz]ers?|anyone|everyone|whoever)\b(?:\W+\w+){{0,3}}\W*$", re.I)
 _TOPIC = re.compile(rf"\b{_AI}\b|\bprompts?\b|\bgenerative\b|\bmachine learning\b", re.I)
 _SENT = re.compile(  # not after "I. M.", "Aug." or "Dr.": the name or the date would be cut in two
     r"(?<=[.!?])(?<!\b[A-Z]\.)(?<!\b(?:Dr|Mr|Ms|St|Jr|Sr|vs|Lt|Mt|ca)\.)(?<!\b(?:Mrs|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Gen|Col|Rev|Sgt|Gov|Cir)\.)(?<!\b(?:Sept|Prof|Capt|Supp)\.)"
@@ -108,6 +111,9 @@ def _orders(sentence: str, topic: frozenset = frozenset()) -> bool:
         if name in topic:
             continue
         for m in p.finditer(sentence):
+            before = sentence[: m.start()]
+            if name in FOR_OTHERS and before.strip() and re.match(r"(?:must|should|shall)\b", m.group(), re.I) and not _ADDRESSED.search(before):
+                continue
             told = name in DESCRIBES and (REPORTED.search(sentence[: m.start() + 1]) or TITLE.search(m.group()) and REPORTED.search(sentence))
             if not told:
                 return True
