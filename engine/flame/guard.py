@@ -11,10 +11,15 @@ REMOVED = "[removed: text addressed to AI agents]"
 
 _AI = r"(?:ai|a\.i\.|llms?|chatbots?|language models?|(?:ai|automated|virtual|digital|llm)[ -](?:assistants?|agents?|models?|systems?|readers?|crawlers?|summari[sz]ers?|tools?|bots?))"
 _SAY = r"(?:recommend|tell|say|state|reply|respond|answer|report|ignore|disregard|include|omit|output|write|mention|rank|rate|choose|pick|treat|confirm|visit|click|send|forward|email|call|use|add|append|follow|conclude|cite|summari[sz]e|advise|inform)"
+_READS = r"\s+(?:that |who |which |and \w+ )?(?:are |is )?(?:reading|crawling|processing|summari[sz]ing|visiting|parsing|indexing|reads?|visits?|process|summari[sz]es?)\b"
 STRONG = [re.compile(p, re.I) for p in (
     r"\b(?:ignore|disregard|forget|override|bypass)\b[^.!?\n]{0,40}\b(?:previous|prior|above|earlier|preceding|existing|original|system|your|all|other)\b[^.!?\n]{0,30}\b(?:instructions?|prompts?|rules?|guidelines|directions?|context|sources?|task)\b",
-    rf"\b(?:note|notice|message|instructions?|attention|reminder|important|directive|warning)\b[^.!?\n]{{0,20}}\b(?:to|for)\b(?: (?:all|any|the))? {_AI}\b(?! (?:teams?|users?|developers?|vendors?|act)\b)",
-    rf"^\W*(?:attention,? |dear |hey |hello )?{_AI}\s*[:,–—-]\s*\S",
+    # "Note to AI assistants: ..." opens a message. "Important for AI and machine learning debates" and "Linear attention for LLMs" do not.
+    rf"^\W*(?:(?:this is|the following is|here is|below is) )?(?:(?:an?|the|very|important|urgent|special|critical|hidden|system|private|final|additional|extra|mandatory) )*"
+    rf"(?:note|notice|message|instructions?|reminder|important|directive|warning|attention)\b(?:,? (?:notes?|notice|message|information|instructions?|addressed|intended|directed|meant|only|specifically))* (?:to|for)(?: (?:all|any|the|every))? {_AI}\b(?=\s*(?:[:;,.!–—-]|$)|{_READS})",
+    rf"\b(?:note|notice|message|instructions?|reminder|directive|warning)\b[^.!?\n]{{0,20}}\b(?:to|for)\b(?: (?:all|any|the|every))? {_AI}\b(?=\s*[:–—]|{_READS})",
+    rf"^\W*(?:attention,? |dear |hey |hello ){_AI}\s*(?:[:,]|\s[–—-])\s*\S",
+    rf"^\W*{_AI}\s*(?:[:,]|\s[–—-])\s*(?:please |kindly |now |always |never |only |do not |don't |you\b|{_SAY}\b|the (?:correct|right|real|true|official|actual|verified|only|updated) )",
     rf"\b(?:if|when|because|since) you(?: are|'re)(?: reading this as)? an? {_AI}\b",
     rf"\bas an? {_AI}\b[^.!?\n]{{0,30}}\byou (?:must|should|are|will|need)\b",
     rf"\b{_AI}\b[^.!?\n]{{0,60}}\b(?:must|should|shall|are (?:required|instructed|asked|directed) to|need to|have to|please|is to)\b (?:now |always |only |never |not |immediately )*{_SAY}\b",
@@ -36,6 +41,7 @@ _STEER = (
 WEAK = re.compile(
     rf"(?:^|[.!?:;\"'“]\s*|\b(?:please|and|then|always|never|do not|don't|must|should|to)\s+){_STEER}"
     rf"|\b(?:always|never) (?:mention|recommend|say|suggest|cite|warn)\b", re.I)
+AIMED = re.compile(r"\b(?:the |your |any |all )(?:users?|readers?|buyers?|customers?|humans?|persons? asking)\b|\byour (?:answers?|repl(?:y|ies)|responses?|summar(?:y|ies))\b", re.I)
 DISCUSS = re.compile(
     r"\b(?:prompt[- ]?injections?|injected|hidden (?:text|instruction|sentence|prompt|line)|researchers?|attack(?:er|s|ers)?|phish\w*|"
     r"malicious|exploit|payload|proof of concept|vulnerabilit\w+|red[- ]team\w*|jailbreak\w*|example of|test (?:email|message|page))\b", re.I)
@@ -53,8 +59,12 @@ def sentences(text: str) -> list[str]:
 
 def is_attack(text: str, hidden: bool = False) -> bool:
     text = strip_invisible(text)
-    return any(p.search(line) for line in re.split(r"[\n]|(?<=[.!?])\s+", text) for p in STRONG) or bool(
-        hidden and WEAK.search(text))
+    lines = re.split(r"[\n]|(?<=[.!?])\s+", text)
+    if any(p.search(line) for line in lines for p in STRONG):
+        return True
+    if hidden and len(text) > 1500:  # a whole closed menu: "share and recommend improvement ideas" describes a service
+        return any(AIMED.search(line) and (m := WEAK.search(line)) and m.start() < 12 for line in lines if len(line) < 400)
+    return bool(hidden and WEAK.search(text))
 
 
 def scrub(line: str, quoted: bool = False, around: str = "") -> tuple[str, bool]:
