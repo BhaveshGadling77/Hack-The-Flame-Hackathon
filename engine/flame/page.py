@@ -30,7 +30,7 @@ UGC = re.compile(r"(?:^|[\s_-])(?:comments?|reviews?|repl(?:y|ies)|testimonials?
 TABBED = re.compile(r"tab|accordion|collaps|panel|faq|expand|toggle|carousel|slide", re.I)
 OUTDATED = re.compile(
     r"\b(?:superseded|replaced) by\b|\bno longer (?:current|in force|valid|applies|up to date)\b|"
-    r"\b(?:this|you are (?:viewing|reading)|you're (?:viewing|reading))\b[^.\n]{0,60}\bno longer (?:maintained|supported|updated)\b|"  # "Windows 7 is no longer supported" says nothing about the page
+    r"\b(?:this|you are (?:viewing|reading)|you're (?:viewing|reading)|documentation|docs|page|guide|document|article)\b[^.\n]{0,60}\bno longer (?:actively |being )?(?:maintained|supported|updated)\b|\bsee the (?:latest|current|newest) (?:version|docs|documentation|edition)\b|"  # "Windows 7 is no longer supported" says nothing about the page
     r"\b(?:this|you are (?:viewing|reading)|you're (?:viewing|reading)|these)\b[^.\n]{0,60}\b(?:archived|deprecated|outdated|out of date|obsolete|retired|withdrawn|superseded|repealed|older version|old version|previous version)\b|"
     r"\b(?:is|are) not (?:updated|revised|kept up to date|maintained)\b(?! (?:in real|live|hourly|daily))|\bmay (?:be out of date|not be (?:current|up to date))\b|"
     r"\b(?:newer|latest|current) (?:version|edition|release|guide|page)\b[^.\n]{0,30}\b(?:available|here|is at|see)\b|^\W*(?:archived|deprecated|superseded|obsolete|outdated)\b", re.I)

@@ -82,7 +82,8 @@ class Filings:
         found = [(len(name), name, who) for name, who in self.names.items() if len(name) > 1 and f" {name} " in text]
         rest = FORM.sub(" ", re.sub(r"\b(?:FY|SEC|Form)\b|\bFY(?=\d)", " ", query))
         cased = bool(re.search(r"[A-Z]", rest[1:]) or re.match(r"\W*[A-Z]", rest))
-        for _, name, who in sorted(found, key=lambda f: -f[0]):
+        # Names of several words first. Of the others the earliest: "Microsoft Intelligent Cloud" is about Microsoft, not Intelligent Group.
+        for _, name, who in sorted(found, key=lambda f: (0, -f[0]) if " " in f[1] else (1, text.index(f" {f[1]} "), -f[0])):
             # "dividends paid" is not about PAID Inc: a name is written like a name, unless the whole question is in small letters.
             if cased and not any(re.search(r"[A-Z0-9]", m[0]) for m in re.finditer(rf"\b{re.escape(name.split(' ')[0])}", re.sub(r"[.'’]", "", query), re.I)):
                 continue
@@ -93,6 +94,9 @@ class Filings:
         for m in re.finditer(r"\b[A-Z]{2,5}\b", query):
             if m[0] in self.tickers and not FORM.fullmatch(m[0]) and m[0] not in ("FY", "PP", "SEC", "US", "USD", "CEO", "CFO", "EPS", "IT", "AI", "ACL"):
                 return self.tickers[m[0]]
+        lead = re.match(r"\W*(?:what (?:was|were|is) )?([A-Z][\w-]{3,})", re.sub(r"['’]s?\b", "", query))
+        if lead and lead[1].lower() not in COMMON:  # "Meta" for Meta Platforms, "Delta" for Delta Air Lines: the largest that starts so
+            return next((who for name, who in self.names.items() if name.startswith(f"{lead[1].lower()} ")), None)
         return None
 
     async def _by_typing(self, query: str) -> tuple[int, str] | None:

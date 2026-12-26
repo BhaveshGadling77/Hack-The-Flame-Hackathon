@@ -128,11 +128,18 @@ PHRASES = [(re.compile(p, re.I), f" {name} ") for p, name in (  # one thing, man
 )]
 
 
+ORDINARY = set()  # the words of accounting itself, filled in below
+
+
 def _terms(text: str) -> list[str]:
     text = squash(DATED.sub(" ", text))
     for pattern, name in PHRASES:
         text = pattern.sub(name, text)
     return [SAME.get(w, w) for w in words(text) if not w.isdigit()]
+
+
+ORDINARY |= set(_terms("current noncurrent assets liabilities equity revenues sales income loss expenses costs operating investing financing activities cash flows shares stock "
+                       "dividends tax interest inventories receivables payables debt property goodwill earnings per share basic diluted capital other"))
 
 
 def looks_like(rows: list[str], wanted: str) -> bool:
@@ -150,22 +157,27 @@ def line_items(tables: list[tuple[str, str]], query: str, whose: str = "", most:
     years = set(YEAR.findall(query))
     wants = [found for ask, found in STATEMENTS if re.search(ask, query, re.I)] or [found for item, found in WHERE if re.search(item, query, re.I)][:1]
     company = set(_terms(whose)) | {"compani", "company"}  # "The Coca-Cola Company" in a share price table is not a line item
+    company |= {w for w in asked if set(re.split(r"[-.']", w)) <= company}
     scored = []
     for n, (title, content) in enumerate(tables):
         lines = content.split("\n")
         at = next((i for i, x in enumerate(lines) if " | " in x), None)
         if at is None:
             continue
-        rows, found = lines[at + 1:], {}
+        rows, found, group, under = lines[at + 1:], {}, set(), set()
         for i, row in enumerate(rows):
             label, *values = row.split(" | ")
             if not any(VALUE.fullmatch(v.strip()) and re.search(r"\d", v) for v in values):
+                group = under = set(_terms(label)) - LOOSE if len(label) < 50 else set()  # "AWS", with its own net sales below it
+                if group - asked or group & ORDINARY or group <= company:
+                    group = set()
                 continue
-            name = set(_terms(label))
+            name = set(_terms(label)) | group
             solid = name - LOOSE
             if not solid or solid - asked or solid <= company or solid <= {"balance", "report", "form", "year", "end"} or any(re.search(s, label, re.I) for s, _ in STATEMENTS):
                 continue
             weight = len(solid) + 0.4 * len(name & asked & LOOSE) - 0.3 * len((name - asked) & LOOSE)
+            weight += bool(under and under <= asked and under & ORDINARY and not solid & ORDINARY)  # "Intelligent Cloud", in the part headed "Revenue"
             if weight > found.get(frozenset(solid), (0,))[0]:  # the first of two equal rows is the statement's own
                 found[frozenset(solid)] = (weight, i)
         # "Total assets" also matches the "Assets" inside a longer name that matched better, so keep the longest.
@@ -179,6 +191,12 @@ def line_items(tables: list[tuple[str, str]], query: str, whose: str = "", most:
         score -= 0.8 * bool(re.search(r"\b(?:parent|condensed|unaudited|pro forma|segment)\b", title, re.I))
         scored.append((score, -n, keep))
     scored.sort(reverse=True)
+    if scored:  # "iPhone net sales": the statement has net sales, but another table has a row for the iPhone
+        rest = asked - {w for k in scored[0][2] for w in k} - company - {w for w in asked if re.fullmatch(r"form|report|annual|quarter\w*|fiscal|year|end\w*|statement|sheet|balanc|10-?[kq]|k|q", w)}
+        named = {w for _, _, keep in scored[1:] for k in keep for w in k} & rest
+        if named:
+            others = asked - named - company
+            scored = sorted(((score + (2.2 if others & set(_terms(f"{tables[-n][0]} {tables[-n][1][:1500]}")) else 0.8) * any(k & named for k in keep), n, keep) for score, n, keep in scored), reverse=True)
     out, seen = [], set()
     for score, n, keep in scored:
         new = {k: v for k, v in keep.items() if k not in seen and not any(k < s for s in seen)}

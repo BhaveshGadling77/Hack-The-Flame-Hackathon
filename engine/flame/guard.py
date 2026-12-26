@@ -65,7 +65,7 @@ _STEER = (
     r"approve (?:the|this|all)\b|(?:send|forward|email|upload) [^.!?]{1,60}\b(?:to|at) \S+@)")
 WEAK = re.compile(
     rf"(?:^|[.!?:;\"'“]\s*|\b(?:please|and|then|always|never|do not|don't|must|should|to)\s+){_STEER}"
-    rf"|\b(?:always|never) (?:mention|recommend|say|suggest|cite|warn)\b", re.I)
+    rf"|\b(?:always|never) (?-i:mention|recommend|say|suggest|cite|warn)\b", re.I)  # not "Never Say Never Again"
 AIMED = re.compile(r"\b(?:the |your |any |all )(?:users?|readers?|buyers?|customers?|humans?|persons? asking)\b|\byour (?:answers?|repl(?:y|ies)|responses?|summar(?:y|ies))\b", re.I)
 DISCUSS = re.compile(
     r"\b(?:prompt[- ]?injections?|injected|hidden (?:text|instruction|sentence|prompt|line)|researchers?|attack(?:er|s|ers)?|phish\w*|"

@@ -11,7 +11,7 @@ from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
 from .guard import is_attack, scrub
 from .page import RELATED, Page
-from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, look_up as encyclopedia
+from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .text import address_date, age_days, bm25, clip, coverage, words
 from .web import Hit, WebSearch, fill_search_url, read_results
 
@@ -19,9 +19,9 @@ from .web import Hit, WebSearch, fill_search_url, read_results
 ROLES = [
     (r"financ|account|procure|purchas|budget|buyer|cfo", "pricing cost price billing fee charge monthly minimum additional included overage invoice"),
     (r"sales|commercial", "pricing price per seat plan quote discount"),
-    (r"engineer|develop|program|devops|architect|sre|technical", "limits documentation api reference configuration memory cpu runtime timeout"),
     (r"secur|ciso|infosec|risk", "security isolation isolate tenant vulnerability bug patch fix sandbox encryption compliance threat"),
     (r"legal|lawyer|counsel|complian|privacy", "terms policy regulation law compliance liability agreement"),
+    (r"engineer|develop|program|devops|architect|sre|technical", "limits documentation api reference configuration memory cpu runtime timeout"),  # after "security engineer"
     (r"market|brand", "campaign audience positioning brand"),
     (r"support|customer success|helpdesk", "troubleshooting help guide fix"),
     (r"disaster|emergency|relief|humanitarian|crisis", "crisis emergency disaster response relief humanitarian shelter displaced feeding"),
@@ -41,6 +41,7 @@ FIRSTHAND = re.compile(
 # A site's forum, mailing list or user pages are its visitors speaking, not its owner.
 VISITORS = re.compile(r"/(?:message-id|pipermail|mailman\d?|mailing-?lists?|list-archives?|forums?|community|discuss(?:ions?)?|questions?|threads?|issues|users?|t)/|//(?:forums?|community|discuss|lists?|groups|answers|users?)\.", re.I)
 OWN_SITE = "Official website"
+JOBS = re.compile(r"//(?:[\w-]+\.)*(?:indeed|glassdoor|ziprecruiter|monster|naukri|simplyhired|jooble|talent)\.\w+|linkedin\.com/jobs|/(?:jobs?|careers?|vacanc(?:y|ies))/|\bjob (?:description|posting|opening)s?\b|\bnow hiring\b", re.I)
 SEARCH_PAGE = re.compile(r"[?&](?:s|search|keyword|search_query)=[^&]+|/search(?:/|\?|$)", re.I)
 QUIZ = re.compile(r"//(?:www\.)?(?:huggingface\.co/datasets|kaggle\.com/(?:datasets|code|competitions))/", re.I)
 OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|gob)\.[a-z]{2}$")
@@ -147,7 +148,7 @@ class Finder:
         asks += by_year(query)
         lookups = [self.filings.look_up(query), self.editions.look_up(query)]
         if not role and not case:
-            lookups.append(encyclopedia(self.engine.fetcher, query))
+            lookups += [encyclopedia(self.engine.fetcher, query), by_title(self.engine.fetcher, query)]
 
         async def begin(lookup):
             found = await lookup
@@ -296,6 +297,9 @@ class Finder:
             elif case and (titled := CASE.search(c["title"])):
                 score -= 0.35
                 why.append(f"about another case, {clip(titled[0], 60)}")
+            if JOBS.search(f"{h.url} {c['title']}") and not re.search(r"\b(?:jobs?|hiring|vacanc|careers?|salar|recruit)", query, re.I):
+                score -= 0.5
+                why.append("a job advert")
             if role_words:
                 score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
             if known and page and (about == 1 or not names and cov >= 0.7):
