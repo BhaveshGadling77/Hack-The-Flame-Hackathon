@@ -3,9 +3,10 @@ import asyncio
 import json
 import re
 from datetime import date, timedelta
+from urllib.parse import quote
 
 from .editions import NEWEST, years_asked
-from .text import MONTHS, find_date
+from .text import MONTHS, STOP, find_date, squash
 from .web import Hit
 
 INDEX = "https://endoflife.date"
@@ -41,6 +42,41 @@ NOTES = {
 
 # Publishers whose own list of releases is finer than the index's: there "SQLite 3" is one line.
 OWN_LIST = {"sqlite": "https://www.sqlite.org/chronology.html"}
+
+
+# Software that the index leaves out. Wikidata records the versions of thousands of programs, each with its day and a link to the maker's word on it.
+RECORDS = "https://query.wikidata.org/sparql?format=json&query="
+VERSIONS = """SELECT ?item ?v ?day ?kind ?link WHERE { VALUES ?name { %s } ?item rdfs:label|skos:altLabel ?name; p:P348 ?s.
+?s ps:P348 ?v; pqv:P577 [wikibase:timeValue ?day; wikibase:timePrecision 11]. MINUS { ?s wikibase:rank wikibase:DeprecatedRank }
+OPTIONAL { ?s pq:P548 ?kind } OPTIONAL { ?s prov:wasDerivedFrom/pr:P854 ?link } } LIMIT 3000"""
+STABLE = {"Q2804309", "Q15726348", "Q12355314"}  # stable version, long-term support, latest release
+NAME = r"([A-Z][\w+#.-]*(?:\s+(?!v?\d)[A-Z][\w+#.-]*){0,2}|(?!v?\d)[\w+#-]*[A-Za-z][\w+#-]*)"
+OF_IT = re.compile(rf"\b(?:releases?|versions?)\s+of\s+(?:the\s+)?{NAME}")
+ITS = re.compile(rf"(?<![\w.]){NAME}\s+(?:v?\d+(?:\.(?:\d+|x))*(?![\w%])|(?:(?:stable|LTS|major|minor|feature|final)\s+)*(?:releases?|versions?)\b)")
+
+TOLD_AT = re.compile(r"\bannounc|\bblog\b|\brelease[- ](?:notes|post)|\bwhat'?s[- ]new", re.I)
+
+
+def called(query: str) -> str:
+    """What the software is called: the words before its version number or before "release", or after "release of"."""
+    text = DATES.sub(" ", NEWEST.sub(" ", query))
+    m = OF_IT.search(text) or ITS.search(text)
+    found = squash(m[1]) if m else ""
+    return "" if found.lower() in STOP | {"release", "version", "series", "stable", "major", "official"} else found
+
+
+def recorded(rows: list[dict]) -> list[dict]:
+    """Every x.y series among the recorded versions of a program, with its first release: the day, and where the maker says so."""
+    programs: dict[str, dict] = {}
+    for row in rows:
+        item, version, day, kind, link = (str((row.get(k) or {}).get("value") or "") for k in ("item", "v", "day", "kind", "link"))
+        if not re.fullmatch(r"v?\d+(?:\.\d+)*", version) or kind and kind.rsplit("/", 1)[-1] not in STABLE:
+            continue
+        version = version.lstrip("v")
+        name, this, first = ".".join(version.split(".")[:2]), (day[:10], version, link), programs.setdefault(item, {})
+        first[name] = min(first.get(name, this), this)
+    most = max(programs.values(), key=len, default={})  # of several things with this name
+    return [{"name": n, "releaseDate": day, "latest": {}, "first": v, "link": link} for n, (day, v, link) in most.items()]
 
 
 def series_in(text: str) -> list[dict]:
@@ -128,7 +164,9 @@ class Releases:
         named = {m[1] for m in re.finditer(r"(?<![\w.$-])v?(\d{1,4}(?:\.\d{1,3}){0,2})(?![\w%]|\.\d|,\d)", text)}
         dated = re.search(r"\bas of\b(.{0,30})", query, re.I)
         today = date.today().isoformat()
-        limit = min(today, (dated and find_date(dated[1])) or (f"{max(ys)}-12-31" if (ys := years_asked(query)) else today))
+        whole = dated and re.match(r"\s*(?:the )?(?:end of )?([A-Za-z]{3,9})\.? (\d{4})\b", dated[1])  # "as of April 2025"
+        month = whole and MONTHS.get(whole[1][:3].lower())
+        limit = min(today, (dated and find_date(dated[1])) or (f"{whole[2]}-{month:02d}-31" if month else None) or (f"{max(ys)}-12-31" if (ys := years_asked(query)) else today))
         out = sorted((r for r in releases if r.get("releaseDate") and r["releaseDate"] <= limit), key=lambda r: r["releaseDate"], reverse=True)
         lts = [r for r in out if r.get("isLts") and (r.get("ltsFrom") or "") <= limit]
         line = lts if LTS.search(query) else out
@@ -150,6 +188,35 @@ class Releases:
         good = [(u, says(f"{p.date or ''}\n{p.text}", release["releaseDate"])) for u, p in zip(urls, pages) if p and not isinstance(p, BaseException)]
         return next((g for g in good if g[1]), good[0] if good else None)
 
+    async def _elsewhere(self, query: str) -> list[Hit]:
+        """The release asked about of software that the index leaves out. Its number is enough to search for the maker's announcement."""
+        if not (name := called(query)):
+            return []
+        if name.lower() not in self.known:
+            forms = " ".join(f'"{x}"@{language}' for x in dict.fromkeys((name, name[:1].upper() + name[1:], name.lower())) for language in ("en", "mul"))
+            reply = await self.fetcher.get(RECORDS + quote(VERSIONS % forms), timeout=7)
+            self.known[name.lower()] = {"releases": recorded(json.loads(reply.text())["results"]["bindings"])}
+
+        async def told(r) -> list[Hit]:
+            """The maker's page on this release, and before it the announcement that page points to."""
+            number = re.escape(r["name"]).replace(r"\.", r"[-_.]?")
+
+            async def read(url):
+                try:
+                    page = await self.load(url)
+                except Exception:
+                    return None
+                return page if page.status == 200 and not page.blank and re.search(rf"(?<![\d.]){re.escape(r['name'])}(?!\d)", f"{page.title}\n{page.text}") else None
+            page = await read(r["link"]) if r["link"] else None
+            links = [u for u, text in (page.links if page else []) if TOLD_AT.search(f"{text} {u}") and re.search(rf"(?<!\d){number}(?!\d)", u.split("//")[-1])]
+            pages = [(u, p) for u, p in zip(dict.fromkeys(links), await asyncio.gather(*map(read, list(dict.fromkeys(links))[:3]))) if p]
+            says_so = f"{name} {r['name']} first released {r['releaseDate']}"
+            out = [Hit(u, p.title, "", r["releaseDate"], 0, sure=f"The maker's own announcement: {says_so}") for u, p in pages[:1]]
+            if page and says(f"{page.date or ''}\n{page.text}", r["releaseDate"]):
+                out.append(Hit(r["link"], page.title, "", r["releaseDate"], 0, sure=f"The maker's own page: {says_so}"))
+            return out or [Hit(r["link"] or f"https://www.wikidata.org/w/index.php?search={quote(name)}", f"{name} {r['name']}", "", r["releaseDate"], 0, then=f"{name} {r['name']} release announcement")]
+        return [h for hits in await asyncio.gather(*map(told, self.choose(query, self.known[name.lower()]["releases"]))) for h in hits]
+
     async def look_up(self, query: str) -> list[Hit]:
         ends = ENDS.search(query)
         if not (RELEASE.search(query) or LTS.search(query) or ends or NEWEST.search(query) and VERSION.search(query)) or ABOUT_MONEY.search(query):
@@ -157,7 +224,7 @@ class Releases:
         try:
             who = await self.product(query)
             if not who:
-                return []
+                return await self._elsewhere(query)
             name, label = who
             if name not in self.known:
                 self.known[name] = await self._json(f"{name}/")
