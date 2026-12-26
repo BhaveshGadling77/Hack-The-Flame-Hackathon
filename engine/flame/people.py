@@ -66,11 +66,20 @@ async def look_up(fetcher, load, query: str, web=None) -> list[Hit]:
     if not asked or not thing:
         return []
     plain = " ".join(w for w in re.findall(r"[\w'-]+", query) if set(words(w)) & set(thing))
-    by_name, by_words = await asyncio.gather(by_title(fetcher, query), search(fetcher, plain, web))
+    by_name = await by_title(fetcher, query)
+    # "the original Brooklyn Bridge designer": the question names the thing, so its own article says who it was. No need to search.
+    named_so = next((h for h in by_name if len(n := set(words(h.title.split(" - ")[0]))) > 1 and n <= set(words(query)) and coverage(thing, list(n)) >= 0.5), None)
+    if named_so and (found := await _who([named_so], by_name, load, query, asked, thing)):
+        return found
+    by_words = await search(fetcher, plain, web)
     fits = lambda h: coverage(thing, words(h.title)) + 0.5 * coverage(words(h.title.split(" - ")[0]), thing) - 0.05 * h.rank
     about = sorted({h.url: h for h in [*by_name, *by_words]}.values(), key=lambda h: -fits(h))[:4]
     if by_words and by_words[0].url not in {h.url for h in about[:3]}:  # "longest river in British Columbia" never says "Fraser" itself
         about = [about[0], by_words[0], *about[1:3]]
+    return await _who(about, by_name, load, query, asked, thing)
+
+
+async def _who(about: list[Hit], by_name: list[Hit], load, query: str, asked: list, thing: list[str]) -> list[Hit]:
     pages = await asyncio.gather(*(load(h.url) for h in about), return_exceptions=True)
     ready = []
     for h, p in zip(about, pages):
@@ -89,12 +98,18 @@ async def look_up(fetcher, load, query: str, web=None) -> list[Hit]:
                 if "redlink=1" not in address:
                     named.append((h, page, tie, address.split("#")[0], name, title))
     tried = list(dict.fromkeys(n[3] for n in named))[:4]
-    people = {a: p for a, p in zip(tried, await asyncio.gather(*map(load, tried), return_exceptions=True)) if not isinstance(p, BaseException) and born(p)}
-    for h, page, tie, address, name, title in named:
-        if address in people:
+    reading = {a: asyncio.ensure_future(load(a)) for a in tried}
+    for h, page, tie, address, name, title in named:  # the most direct statement first, without waiting for the others
+        if address not in reading:
+            continue
+        await asyncio.wait([reading[address]])
+        found = None if reading[address].cancelled() or reading[address].exception() else reading[address].result()
+        if found and born(found):
+            for t in reading.values():
+                t.add_done_callback(lambda t: t.cancelled() or t.exception())
             thing_name = page.title.split(" - ")[0]
             who = re.sub(r"\s*\([^)]*\)", "", title)
             if BIRTH.search(query):  # the life of the person, and not once more the page about the thing
-                return [Hit(address, people[address].title, "", None, 0, who=who, sure=f"The article on {thing_name} names {name} as {tie[3]}")]
+                return [Hit(address, found.title, "", None, 0, who=who, sure=f"The article on {thing_name} names {name} as {tie[3]}")]
             return [Hit(h.url, page.title, "", None, 0, who=who, sure=f"Says who {re.sub('^(?:its|the) ', 'the ', tie[3])} is: {name}")]
     return []

@@ -26,7 +26,23 @@ def subjects(query: str) -> list[str]:
     runs.append(run)
     names = [" ".join(m) for r in runs for m in [[w for w in r if w[:1].isupper()]] if m]
     phrases = [" ".join(r) for r in runs if 0 < len(r) <= 4]
-    return list(dict.fromkeys(names + phrases))[:8]
+    return list(dict.fromkeys(_names(query) + names + phrases))[:16]
+
+
+INSIDE = r"(?:of|the|and|for|in|on|at|de|del|della|di|da|la|le|les|du|des|van|von|der|den|el|al|y)"
+
+
+def _names(query: str) -> list[str]:
+    """Names of more than one word, longest first: "Eiffel Tower Paris", "Eiffel Tower", "Statue of Liberty", "Musée d'Orsay"."""
+    out = []
+    cap = r"(?:[dl]['’])?[A-ZÀ-Þ][\w'’.-]*"
+    for span in re.findall(rf"{cap}(?:\s+(?:{INSIDE}\s+){{0,2}}{cap})+", re.sub(r"['’]s\b", "", query)):
+        w = span.split()
+        for n in range(min(len(w), 7), 1, -1):
+            for i in range(len(w) - n + 1):
+                if not re.fullmatch(INSIDE, w[i]) and not re.fullmatch(INSIDE, w[i + n - 1]):
+                    out.append(" ".join(w[i:i + n]).replace("’", "'"))
+    return list(dict.fromkeys(out))[:10]
 
 
 FILLER = {"overall", "final", "full", "complete", "entire", "official", "all"}
@@ -60,18 +76,22 @@ async def by_title(fetcher, query: str) -> list[Hit]:
     """The articles that carry the very names in the question. Searching for "population of Wyoming" finds its towns first.
 
     Asks for each address itself. Wikipedia's API would take them all at once, but allows a client without a contact address 10 requests a minute."""
-    asked = list(dict.fromkeys(phrases(query) + subjects(query)))[:22]
+    asked = list(dict.fromkeys(phrases(query) + subjects(query)))[:30]
 
     async def exists(title: str) -> bool:
         if title not in THERE:
             try:
-                THERE[title] = (await fetcher.request("HEAD", article(title), None, timeout=3)).status == 200
+                status = (await fetcher.request("HEAD", article(title), None, timeout=3)).status
             except Exception:
                 return False
+            if status not in (200, 404):  # busy is not the same as missing, so don't remember it
+                return False
+            THERE[title] = status == 200
         return THERE[title]
     there = await asyncio.gather(*map(exists, asked))
     q = set(words(query))
     found = sorted((t for t, ok in zip(asked, there) if ok), key=lambda t: -len(set(words(t)) & q))
+    found = [t for t in found if " " in t or not any(f" {t} " in f" {o} " for o in found if o != t)]  # "Eiffel Tower", and not also "Tower"
     return [Hit(article(t), f"{t} - Wikipedia", "", None, 2 + n) for n, t in enumerate(found[:4])]
 
 
