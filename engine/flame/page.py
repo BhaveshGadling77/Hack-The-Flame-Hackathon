@@ -613,6 +613,9 @@ def parse_html(reply: Reply, css: str = "") -> Page:
 
 # ---------------------------------------------------------------- other formats
 
+SPLIT_WORD = re.compile("[\x02\xad\ufffe]\n?")  # what PDFs leave behind where a word was split over two lines
+
+
 def parse_pdf(reply: Reply, quick: bool = False) -> Page:
     import pdfplumber
     import pypdfium2
@@ -620,7 +623,7 @@ def parse_pdf(reply: Reply, quick: bool = False) -> Page:
     if quick or len(fast) > 40:  # layout analysis is slow, so only short documents get it
         return _finish_pdf(reply, fast.get_metadata_dict(), [
             Block(t, n, k) for n in range(min(len(fast), 60 if quick else 1500))
-            for k, t in [("heading", f"Page {n + 1}"), *(("text", x) for x in _paragraphs(fast[n].get_textpage().get_text_bounded().replace("\r", "").replace("\ufffe\n", "").replace("\ufffe", "")))]], quick)
+            for k, t in [("heading", f"Page {n + 1}"), *(("text", x) for x in _paragraphs(SPLIT_WORD.sub("", fast[n].get_textpage().get_text_bounded().replace("\r", ""))))]], quick)
     blocks = []
     with pdfplumber.open(io.BytesIO(reply.body)) as pdf:
         meta = pdf.metadata or {}
@@ -632,7 +635,7 @@ def parse_pdf(reply: Reply, quick: bool = False) -> Page:
             text = "\n".join(filter(None, (c.extract_text(x_tolerance=1.5) for c in _columns(rest))))
             blocks.append(Block(f"Page {n}", 2, "heading"))
             if text:
-                text = re.sub(r"(\w)-\n(?=[a-z])", r"\1", text)
+                text = re.sub(r"(\w)-\n(?=[a-z])", r"\1", SPLIT_WORD.sub("", text))
                 blocks += [Block(x) for x in _paragraphs(text)]
             for t in tables:
                 rows = [[squash(c or "").replace("|", "/") for c in r] for r in t.extract()]
@@ -643,6 +646,37 @@ def parse_pdf(reply: Reply, quick: bool = False) -> Page:
     return _finish_pdf(reply, meta, blocks)
 
 
+STAMPED = re.compile(r"^(?:(?:nos?\.|argued|submitted|heard).{0,90}?)?\b(?:filed|decided|dated|issued|published|released)\b\s*:?\s*(?:on\s+)?(?=\w)(.{8,30})", re.I | re.M)
+PARTY_ROLE = re.compile(r"^(?:petitioner|respondent|plaintiff|defendant|appell(?:ant|ee)|claimant|applicant|cross|intervenor)", re.I)
+
+
+def _case_name(first: str) -> str:
+    """"Alder v. Finch | Court of Appeals" from the caption of a judgment, whose parties are spread over several lines."""
+    lines = [x.strip() for x in first.split("\n")]
+    court = next((i for i, x in enumerate(lines[:12]) if len(x) < 90 and re.search(r"\b(?:court|tribunal)\b", x, re.I)), None)
+    if court is None:
+        return ""
+    left = [re.split(r"\s*[*)§|│┐┘┤>](?:\s|$)", x)[0].strip() for x in lines]  # captions have a ruled right-hand column
+    name = next((x for x in lines[:40] if re.fullmatch(r"[^a-z]{3,60} [vV][sS]?\. [^a-z]{3,60}", x)), "")
+    at = next((i for i, x in enumerate(left[:40]) if i > court and re.fullmatch(r"(?:v|vs|versus)\.?(?:\s+\S*\d\S*)?", x, re.I)), None)
+    if not name and at is not None:
+        above = []
+        for x in reversed(left[court + 1:at]):
+            if re.match(r"_{3,}|-{3,}|nos?\.? |for the\b", x, re.I):
+                break
+            if x and not PARTY_ROLE.match(x):
+                above.append(x)
+        below = next((x for x in left[at + 1:at + 8] if x and not PARTY_ROLE.match(x)), "")
+        if above and below:
+            name = " v. ".join(re.split("[,;]", x)[0] for x in (above[-1], below))
+    if not name:
+        return ""
+    where = lines[court].title().replace(" Of ", " of ")
+    if m := re.match(r"for the\s+(.{3,50})$", (lines + [""])[court + 1], re.I):
+        where += f" for the {m[1].title()}"
+    return f"{name} | {where}"
+
+
 def _finish_pdf(reply: Reply, meta: dict, blocks: list[Block], quick: bool = False) -> Page:
     page = Page(reply.url, status=reply.status, title=clip(str(meta.get("Title") or ""), 160), quick=quick)
     for b in blocks:
@@ -650,12 +684,15 @@ def _finish_pdf(reply: Reply, meta: dict, blocks: list[Block], quick: bool = Fal
             b.level = 2
     if m := re.search(r"(\d{4})(\d\d)(\d\d)", str(meta.get("ModDate") or meta.get("CreationDate") or "")):
         page.date = past_date("-".join(m.groups()))
+    second = next((i for i, b in enumerate(blocks) if i and b.kind == "heading"), len(blocks))
+    first = "\n".join(b.text for b in blocks[1:second])[:4000]
     if not any(b.kind != "heading" for b in blocks):
         page.warn("partial", "This PDF is scanned images with no text layer, so it could not be read.")
     if len(words(page.title)) < 2 or re.search(r"\.(?:pdf|docx?|wpd|indd)$|^microsoft word|^(?:corel|untitled|document)\b.{0,20}$", page.title, re.I):  # a file name is not a title
-        page.title = clip(" ".join([b.text for b in blocks if b.kind == "text"][:6]), 110) or page.title
+        page.title = clip(_case_name(first) or " ".join([b.text for b in blocks if b.kind == "text"][:6]), 160) or page.title
     head = " ".join(b.text for b in blocks[:4])[:1500]
-    page.date = past_date(head) or page.date
+    stamped = next((d for m in STAMPED.finditer(first) if (d := past_date(m[1]))), None)  # "Filed: 5 August" beats the day the file was made
+    page.date = stamped or past_date(head) or page.date
     if OUTDATED.search(head):
         page.outdated = True
         page.warn("outdated", "The document says it is no longer current.")
@@ -903,6 +940,11 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         return None
     budget = budget or (620 if also else 540)  # a job usually needs more than one fact
     floor = 0.33 if also else 0.4
+    asked = query
+    if (case := re.search(r"([A-Z][\w'-]+) vs?\.? ([A-Z][\w'-]+)", query)) and all(n.lower() in page.title.lower() for n in case.groups()):
+        # Inside the judgment itself the parties are named on every page, so only the legal question tells passages apart.
+        topic = re.sub(r"\([^)]*\d{4}\)|\b\d+ [A-Z][\w. ]{1,14}? \d+\b", " ", query.replace(case[0], " "))
+        query = topic if len(set(words(topic))) >= 3 else query
     q, want = words(query), set(words(query)) | set(also)
     pool = []  # (slice number, unit number, its words, its text, tokens)
     for si, s in enumerate(page.slices):
@@ -912,8 +954,8 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
     docs = [p[2] for p in pool]
     if not any(want & set(d) for d in docs):
         return None
-    ruling = bool(re.search(r"\w vs?\.? [A-Z]", query))
-    argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", query, re.I))
+    ruling = bool(re.search(r"\w vs?\.? [A-Z]", asked))
+    argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", asked, re.I))
     money = bool(want & set(words("price pricing cost charge fee bill billing")))
     rarity = {t: math.log(1 + len(docs) / (1 + sum(t in d for d in map(set, docs)))) for t in want}
 
@@ -929,12 +971,12 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
         x *= (1 - 0.2 * si / len(page.slices)) * (0.6 if EXAMPLE.search(page.slices[si].title) else 1) * (0.5 if page.slices[si].ugc else 1)
         score.append(x)
-    ruling = ruling and any(HOLDS.search(p[3]) and s > 0.5 * max(score) for s, p in zip(score, pool))
+    ruling = ruling and any(HOLDS.search(p[3]) and s > 0.35 * max(score) for s, p in zip(score, pool))
     if ruling:
         # In a judgment one sentence decides. Give that one and what surrounds it, not every court it discusses.
         score = [s + 0.8 * bool(HOLDS.search(p[3])) for s, p in zip(score, pool)]
         budget, floor = 300, 0.5
-    picked, seen, spent, left = [], set(), 0, set(range(len(pool)))
+    picked, seen, spent, left = [], set(), 0, {i for i, p in enumerate(pool) if not ruling or HOLDS.search(p[3])}
     most = max(sum(rarity[t] for t in want & set(d)) for d in docs) or 1
 
     def gain(i):
@@ -955,6 +997,10 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         picked.append(i)
         seen |= want & set(docs[i])
         spent += pool[i][4]
+    for i in picked[:] if ruling else []:  # the reasoning straight after the holding
+        if i + 1 < len(pool) and i + 1 not in picked and pool[i + 1][0] == pool[i][0] and spent + pool[i + 1][4] <= budget:
+            picked.append(i + 1)
+            spent += pool[i + 1][4]
     chosen: dict[int, list[int]] = {}
     for i in picked:
         chosen.setdefault(pool[i][0], []).append(pool[i][1])
@@ -984,4 +1030,7 @@ def _picked(page: Page, name: str) -> Slice | None:
             label = head or re.sub(r" \(\d+/\d+\): .*", "", s.title)
             body = "\n".join(text)
             parts.append((f"{UGC_NOTE}\n" if s.ugc and UGC_NOTE not in body else "") + (f"{label}\n" if label and not body.startswith(label) else "") + body)
-    return Slice(name, "section", "Best passages for this question, from across the page", "\n[...]\n".join(parts), ugc) if parts else None
+    text = "\n[...]\n".join(parts)
+    if page.title and coverage(words(page.title), words(text[:400])) < 0.7:  # a passage from the middle should still say what it is from
+        text = f"From: {page.title}\n{text}"
+    return Slice(name, "section", "Best passages for this question, from across the page", text, ugc) if parts else None
