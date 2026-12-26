@@ -182,6 +182,13 @@ def addresses(product: str, release: dict) -> list[str]:
     return list(dict.fromkeys(u for u in out if "archive.org" not in u))
 
 
+def _begun(job) -> asyncio.Future:
+    """The job, started. If nobody waits for it in the end, its failure is nobody's business either."""
+    task = asyncio.ensure_future(job)
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    return task
+
+
 class Releases:
     def __init__(self, fetcher, load, search=None, within=None):
         self.fetcher, self.load, self.search, self.within = fetcher, load, search, within
@@ -256,7 +263,7 @@ class Releases:
             page = await self.load(url)
             return page if page.status == 200 and not page.blank and re.search(version_form(release["name"]), f"{page.title}\n{page.text}") else None
         urls = addresses(product, release)[:8] + ([policy] if policy else [])  # some publishers keep one table of all versions
-        tasks = [asyncio.ensure_future(read(u)) for u in urls]
+        tasks = [_begun(read(u)) for u in urls]
         waiting, states, until, latest = set(tasks), {}, None, time.monotonic() + NOTES_BY  # one site that does not answer must not cost the others
         while waiting and time.monotonic() < latest:
             done, waiting = await asyncio.wait(waiting, timeout=max(0, min(until or latest, latest) - time.monotonic()), return_when=asyncio.FIRST_COMPLETED)
@@ -268,7 +275,6 @@ class Releases:
                 if not done or all(t.done() for t in tasks[:best]):
                     break
         for t in waiting:
-            t.add_done_callback(lambda t: t.cancelled() or t.exception())
             t.cancel()
         i = min((i for i, s in states.items() if s), default=min(states, default=None))
         return None if i is None else (urls[i], states[i])
@@ -312,7 +318,7 @@ class Releases:
             named, off = itself and bool(names_it.search(p.title)), abs((date.fromisoformat(said) - day).days)
             score = about - 2 * bool(LISTING.search(h.url)) + 0.5 * bool(TOLD_AT.search(head)) + 0.6 * named + 0.6 * (named and bool(SAYS_OUT.search(p.title))) + 0.5 * (said == release["releaseDate"]) - min(1.5, off / 40)
             return score + 0.3 * (said in (p.date, *re.findall(r"published (\S{10})", p.stated))) - 0.04 * i, i, h, p, said, bool(about)
-        good, until, reading = [], begun + ANNOUNCED_BY, {asyncio.ensure_future(self.load(h.url)): (i, h) for i, h in enumerate(own)}
+        good, until, reading = [], begun + ANNOUNCED_BY, {_begun(self.load(h.url)): (i, h) for i, h in enumerate(own)}
         while reading and (left := until - time.monotonic()) > 0:
             done, _ = await asyncio.wait(reading, timeout=left, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
@@ -322,7 +328,6 @@ class Releases:
             if done and good and max(good)[0] >= PLAIN:  # nothing will say it much better
                 until = min(until, time.monotonic() + A_LITTLE)
         for t in reading:
-            t.add_done_callback(lambda t: t.cancelled() or t.exception())
             t.cancel()
         if not good:
             return None
@@ -337,7 +342,6 @@ class Releases:
         except Exception:
             return None
         if found and not found.rank:
-            other.add_done_callback(lambda t: t.cancelled() or t.exception())
             other.cancel()
         return found
 
@@ -352,7 +356,7 @@ class Releases:
     async def _told(self, name: str, label: str, release: dict, policy: str, sites: set[str]) -> list[tuple[str, str, str]]:
         """The publisher's pages for a release, best first: (address, the day it states, why). An announcement on its own site comes before the page on GitHub."""
         on_github = r"\bgithub(?:usercontent)?\.com/"
-        notes = asyncio.ensure_future(self._notes(name, release, policy))
+        notes = _begun(self._notes(name, release, policy))
         if not policy and all(re.search(on_github, u) for u in addresses(name, release)[:8]):  # the announcement will be wanted in any case
             first = await self._quietly(self._announced(label, release, sites), notes)
             if first and not first.rank:
