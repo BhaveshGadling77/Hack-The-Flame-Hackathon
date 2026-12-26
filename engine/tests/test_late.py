@@ -113,3 +113,24 @@ def test_the_index_and_the_makers_own_list_are_fetched_together():
     first, again = asyncio.run(go())
     assert [r["name"] for r in first["releases"]] == ["3.50", "3.49"] and again is first and len(begun) == 2
     assert max(begun.values()) - min(begun.values()) < 0.2
+
+
+def test_a_slow_official_page_is_not_given_up_for_a_copy(monkeypatch):
+    """The maker's own page answers late, a copy on a code host at once. The copy is only an answer if the page never comes."""
+    monkeypatch.setattr(release_notes, "NOTES_BY", 0.2)
+    monkeypatch.setattr(release_notes, "A_LITTLE", 0.6)
+    copy = "https://github.com/sqlite/sqlite/blob/main/changes/3.49.md"
+    release = {"name": "3.49", "releaseDate": "2025-02-06", "latest": {"name": "3.49.2", "link": "https://sqlite.example.org/log/3_49_2.html"}}
+
+    def told(wait):
+        async def load(url):
+            if url == copy:
+                return _page(url, "SQLite 3.49 release notes", "SQLite 3.49 was released on 2025-02-06.")
+            await asyncio.sleep(wait if "www.sqlite.org" in url else 9)
+            return _page(url, "SQLite 3.49.0", "SQLite 3.49.0 was released on 2025-02-06.")
+
+        async def search(_):
+            return [Hit(copy, "SQLite 3.49 release notes")]
+        return asyncio.run(Releases(None, load, search)._told("sqlite", "SQLite", release, "", {"sqlite.org", "github.com/sqlite"}))
+    assert "www.sqlite.org" in told(0.5)[0][0]
+    assert told(9)[0][0] == copy

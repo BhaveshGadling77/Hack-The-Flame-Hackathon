@@ -1,6 +1,9 @@
 """Small text helpers: tokens, BM25, dates, slugs."""
 import math
+import os
 import re
+import sys
+import traceback
 from collections import Counter
 from datetime import date, timedelta
 
@@ -152,3 +155,14 @@ def amendment(text: str) -> int:
 
 def roman(n: int) -> str:
     return "".join(("X" * (n // 10), ("", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX")[n % 10]))
+
+
+def steady(step, *given, otherwise=None, **how):
+    """One step that goes wrong on some odd page must not cost the whole answer. It is written down, and in tests it is an error."""
+    try:
+        return step(*given, **how)
+    except Exception:
+        if os.environ.get("FLAME_STRICT") == "1":
+            raise
+        traceback.print_exc(file=sys.stderr)
+        return otherwise

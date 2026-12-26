@@ -1543,7 +1543,7 @@ def _totals(pool, q: list[str]) -> list[int]:
     return sorted((i for i, n in said.items() if n >= 3 and n >= most - 1), key=lambda i: -said[i])[:3]
 
 
-NUMBERED = re.compile(r"\b(?!(?:RFC|PEP|ISO|FY|v|in|of|the|and|or|to|by|for|top|first|last|next)\b)([A-Za-z]{3,})\s+(\d{1,3}(?:\.\d+)*)\b(?!\s*(?:%|,\d))", re.I)
+PART_NUMBER = re.compile(r"\b(?!(?:RFC|PEP|ISO|FY|v|in|of|the|and|or|to|by|for|top|first|last|next)\b)([A-Za-z]{3,})\s+(\d{1,3}(?:\.\d+)*)\b(?!\s*(?:%|,\d))", re.I)
 
 
 def _of_that_number(title: str, named: list[tuple[str, str]]) -> float:
@@ -1667,7 +1667,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         return [x / (max(a) or 1) + 0.9 * y / (max(b) or 1) for x, y in zip(a, b)]
     section = both([words(s.title) * 2 + words(s.content) for s in page.slices])
     names = [set(words(s.title.split(" > ")[-1])) for s in page.slices]
-    numbered = NUMBERED.findall(asked)
+    numbered = PART_NUMBER.findall(asked)
     just_that = [_of_that_number(s.title, numbered) if numbered else 0.0 for s in page.slices]
     if asked_for and any(asked_for):
         just_that = [max(n, 1.0) if asked_for[si] else n for si, n in enumerate(just_that)]

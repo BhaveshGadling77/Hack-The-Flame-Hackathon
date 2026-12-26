@@ -6,6 +6,8 @@ import threading
 import time
 from pathlib import Path
 
+os.environ.setdefault("FLAME_STRICT", "1")  # a faulty step is an error here, and only here
+
 import httpx
 import pytest
 import uvicorn

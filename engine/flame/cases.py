@@ -176,7 +176,7 @@ def readable(url: str) -> str:
 # ---------------------------------------------------------------- whose words they are
 
 JUDGE = r"(?:(?:M[a-z]{1,2}[.!]?\s+)?(?:Chief\s+)?Justice\s+[A-Z][\w’'.-]+(?:\s+[A-Z][\w’'.-]+)?|[A-Z][\w.’' -]{2,50},\s+(?:[A-Z]\w+\s+){0,3}(?:Judge|Justice)s?)"
-ALONE = re.compile(rf"\W*(?:\d{{1,4}}\s*)?{JUDGE}\s*,?(?:\s*(?:(?:with\s+)?whom|joined\s+by)\b[^.:]{{3,220}}?,?)?\s*", re.I)
+SPEAKER = re.compile(rf"\W*(?:\d{{1,4}}\s*)?{JUDGE}\s*,?(?:\s*(?:(?:with\s+)?whom|joined\s+by)\b[^.:]{{3,220}}?,?)?\s*", re.I)
 SEPARATE = re.compile(rf"\W*(?:\d{{1,4}}\s*)?({JUDGE})\s*,?(?:\s*(?:(?:with\s+)?whom|joined\s+by)\b[^:]{{3,260}}?,)?\s*((?:specially\s+)?concur(?:ring|s)|dissent(?:ing|s))\b([^.:]{{0,140}})[.:]?", re.I)
 COURTS_OWN = re.compile(r"\bdissent|\bconcurr", re.I)
 CITED = re.compile(r"\b\d{1,4}\s+(?:U\. ?S\.|S\. ?Ct\.|L\. ?Ed\.(?: ?2d)?|F\. ?(?:2d|3d|4th|Supp\.|App[’']?x\.?)?|Fed\. ?(?:Appx?\.|Reg\.|R\. ?Evid\.)|B\. ?R\.|[A-Z][\w.]{0,8}\.(?: ?[23]d)?)(?: ?[23]d)?\s+\d+|\bId\.(?: at \d+)?|\bsupra\b|\((?:[\w.]{1,6} ?){1,3}\d{4}\)")
@@ -184,7 +184,7 @@ CITED = re.compile(r"\b\d{1,4}\s+(?:U\. ?S\.|S\. ?Ct\.|L\. ?Ed\.(?: ?2d)?|F\. ?(
 
 def separate_opinion(text: str, after: str = "") -> str:
     """ "Justice Drake, with whom Justice Teal joins, dissenting." opens the opinion of a judge who did not write for the court."""
-    m = SEPARATE.match(text) or ALONE.fullmatch(text) and SEPARATE.match(f"{text} {after}")
+    m = SEPARATE.match(text) or SPEAKER.fullmatch(text) and SEPARATE.match(f"{text} {after}")
     if not m or len(m[0]) > 460:
         return ""
     both = f"{m[2]}{m[3]}".lower()

@@ -19,7 +19,7 @@ from .large import LargePdf
 from .page import PRICED, RELATED, Page, Slice, as_tables, best_passages, fill_in, parse_plain_copy, focused_rows, item_rows, get_slice, is_pdf, moved_to, parse, rank_slices, stamped, thread_note
 from .reference import ENCYCLOPEDIA
 from .jobs import subject
-from .text import clip, coverage, est_tokens, find_date, words
+from .text import clip, coverage, est_tokens, find_date, steady, words
 
 CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|unusual traffic|captcha", re.I)
 MAX_OUTLINE = 24  # without a question: what is on the page
@@ -334,24 +334,24 @@ class Engine:
         asked, query = query, subject(query, also)
         ranked = [s for _, s in rank_slices(page, query, also)]
         second = also and not {(page.url, asked), (urldefrag(url.strip())[0], asked)} & self.leading
-        best = best_passages(page, query, also, 90 if beside else 400 if second else 0, who, self.dated.get(asked, ()))
+        best = steady(best_passages, page, query, also, 90 if beside else 400 if second else 0, who, self.dated.get(asked, ()))
         chosen = ranked[:MAX_OUTLINE]
         outline = []
         for s in chosen:
-            if focus := focused_rows(s, query):
+            if focus := steady(focused_rows, s, query):
                 outline.append(focus)
             outline.append(s)
         if best:  # after an exact table match, before everything else
             outline = [s for s in outline if s.id != best.id] or [best]
             outline.insert(1 if ".rows." in outline[0].id and not also and not fact_box(page, outline[0]) and not self.dated.get(asked) else 0, best)
             outline = list({s.id: s for s in outline}.values())
-        if not self.dated.get(asked) and (items := item_rows(page, query)):
+        if not self.dated.get(asked) and (items := steady(item_rows, page, query)):
             outline = [items] + [s for s in outline if s.id != items.id]
         if outline and (dated := self.dated.get(asked)):
-            outline[0] = stamped(page, outline[0], [day for _, day in dated])
+            outline[0] = steady(stamped, page, outline[0], [day for _, day in dated], otherwise=outline[0])
         if words(query) and outline and len(page.slices) > SMALL:
-            outline = nearest(page, outline, 2 * NEXT_BEST if also else NEXT_BEST)
-        if links := related_links(page, query):
+            outline = steady(nearest, page, outline, 2 * NEXT_BEST if also else NEXT_BEST, otherwise=outline)
+        if links := steady(related_links, page, query):
             outline.append(links)
         if len({s.id for s in ranked} - {s.id for s in outline}):
             outline.append(rest_of(page, outline))

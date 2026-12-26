@@ -194,6 +194,7 @@ class Releases:
         self.fetcher, self.load, self.search, self.within = fetcher, load, search, within
         self.names: dict[str, tuple[str, str]] = {}  # "node.js" -> ("nodejs", "Node.js")
         self.known: dict[str, dict] = {}
+        self.slow: dict[tuple, list] = {}  # known addresses that have not answered yet
         self.lock = asyncio.Lock()
 
     async def _json(self, path: str) -> dict:
@@ -274,8 +275,11 @@ class Releases:
                 until = until or time.monotonic() + A_LITTLE
                 if not done or all(t.done() for t in tasks[:best]):
                     break
-        for t in waiting:
-            t.cancel()
+        if any(states.values()):
+            for t in waiting:
+                t.cancel()
+        else:  # the best address may only be slow: it is looked at again before anything less is taken for an answer
+            self.slow[product, release["name"]] = [(u, t) for u, t in zip(urls, tasks) if t in waiting]
         i = min((i for i, s in states.items() if s), default=min(states, default=None))
         return None if i is None else (urls[i], states[i])
 
@@ -373,6 +377,12 @@ class Releases:
                     told.insert(1 if h.rank and told and told[0][1] else 0, (h.url, h.date, h.sure))  # a page that only mentions the release comes after one about it
             except Exception:
                 pass  # what the known addresses gave has to do
+        if (slow := self.slow.pop((name, release["name"]), [])) and (not told or not told[0][1] or re.search(on_github, told[0][0])):
+            await asyncio.wait({t for _, t in slow}, timeout=A_LITTLE)
+            here = [(u, page) for u, t in slow if t.done() and not t.cancelled() and not t.exception() and (page := t.result()) and not re.search(on_github, u)]
+            told = [(u, release["releaseDate"], "") for u, page in here if says(f"{page.date or ''}\n{page.text}", release["releaseDate"])][:1] + told
+        for _, t in slow:
+            t.cancel()
         return told
 
     async def _elsewhere(self, query: str) -> list[Hit]:

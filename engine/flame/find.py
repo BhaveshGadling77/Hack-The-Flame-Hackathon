@@ -20,7 +20,7 @@ from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
 from .page import FITS, RELATED, Page, _subject, answering_table, holds_lines, item_rows, states, WALL
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .standards import look_up as standards
-from .text import address_date, age_days, amendment, bm25, clip, coverage, squash, words
+from .text import address_date, age_days, amendment, bm25, clip, coverage, squash, steady, words
 from .web import Hit, WebSearch, fill_search_url, read_results
 
 # What each kind of job usually needs from a page. The role's own words are always used too.
@@ -121,7 +121,12 @@ class Finder:
             await asyncio.wait({heard}, timeout=max(0.01, start + (7 if search_url else LAST_MOMENT) - time.monotonic()))
             theirs = roles.related(role, heard.result()) if heard.done() and not heard.cancelled() and not heard.exception() else theirs
             heard.cancel()
-        results = self._rank(hits, pages, about, role, role_words, days, 10 if search_url else MOST, theirs)
+        results = steady(self._rank, hits, pages, about, role, role_words, days, 10 if search_url else MOST, theirs)
+        if results is None:  # the ranking stumbled over one of these pages: leave the odd one out, and at worst keep the order they were found in
+            for h in order[:8]:
+                if results := steady(self._rank, [x for x in hits if x is not h], pages, about, role, role_words, days, 10 if search_url else MOST, theirs):
+                    break
+            results = results or [{"url": h.url, "title": clip(scrub(h.title)[0] or "Untitled", 160), "date": h.date, "trust": 0.5, "why": clip(h.sure or "Found by search.", 300), "exact": False} for h in order[:MOST]]
         if search_url and (search_url, session.key if (session := self.engine.fetcher.session(account, search_url)) else "") in self.members_only and all("needs a login" in r["why"] or urlsplit(r["url"]).path in ("", "/") for r in results):
             return {"error": {"code": "blocked", "message": "This site's search needs a login, so nothing was searched. That does not mean there is nothing. Ask the person to sign in, or send their account."}}
         any_exact = any(r["exact"] for r in results[:1])
