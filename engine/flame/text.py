@@ -1,0 +1,104 @@
+"""Small text helpers: tokens, BM25, dates, slugs."""
+import math
+import re
+from collections import Counter
+from datetime import date, timedelta
+
+STOP = set(
+    "a an and are as at be been by can could did do does for from give had has have how i if in into is it its "
+    "me my of on one or our should so some than that the their them then there these they this to us use was we "
+    "were what when where which who why will with would you your about any only please tell find".split()
+)
+WORD = re.compile(r"[^\W_]+(?:[-.'][^\W_]+)*")
+
+
+def stem(w: str) -> str:
+    if len(w) > 5 and w.endswith("ies"):
+        return w[:-3] + "y"
+    for suffix in ("ing", "ed", "es", "s"):
+        if len(w) > len(suffix) + 3 and w.endswith(suffix) and not w.endswith("ss"):
+            w = w[: -len(suffix)]
+            break
+    return w[:-1] if len(w) > 4 and w.endswith("e") else w
+
+
+def words(text: str, keep_stop: bool = False) -> list[str]:
+    out = []
+    for m in WORD.finditer(text.lower().replace("’", "'")):
+        w = m.group().removesuffix("'s")
+        parts = [w] + (re.split(r"[-.']", w) if re.search(r"[-.']", w) else [])
+        for p in parts:
+            if p and (keep_stop or p not in STOP):
+                out.append(stem(p))
+    return out
+
+
+def est_tokens(text: str) -> int:
+    return math.ceil(len(text) / 4)
+
+
+def bm25(query: list[str], docs: list[list[str]], k1: float = 1.4, b: float = 0.6) -> list[float]:
+    if not docs:
+        return []
+    n, avg = len(docs), (sum(map(len, docs)) / len(docs)) or 1
+    counts = [Counter(d) for d in docs]
+    terms = Counter(query)
+    idf = {t: math.log(1 + (n - df + 0.5) / (df + 0.5)) for t in terms for df in [sum(t in c for c in counts)]}
+    return [
+        sum(idf[t] * c[t] * (k1 + 1) / (c[t] + k1 * (1 - b + b * len(d) / avg)) for t in terms if c[t])
+        for c, d in zip(counts, docs)
+    ]
+
+
+def coverage(query: list[str], doc: list[str]) -> float:
+    q = set(query)
+    return len(q & set(doc)) / len(q) if q else 0.0
+
+
+def slug(text: str, limit: int = 40) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:limit].strip("-")
+
+
+def squash(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def clip(text: str, limit: int) -> str:
+    text = squash(text)
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+_MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+_ISO = re.compile(r"\b(19\d\d|20\d\d)-(\d\d)-(\d\d)")
+_DMY = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+{_MON},?\s+(19\d\d|20\d\d)\b", re.I)
+_MDY = re.compile(rf"\b{_MON}\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(19\d\d|20\d\d)\b", re.I)
+
+
+def find_date(text: str | None) -> str | None:
+    """First full calendar date in the text as YYYY-MM-DD. Ambiguous forms like 03/04/26 are ignored."""
+    if not text:
+        return None
+    hits = []
+    if m := _ISO.search(text):
+        hits.append((m.start(), int(m[1]), int(m[2]), int(m[3])))
+    if m := _DMY.search(text):
+        hits.append((m.start(), int(m[3]), MONTHS[m[2][:3].lower()], int(m[1])))
+    if m := _MDY.search(text):
+        hits.append((m.start(), int(m[3]), MONTHS[m[1][:3].lower()], int(m[2])))
+    for _, y, mo, d in sorted(hits):
+        try:
+            return date(y, mo, d).isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def past_date(text: str | None) -> str | None:
+    """Like find_date, but a page can't have been published in the future."""
+    d = find_date(text)
+    return d if d and date.fromisoformat(d) <= date.today() + timedelta(days=1) else None
+
+
+def age_days(iso: str | None) -> int | None:
+    return (date.today() - date.fromisoformat(iso)).days if iso else None
