@@ -11,7 +11,8 @@ from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
 from .guard import is_attack, scrub
-from .page import RELATED, Page
+from .people import look_up as person
+from .page import FITS, RELATED, Page, answering_table
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .text import address_date, age_days, bm25, clip, coverage, squash, words
 from .web import Hit, WebSearch, fill_search_url, read_results
@@ -48,6 +49,7 @@ MANUAL = re.compile(r"//(?:[\w-]+\.)*(?:docs?|developers?|help|support|learn|ref
 ANNOUNCED = re.compile(r"//(?:[\w-]+\.)*(?:blogs?|news)\.|/(?:blogs?|news|newsroom|press)/", re.I)
 PLAN = re.compile(r"\b(?:(?:paid|pro|free|business|enterprise|teams?|premium|plus|basic|starter|standard)\s+)?(?:plans?|pricing|prices?|tiers?|subscriptions?)\b", re.I)
 SEARCH_PAGE = re.compile(r"[?&](?:s|search|keyword|search_query)=[^&]+|/search(?:/|\?|$)", re.I)
+BACKSTAGE = re.compile(r"\bwikipedia\.org/wiki/(?:Talk|User|User_talk|Wikipedia|Wikipedia_talk|File|Category|Template|Template_talk|Portal|Help|Special|Draft|Module):", re.I)  # editors talking about an article
 QUIZ = re.compile(r"//(?:www\.)?(?:huggingface\.co/datasets|kaggle\.com/(?:datasets|code|competitions))/", re.I)
 OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|gob)\.[a-z]{2}$")
 
@@ -156,7 +158,8 @@ class Finder:
         asks += by_year(query)
         lookups = [self.filings.look_up(query), self.editions.look_up(query), self.releases.look_up(query)]
         if not role and not case:
-            lookups += [encyclopedia(self.engine.fetcher, query), by_title(self.engine.fetcher, query)]
+            lookups += [encyclopedia(self.engine.fetcher, query, self.web), by_title(self.engine.fetcher, query),
+                        person(self.engine.fetcher, lambda u: self.engine.load(u, render=False), query, self.web)]
 
         async def begin(lookup):
             found = await lookup
@@ -317,6 +320,9 @@ class Finder:
                 score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
             if known and page and (about == 1 or not names and cov >= 0.7):
                 score += 0.3
+            if general and page and (fit := answering_table(page, query)[0]) >= FITS:  # it has the very rows and columns asked about
+                score += 0.5 + 0.3 * min(fit - FITS, 3)
+                why.append("has a table with the rows and columns asked about")
             score -= 0.35 * chatter + 0.3 * (originals and not official and not h.sure)
             score += (0.25 if WANTS_TEST.search(query) else 0.05) * tested - 0.25 * (listicle or paid)
 
@@ -407,6 +413,7 @@ class Finder:
             same = {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/|$)", "", parts.path).rstrip("/"), "" if len(c["body"]) > 300 and c["page"] else parts.query, c["body"][:1500])}
             same |= {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/)", "", parts.path).rstrip("/"), parts.query)}
             same |= {(_owner(c["hit"].url), c["title"], c["body"][:1500])} if len(c["body"]) > 1500 else set()
+            same |= {c["page"].canonical} if c["page"] and c["page"].canonical else set()  # "2004 Athens Olympics" leads to the article "2004 Summer Olympics"
             if not same & seen:
                 kept.append(c)
             seen |= same
@@ -417,7 +424,7 @@ class Finder:
         out = []
         for c in cards[:10]:
             title = scrub(c["title"])[0]
-            out.append({"url": c["hit"].url, "title": clip("Untitled" if not title or is_attack(title) else title, 160), "date": c["date"],
+            out.append({"url": (c["page"] and c["page"].canonical) or c["hit"].url, "title": clip("Untitled" if not title or is_attack(title) else title, 160), "date": c["date"],
                         "trust": round(c["trust"], 2), "why": clip("; ".join(c["why"]) + ".", 300)})
         return out
 
@@ -459,6 +466,8 @@ def _dedupe(hits: list[Hit]) -> list[Hit]:
     for h in hits:
         if SEARCH_PAGE.search(h.url) and not OFFICIAL.search(host(h.url)) or re.match(r"search results?\b", h.title, re.I):
             continue  # some site's own list of search results, not a page about anything
+        if BACKSTAGE.search(h.url):
+            continue
         key = re.sub(r"^https?://(?:www\.)?|[?&]utm_[^&]*|/(?:index\.(?:md|html?))?$", "", h.url.split("#")[0])
         key = re.sub(r"(?<=[^/])/(?:id|da|de|es|fr|nl|it|pt|pl|sv|fi|no|tr|ru|ja|ko|zh|ar|vi|cs|hu|ro|uk|hi)(?:-[a-z]{2})?(?=/)", "", key, flags=re.I) if f"{key.split('/')[0]}/en" not in key else key
         if key not in best:

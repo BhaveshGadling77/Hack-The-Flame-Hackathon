@@ -11,7 +11,8 @@ from urllib.parse import parse_qsl, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag, XMLParsedAsHTMLWarning
 
-from . import charts, ledger
+from . import charts, ledger, rows
+from .people import BIRTH, BORN
 from .cases import CASE, names_case, trusted
 from .fetch import Reply
 from .ligatures import lost_letters, restore
@@ -82,6 +83,7 @@ class Page:
     rendered: bool = False
     quick: bool = False  # a fast read of a long PDF, not good enough to quote from
     filing: bool = False  # a company report full of financial tables
+    canonical: str = ""  # an encyclopedia article's own address, when it was reached under another name
 
     def warn(self, code: str, detail: str):
         if not any(w["code"] == code and (code != "other" or w["detail"] == clip(detail, 300)) for w in self.warnings):
@@ -599,6 +601,8 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     base = soup.find("base", href=True)
     base_url = urljoin(reply.url, base["href"]) if base else reply.url
     page.date, page.stated = _page_date(soup, reply.url)
+    if "wikipedia.org/wiki/" in reply.url and (own := soup.select_one("link[rel=canonical][href]")) and own["href"].startswith("https://en.wikipedia.org/wiki/"):
+        page.canonical = own["href"]
     body = soup.body or soup
     if re.search(r"\bv\. ", page.title) and (not page.date or trusted(reply.url)):  # a ruling: "Decided: August 5, 2008"
         opening = "\n".join(x.strip() for x in body.get_text("\n")[:12000].split("\n") if x.strip())
@@ -618,6 +622,9 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     canvases = len(soup.find_all("canvas"))
     has_password = soup.select_one("input[type=password]") is not None
     _drop_hidden(soup, page, reply.rendered)
+    if "wikipedia.org/wiki/" in reply.url:  # tools around the article, not part of it
+        for el in soup.select("#p-lang-btn, .mw-indicators, .mw-editsection, .shortdescription, #p-views, #p-cactions, .vector-page-toolbar"):
+            el.decompose()
     body = soup.body or soup
 
     for a in body.find_all("a", href=True):
@@ -940,18 +947,40 @@ def focused_rows(s: Slice, query: str) -> Slice | None:
     return Slice(name, "table", f"{clip(s.title, 80)} (matching rows only)", _rows(lines, head, pick), s.ugc)
 
 
+def answering_table(page: Page, query: str) -> tuple[float, str]:
+    """How well one of the page's tables fits the question, by its row names, column names and title, and the id of those rows."""
+    tables = [s for s in page.slices if s.kind == "table" and not s.ugc]
+    found = None if page.filing else rows.named_rows([(s.title, s.content) for s in tables], query, page.title)
+    return (found[0], f"{tables[found[1]].id.split('-')[0]}.rows.{','.join(map(str, found[2]))}") if found else (0.0, "")
+
+
+FITS = 3.0  # from here on a table is taken to be the one asked about
+
+
 def item_rows(page: Page, query: str) -> Slice | None:
-    """In a company report: the statement rows the question names, with the statement's title, units and column dates."""
+    """The table rows the question names. In a company report: with the statement's title, units and column dates."""
     if not page.filing:
-        return None
+        fit, name = answering_table(page, query)
+        return get_slice(page, name) if fit >= FITS else None
     tables = [s for s in page.slices if s.kind == "table"]
     found = ledger.line_items([(s.title, s.content) for s in tables], query, "" if STATEMENT_PAGE.search(page.url) else page.title.split(" 10-")[0])
     return get_slice(page, "+".join(f"{tables[n].id.split('-')[0]}.rows.{','.join(map(str, rows))}" for n, rows in found)) if found else None
 
 
 def _rows(lines, head, pick) -> str:
-    rows = lines[head + 1:]
-    return "\n".join(lines[: head + 1] + [rows[i] for i in pick if i < len(rows)])
+    """The title, then the column names and the chosen rows, written as a table any reader can follow."""
+    grid = [lines[head], *(lines[head + 1:][i] for i in pick if i < len(lines) - head - 1)]
+    grid = [[TREND.sub(lambda m: f"({m[1].lower()})", c).strip() for c in x.split(" | ")] for x in (re.sub(r"^\| ", " | ", x) for x in grid)]
+    grid = [[squash(re.sub(r"\[image: [^\]]*\]", " ", c)) or c for c in x] for x in grid]
+    wide = max(map(len, grid))
+    grid = [x + [""] * (wide - len(x)) for x in grid]
+    empty = [i for i in range(wide) if not any(x[i] for x in grid)]
+    grid = [[c for i, c in enumerate(x) if i not in empty] for x in grid]
+    out = [f"| {' | '.join(x)} |" for x in grid]
+    return "\n".join([*lines[:head], out[0], "|" + "---|" * len(grid[0]), *out[1:]])
+
+
+TREND = re.compile(r"\[image: (Increase|Decrease|Steady)\]", re.I)
 
 
 def get_slice(page: Page, slice_id: str) -> Slice | None:
@@ -964,7 +993,7 @@ def get_slice(page: Page, slice_id: str) -> Slice | None:
         parts = [get_slice(page, x) for x in slice_id.split("+")]
         if not all(parts):
             return None
-        body = [parts[0].content] + [p.content.removeprefix(f"From: {page.title}\n") for p in parts[1:]]
+        body = [p.content.removesuffix(f"\nSource: {page.title}") for p in parts[:-1]] + [parts[-1].content]
         return Slice(slice_id, "table", clip(" + ".join(p.title for p in parts), 160), "\n\n".join(body), any(p.ugc for p in parts))
     if m := ROWS.match(slice_id):
         s = next((s for s in page.slices if s.id.split("-")[0] == m[1]), None)
@@ -972,15 +1001,16 @@ def get_slice(page: Page, slice_id: str) -> Slice | None:
             lines = s.content.split("\n")
             head = next((i for i, x in enumerate(lines) if " | " in x), 0)
             pick = [int(x) for x in m[2].split(",") if x.isdigit()]
-            source = f"From: {page.title}\n" if page.filing and page.title and not s.content.startswith(page.title) else ""  # figures must say whose they are
-            return Slice(slice_id, "table", s.title, source + _rows(lines, head, pick), s.ugc)
+            body = _rows(lines, head, pick)
+            source = f"\nSource: {page.title}" if page.title and coverage(words(page.title), words(body)) < 1 else ""  # figures must say whose they are
+            return Slice(slice_id, "table", s.title, body + source, s.ugc)
     # The page may have shifted since /inspect: the same heading is still the right section.
     tail = slice_id.partition("-")[2]
     same = [s for s in page.slices if tail and s.id[0] == slice_id[0] and s.id.partition("-")[2] == tail]
     return same[0] if len(same) == 1 else None
 
 
-MINOR = re.compile(r"(?:^|> )(?:references|see also|external links|further reading|gallery|bibliography|notes|related (?:articles|posts|content)|was this helpful)\b", re.I)
+MINOR = re.compile(r"(?:^|> )(?:references|see also|external links|further reading|gallery|bibliography|notes|related (?:articles|posts|content|stories|links|resources)|you (?:may|might) (?:also )?(?:like|be interested)|recommended|more (?:from|stories)|read next|trending|was this helpful)\b", re.I)
 
 
 def _menu(page: Page, s: Slice) -> bool:
@@ -1042,6 +1072,7 @@ def thread_note(page: Page) -> str:
 
 HOLDS = re.compile(r"\bwe (?:\w+ )?(?:hold|conclude)\b|\bwe (?:affirm|reverse|vacate)\b", re.I)
 UNIT = 85  # tokens
+ENOUGH = 200  # tokens. A citation is the sentence or two that carry the fact, not the pages around them.
 QUANTITY = re.compile(r"\b\d[\d,.]*\s?(?:%|percent|hours?|days?|weeks?|months?|minutes?|seconds?|ms|[KMGT]i?B|kg|km|tonnes?|million|billion)(?!\w)", re.I)
 WANTS_DATE = re.compile(r"\bwhen\b|\brelease notes\b|\b(?:what|which) (?:day|date)\b|\brelease dates?\b|\b(?:first )?released\b|\bdates? of\b|\bcame out\b|\blaunch(?:ed)? (?:date|on)\b|\b(?:effective|publication|issue) date\b|\bdate\b", re.I)
 IS_DATED = re.compile(r"\b(?:released?|release date|published|launched|announced|effective|issued|dated|available)\b[^.\n]{0,40}", re.I)
@@ -1098,9 +1129,9 @@ def _units(s: Slice) -> tuple[str, list[str]]:
 
 def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0) -> Slice | None:
     """One slice holding the passages that together answer the question, wherever on the page they are."""
-    if sum(s.tokens for s in page.slices) < 900 or len(page.slices) < 3:
+    if (sum(s.tokens for s in page.slices) < 900 or len(page.slices) < 3) and max((s.tokens for s in page.slices), default=0) <= ENOUGH + 40:
         return None
-    budget = budget or (620 if also else 540)  # a job usually needs more than one fact
+    budget = budget or (620 if also else ENOUGH)  # a job usually needs more than one fact
     floor = 0.33 if also else 0.4
     asked = query
     if (case := CASE.search(query)) and names_case(page.title, case):
@@ -1119,6 +1150,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
     ruling = bool(re.search(r"\w vs?\.? [A-Z]", asked))
     argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", asked, re.I))
     counting, dating = bool(WANTS_COUNT.search(asked)), bool(WANTS_DATE.search(asked))
+    birth = bool(BIRTH.search(asked)) and any(BORN.search(p[3]) for p in pool if p[0] < 8)
     money = bool(want & set(words("price pricing cost charge fee bill billing")))
     rarity = {t: math.log(1 + len(docs) / (1 + sum(t in d for d in map(set, docs)))) for t in want}
 
@@ -1135,6 +1167,8 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
         if dating and own > 0.2 and find_date(text):
             x += 0.25 + 0.3 * any(find_date(m[0]) for m in IS_DATED.finditer(text)) + 0.2 * (si < 3 and bool(find_date(text[:160])))
+        if birth and si < 8 and BORN.search(text):  # who it is and when they were born, not everything they did
+            x += 2.5 * (1 - 0.08 * si)
         if newest and page.slices[si].kind == "table":  # such tables start with the newest
             x *= 1 - 0.3 * ui / (len(docs) or 1)
         if counting and own > 0.2:  # a number standing right next to the thing being counted
@@ -1150,7 +1184,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         near = [a + 1.2 * len(pairs & set(zip(d, d[1:]))) / (len(pairs) or 1) for a, d in zip(both(docs), docs)]
         first = max(range(len(pool)), key=near.__getitem__)
         score = [s + 0.8 * bool(HOLDS.search(p[3])) for s, p in zip(score, pool)]
-        budget, floor, left = 340, 0.5, {i for i, p in enumerate(pool) if HOLDS.search(p[3])}
+        budget, floor, left = ENOUGH, 0.5, {i for i, p in enumerate(pool) if HOLDS.search(p[3])}
         holding = set(docs[max(left, key=score.__getitem__)])
         if sum(rarity[t] for t in want & set(docs[first]) - holding) > 0.15 * sum(rarity[t] for t in want & set().union(*docs)):  # it says something the holding does not
             picked, seen, spent = [first], want & set(docs[first]), pool[first][4]
