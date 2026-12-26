@@ -66,9 +66,14 @@ def named_rows(tables: list[tuple[str, str]], query: str, page_title: str = "") 
             if set(words(key)) <= RANKS | {"total"} or key.lower() in STOP or cased and key[:1].isupper() and not re.search(rf"\b{re.escape(key.split()[0][:1].upper() + key.split()[0][1:])}", query):
                 continue
             hits.setdefault(plain, i)
-        if not hits:
-            continue
         rows = [x.split(" | ") for x in lines[head + 1:]]
+        if not hits:  # no row by its first name, but two or more by the names in one other column: "ED25519", "RSASHA256"
+            by_column: dict[int, dict[str, int]] = {}
+            for i, p in called(lines[head + 1:], query).items():
+                by_column.setdefault(next(j for j, c in enumerate(rows[i]) if _plain(MARKS.sub(" ", c)).strip() == p), {}).setdefault(f" {p} ", i)
+            hits = max(by_column.values(), key=len, default={})
+            if len(hits) < 2:
+                continue
         at = {next((j for j, c in enumerate(rows[i]) if _plain(_key([c])) == k), -1) for k, i in hits.items()}  # the column that holds the names
         for i, p in called(lines[head + 1:], query).items():  # and names too short to be sure of on their own: "MX", "x25519"
             if any(0 <= j < len(rows[i]) and _plain(MARKS.sub(" ", rows[i][j])).strip() == p for j in at) and f" {p} " not in hits and not any(f" {p} " in k for k in hits):

@@ -352,12 +352,13 @@ class Engine:
         if outline and (dated := self.dated.get(asked)):
             outline[0] = steady(stamped, page, outline[0], [day for _, day in dated], otherwise=outline[0])
         if words(query) and outline and len(page.slices) > SMALL:
-            outline = steady(nearest, page, outline, 2 * NEXT_BEST if also else NEXT_BEST, otherwise=outline)
+            enough = not also and coverage(words(query), words(f"{page.title} {outline[0].content}")) >= 0.85  # the first piece has it all, and the last entry leads to everything else
+            outline = steady(nearest, page, outline, 2 * NEXT_BEST if also else 0 if enough else NEXT_BEST, otherwise=outline)
         if links := steady(related_links, page, query):
             outline.append(links)
         if len({s.id for s in ranked} - {s.id for s in outline}):
             outline.append(rest_of(page, outline))
-        return {"outline": [{"slice_id": s.id, "kind": s.kind, "title": clip(s.title, 80 if words(query) else 110), "tokens": est_tokens(as_tables(s.content)) if " | " in s.content else s.tokens} for s in outline],
+        return {"outline": [{"slice_id": s.id, "kind": s.kind, "title": clip(s.title, (80 if not i else 56) if words(query) else 110), "tokens": est_tokens(as_tables(s.content)) if " | " in s.content else s.tokens} for i, s in enumerate(outline)],
                 "warnings": list(page.warnings)}
 
     async def open(self, url: str, slice_id: str, account=None) -> dict:

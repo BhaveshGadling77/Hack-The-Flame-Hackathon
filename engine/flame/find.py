@@ -734,7 +734,7 @@ def _brief(why: list[str]) -> str:
     said.sort(key=lambda w: not CAREFUL.search(w))
     keep = said[:1]
     for w in said[1:]:
-        if CAREFUL.search(w) or len("; ".join([*keep, w])) <= 130:
+        if CAREFUL.search(w) or len("; ".join([*keep, w])) <= 100:
             keep.append(w)
     return clip("; ".join(keep) + ".", 300)
 
