@@ -1126,10 +1126,13 @@ def as_tables(text: str) -> str:
             lines = [f"| {' | '.join(r)} |" for r in rows]
             out.extend([lines[0], "|" + "---|" * wide, *lines[1:]])
         run.clear()
-    for line in text.split("\n"):
+    every = text.split("\n")
+    for line, after in zip(every, every[1:] + [""]):
         code ^= line.startswith("```")
         if " | " in line and not code and not line.startswith(("| ", "|--", "From: ", "Source: ")):
             run.append(line)
+        elif run and 0 < len(line) <= 40 and line != "[...]" and 2 <= run[-1].count(" | ") == after.count(" | "):
+            run.append(line)  # one wide cell across the table: "x86 Price"
         else:
             close()
             out.append(line)

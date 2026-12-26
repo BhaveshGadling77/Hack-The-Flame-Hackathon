@@ -19,6 +19,8 @@ def test_code_and_single_lines_are_left_alone():
 
 def test_a_fact_box_gets_an_empty_header():
     assert as_tables("Born | 4 May 1901\nDied | 1980").startswith("|  |  |\n|---|---|\n| Born | 4 May 1901 |")
+    wide = as_tables("Chip | Time | Trips\nOld kind\nfirst 6 | $2 | $20\nNew kind\nfirst 6 | $1 | $10\n[...]\nCrates\nSize | Price | Days\nbig | $3 | 4").split("\n")
+    assert wide[:4] == ["| Chip | Time | Trips |", "|---|---|---|", "| Old kind |  |  |", "| first 6 | $2 | $20 |"] and wide[-4:-2] == ["Crates", "| Size | Price | Days |"], wide
 
 
 PRINTED = """
