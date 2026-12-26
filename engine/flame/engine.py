@@ -14,7 +14,7 @@ from urllib.parse import urldefrag, urljoin
 from .fetch import Blocked, Fetcher, Reply, host, netloc
 from .guard import scrub
 from .large import LargePdf
-from .page import RELATED, Page, Slice, as_tables, best_passages, focused_rows, item_rows, get_slice, is_pdf, parse, rank_slices, thread_note
+from .page import RELATED, Page, Slice, as_tables, best_passages, parse_plain_copy, focused_rows, item_rows, get_slice, is_pdf, parse, rank_slices, thread_note
 from .reference import ENCYCLOPEDIA
 from .text import clip, coverage, est_tokens, find_date, words
 
@@ -175,6 +175,15 @@ class Engine:
         page = await self._parse(reply, css, quick)
         if CHALLENGE.search(page.title) and len(page.text) < 1500:
             raise Blocked("The site asked for a human check, which this engine does not bypass.")
+        if page.needs_js and page.plain and not session:  # many manuals offer the whole text to programs, which is quicker and surer than a browser
+            try:
+                copy = await asyncio.wait_for(self._get(page.plain), 6)
+                if copy.status == 200 and not copy.body.lstrip().startswith(b"<"):
+                    whole = await asyncio.to_thread(parse_plain_copy, copy, page)
+                    if len(whole.text) > max(300, len(page.text)):
+                        return whole
+            except Exception:
+                pass  # a browser can still read it
         if page.needs_js and render:
             try:
                 drawn = await self.fetcher.render(reply.url, session)

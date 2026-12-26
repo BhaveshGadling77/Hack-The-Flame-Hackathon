@@ -145,3 +145,58 @@ def test_a_page_with_more_of_the_facts_a_job_needs_counts_for_more():
     project = "You can create 1,000 services per region, with 30 requests per second to the admin API."
     assert jobs.has_facts(need, instance) > jobs.has_facts(need, project) > 0
     assert jobs.has_facts(None, instance) == 0
+
+
+EMPTY = b"""<html><head><title>Boat limits - Quack Cloud</title><link rel="alternate" type="text/markdown" href="/docs/limits.md"><script src="app.js"></script></head><body><div id="root"></div></body></html>"""
+COPY = """# Boat limits
+
+**Topics**
++ [Size](#size)
+
+## Size
+<a name="size"></a>
+
+A boat can use up to **10 GB** of [paper](paper.md). See `max_paper`.
+
+| Resource | Limit |
+| --- | --- |
+| Crew | 12 |
+| Paper<br />per boat | 10 GB |
+
+```
+cat a | sort  # **stays**
+```
+"""
+
+
+def test_an_empty_page_is_read_from_the_plain_copy_it_announces(monkeypatch):
+    import asyncio
+    from flame.engine import Engine
+    from flame.fetch import Reply
+    pages = {"https://docs.quack.com/docs/limits": Reply("https://docs.quack.com/docs/limits", 200, {"content-type": "text/html"}, EMPTY),
+             "https://docs.quack.com/docs/limits.md": Reply("https://docs.quack.com/docs/limits.md", 200, {"content-type": "text/markdown"}, COPY.encode() + b"\nMore about boats and how they are folded. " * 12)}
+
+    async def read():
+        engine = Engine()
+
+        async def get(url, session=None):
+            return pages[url]
+        engine._get = get
+        try:
+            return await engine.load("https://docs.quack.com/docs/limits", render=False)
+        finally:
+            await engine.close()
+    page = asyncio.run(read())
+    assert page.url == "https://docs.quack.com/docs/limits" and page.title == "Boat limits - Quack Cloud"
+    assert "up to 10 GB of paper. See max_paper." in page.text
+    assert "Paper; per boat | 10 GB" in page.text
+    assert "cat a | sort  # **stays**" in page.text
+    assert "Topics\n- Size" not in page.text and "](" not in page.text
+    assert any(s.kind == "table" for s in page.slices) and not page.needs_js
+
+
+def test_a_copy_on_another_site_is_not_taken_for_the_page():
+    from flame.fetch import Reply
+    from flame.page import parse_html
+    page = parse_html(Reply("https://docs.quack.com/docs/limits", 200, {"content-type": "text/html"}, EMPTY.replace(b'href="/docs/limits.md"', b'href="https://elsewhere.com/limits.md"')))
+    assert page.plain == ""

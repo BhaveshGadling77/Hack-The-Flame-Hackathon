@@ -6,7 +6,7 @@ import json
 import math
 import re
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import parse_qsl, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag, XMLParsedAsHTMLWarning
@@ -84,6 +84,7 @@ class Page:
     rendered: bool = False
     quick: bool = False  # a fast read of a long PDF, not good enough to quote from
     filing: bool = False  # a company report full of financial tables
+    plain: str = ""  # the address of a plain-text copy of itself that the page announces for programs
     canonical: str = ""  # an encyclopedia article's own address, when it was reached under another name
 
     def warn(self, code: str, detail: str):
@@ -629,6 +630,8 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     page.date, page.stated = _page_date(soup, reply.url)
     if "wikipedia.org/wiki/" in reply.url and (own := soup.select_one("link[rel=canonical][href]")) and own["href"].startswith("https://en.wikipedia.org/wiki/"):
         page.canonical = own["href"]
+    if (copy := soup.select_one('link[rel~=alternate][type="text/markdown"][href]')) and urlsplit(at := urljoin(base_url, copy["href"])).netloc == urlsplit(reply.url).netloc:
+        page.plain = at
     body = soup.body or soup
     if re.search(r"\bv\. ", page.title) and (not page.date or trusted(reply.url)):  # a ruling: "Decided: August 5, 2008"
         opening = "\n".join(x.strip() for x in body.get_text("\n")[:12000].split("\n") if x.strip())
@@ -938,8 +941,33 @@ def _columns(p):
     return [p.crop(b) for b in parts if b[3] - b[1] > 1]
 
 
-def parse_other(reply: Reply) -> Page:
-    page = Page(reply.url, status=reply.status, title=urlsplit(reply.url).path.rsplit("/", 1)[-1])
+def parse_plain_copy(reply: Reply, page: Page) -> Page:
+    """A page that is empty without a browser, read from the Markdown copy it announces. Address, title and date stay the page's own."""
+    text = reply.text().replace("\r\n", "\n")
+    links = [(urljoin(reply.url, u).split("#")[0], clip(squash(re.sub(r"[*`]", "", t)), 120)) for t, u in re.findall(r"(?<!!)\[([^\]\n]+)\]\(([^)\s]+)[^)\n]*\)", text) if not u.startswith("#")]
+    out, code = [], False
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            code = not code
+        elif not code:
+            if re.fullmatch(r"\s*[-+*]\s+\[[^\]]*\]\(#[^)]*\)\s*", line):
+                continue  # an entry of the page's own table of contents
+            line = re.sub(r"<a (?:name|id)=[^>]*>\s*</a>|<!--.*?-->", "", line)
+            line = re.sub(r"!\[([^\]]*)\]\([^)]*\)", lambda m: f"[image: {m[1]}]" if m[1] else "", line)
+            line = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)
+            line = re.sub(r"\s*<br\s*/?>\s*", "; " if line.lstrip().startswith("|") else " ", line)
+            line = re.sub(r"\*\*(.+?)\*\*|(?<!`)`([^`\n]+)`(?!`)", lambda m: m[1] or m[2], line)
+            line = re.sub(r"^(\s*)[+*]\s+", r"\1- ", line)
+            line = re.sub(r"\\([_*#<>\[\]()|~-])", r"\1", line).rstrip()
+        out.append(line)
+    copy = parse_other(replace(reply, body="\n".join(out).encode(), headers={**reply.headers, "content-type": "text/markdown; charset=utf-8"}), page.title)
+    copy.url, copy.status, copy.date, copy.stated = page.url, page.status, page.date or copy.date, page.stated
+    copy.links, copy.canonical = page.links or [x for x in links if x[0].startswith("http")], page.canonical
+    return copy
+
+
+def parse_other(reply: Reply, title: str = "") -> Page:
+    page = Page(reply.url, status=reply.status, title=title or urlsplit(reply.url).path.rsplit("/", 1)[-1])
     text = reply.text()
     kind = reply.ctype
     if "json" in kind or text.lstrip()[:1] in "{[" and _json(text) is not None:

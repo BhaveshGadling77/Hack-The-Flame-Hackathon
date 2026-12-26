@@ -164,7 +164,9 @@ def cited_report(query: str, url: str) -> bool:
 
 
 def readable(url: str) -> str:
-    """The archive's pages about an opinion hold no text, so go to the opinion itself."""
+    """The archive's pages about an opinion hold no text, so go to the opinion itself. And a manual's plain-text copy is not the page to cite."""
+    if host(url) == "docs.aws.amazon.com" and url.endswith(".md"):
+        return url[:-3] + ".html"
     if ARCHIVE.search(host(url)) and "/pdf/" not in url and (m := re.search(r"/USREPORTS-(\d+)-(\d+)(?:/|$)", url)):
         return us_reports(m[1], m[2])
     m = ARCHIVE.search(host(url)) and re.search(r"/(USCOURTS-[\w-]+?-\d\d-\d+)(?:/|$)", url)
