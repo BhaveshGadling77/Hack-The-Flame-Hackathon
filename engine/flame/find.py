@@ -1,0 +1,333 @@
+"""find: collect candidates, read the best ones, and rank them on what the pages really say."""
+import asyncio
+import re
+import time
+from urllib.parse import urlsplit
+
+from .engine import Engine
+from .fetch import TEST_SITES, Blocked, host, netloc
+from .guard import is_attack, scrub
+from .page import RELATED, Page
+from .text import age_days, bm25, clip, coverage, words
+from .web import Hit, WebSearch, fill_search_url, read_results
+
+# What each kind of job usually needs from a page. The role's own words are always used too.
+ROLES = [
+    (r"financ|account|procure|purchas|budget|buyer|cfo", "pricing cost price billing fee charge monthly invoice"),
+    (r"sales|commercial", "pricing price per seat plan quote discount"),
+    (r"engineer|develop|program|devops|architect|sre|technical", "limits documentation api reference configuration memory cpu runtime"),
+    (r"secur|ciso|infosec|risk", "security isolation vulnerability patch sandbox encryption compliance threat model"),
+    (r"legal|lawyer|counsel|complian|privacy", "terms policy regulation law compliance liability agreement"),
+    (r"market|brand", "campaign audience positioning brand"),
+    (r"support|customer success|helpdesk", "troubleshooting help guide fix"),
+    (r"doctor|nurse|clinic|medic|pharma", "clinical dosage treatment guideline patients"),
+    (r"student|teacher|educat|beginner", "introduction explained tutorial lesson"),
+    (r"journalist|report|research|analyst|academic", "data study statistics source report"),
+]
+LISTICLE = re.compile(r"\b(?:top|best)\s+\d+\b|\b\d+\s+(?:best|top)\b|\bultimate (?:guide|list)\b|\bbest\b.{0,40}\b(?:20\d\d|ranked|reviewed)\b", re.I)
+AFFILIATE = re.compile(r"affiliate|earn(?:s)? (?:a |us )?(?:small )?commission|sponsored (?:post|content|by)|paid partnership|we may (?:earn|receive|be compensated)", re.I)
+FIRSTHAND = re.compile(
+    r"\b(?:we|i)(?:'ve| have)? (?:ran|run|measured|tested|benchmarked|timed|compared|recorded|deployed|used)\b|\b(?:our|my) (?:tests?|benchmarks?|measurements?|results?|setup|methodology)\b|\braw (?:data|results)\b|\btest (?:setup|rig)\b", re.I)
+CASE = re.compile(r"\b([A-Z][\w'-]+) vs?\.? ([A-Z][\w'-]+)")
+OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|gob)\.[a-z]{2}$")
+
+
+class Finder:
+    def __init__(self, engine: Engine):
+        self.engine = engine
+        self.web = WebSearch(engine.fetcher)
+        self.shut: set[str] = set()  # addresses that refused us
+
+    async def find(self, query: str, role=None, freshness=None, source=None, account=None) -> dict:
+        start = time.monotonic()
+        days = (freshness or {}).get("max_age_days")
+        role_words, role_hint = _role(role)
+        search_url = (source or {}).get("search_url")
+        if search_url:
+            hits = await self._site(search_url, query, role, account)
+        else:
+            hits = await self._web(query, role, role_hint, days)
+        for u in reversed(re.findall(r"https?://[^\s\"'<>)\]]+", query)):  # an address in the question is a candidate
+            hits.insert(0, Hit(u.rstrip(".,;")))
+        hits = _dedupe(hits)
+        if not hits:
+            if not search_url and self.web.last_error:  # an outage must not look like "nothing exists"
+                return {"error": {"code": "internal", "message": f"Web search is unavailable, so nothing was searched. {clip(self.web.last_error, 160)}"}}
+            return {"results": []}
+
+        order = _prerank(hits, query, role_words)
+        pages = await self._read(order[:16], account, max(start + 9.5, time.monotonic() + 5))
+        extra = self._follow(pages, hits, query, search_url)
+        if extra and time.monotonic() - start < 11:
+            pages |= await self._read(extra, account, max(start + 14, time.monotonic() + 2.5))
+            hits += extra
+        return {"results": self._rank(hits, pages, query, role, role_words, days)}
+
+    # -------------------------------------------------------- candidates
+
+    async def _site(self, search_url, query, role, account) -> list[Hit]:
+        raw = [w for w in re.findall(r"[\w'.-]+", query) if words(w)]
+        variants = [query, " ".join(raw)]
+        if len(raw) > 3:
+            strong = [w for w in raw if re.search(r"\d", w) or w[:1].isupper()]
+            variants += [" ".join(strong[:4])] if strong else []
+            variants += sorted(raw, key=len, reverse=True)[:3]
+        variants = [v for v in dict.fromkeys(variants) if v.strip()]
+        session = self.engine.fetcher.session(account, search_url)
+
+        async def one(v):
+            for u in fill_search_url(search_url, v, role):
+                try:
+                    reply = await self.engine.fetcher.get(u, session, timeout=6)
+                    hits = read_results(reply)
+                    if not hits and "html" in reply.ctype and b"<script" in reply.body:
+                        hits = read_results(await self.engine.fetcher.render(u, session, 6))
+                except Exception:
+                    continue
+                if hits:
+                    return hits
+            return []
+
+        lists = await asyncio.gather(*map(one, variants))
+        merged = [h for hits in lists for h in hits]
+        if len(_dedupe(merged)) < 3:  # weak search box: start from the home page too
+            parts = urlsplit(search_url)
+            merged.append(Hit(f"{parts.scheme}://{parts.netloc}/", rank=9))
+        return merged
+
+    async def _web(self, query, role, hint, days) -> list[Hit]:
+        asks = [query]
+        if role:
+            asks = [f"{query} {role}"] + ([f"{query} {' '.join(hint.split()[:3])}"] if hint else []) + asks
+        elif len(query) > 70:
+            asks.append(" ".join(w for w in re.findall(r"[\w'.-]+", query) if words(w))[:200])
+        if case := CASE.search(query):  # a named case: look for the ruling, not just papers citing it
+            asks.append(f"{case[1]} v. {case[2]} court opinion")
+        tasks = [asyncio.create_task(self.web.search(q, days)) for q in asks]
+        for patience in (5, 4.5):  # don't let one slow search use up the time needed to read pages
+            await asyncio.wait(tasks, timeout=patience)
+            got = [t.result() for t in tasks if t.done() and not t.exception()]
+            if any(got) or all(t.done() for t in tasks):
+                break
+        for t in tasks:
+            t.cancel()
+        return [h for hits in got for h in hits]
+
+    async def _read(self, hits, account, deadline) -> dict[str, Page]:
+        async def one(h, render):
+            return h.url, await self.engine.load(h.url, account, render=render)
+        tasks = [asyncio.create_task(one(h, i < 5)) for i, h in enumerate(hits)]
+        if not tasks:
+            return {}
+        self.shut -= {h.url for h in hits}
+        done, late = set(), set(tasks)
+        while late and (left := deadline - time.monotonic()) > 0:
+            # Once most pages are in, give the stragglers a moment, not the whole time limit.
+            enough = len(done) >= len(tasks) * 0.7
+            fresh, late = await asyncio.wait(late, timeout=min(left, 1.2) if enough else left, return_when=asyncio.ALL_COMPLETED if enough else asyncio.FIRST_COMPLETED)
+            done |= fresh
+            if enough:
+                break
+        for t in late:
+            t.cancel()
+        out = {}
+        for h, t in zip(hits, tasks):
+            if t in done and not t.cancelled():
+                if t.exception() is None:
+                    page = t.result()[1]
+                    if not page.blank or page.locked or page.status in (404, 410):
+                        out[h.url] = page
+                    else:  # loaded but blank: not evidence of anything
+                        self.shut.add(h.url)
+                elif isinstance(t.exception(), Blocked):
+                    self.shut.add(h.url)
+        return out
+
+    def _follow(self, pages: dict[str, Page], hits, query, search_url) -> list[Hit]:
+        """One hop: newer versions, amendments, notices and original sources that search did not return."""
+        q, known, out = words(query), {h.url.rstrip("/") for h in hits}, {}
+        for url, page in pages.items():
+            for link, text in page.links:
+                if link.rstrip("/") in known or link in out or link == page.url:
+                    continue
+                same = netloc(link) == netloc(url) or (host(link).endswith(TEST_SITES) and host(url).endswith(TEST_SITES))
+                if not same or re.search(r"\.(?:png|jpe?g|gif|css|js|zip|svg)$|/(?:login|logout|signup|search|cart)\b", link):
+                    continue
+                score = 1.5 * coverage(q, words(text)) + bool(RELATED.search(text)) + 3 * (link == page.successor)
+                if score >= (0.5 if search_url else 1.8):
+                    out[link] = (score, Hit(link, text, rank=6))
+        return [h for _, h in sorted(out.values(), key=lambda p: -p[0])[: 8 if search_url else 4]]
+
+    # -------------------------------------------------------- ranking
+
+    def _rank(self, hits, pages, query, role, role_words, days) -> list[dict]:
+        q = words(query)
+        cards = []
+        for h in hits:
+            page = pages.get(h.url)
+            if page and page.status in (404, 410):
+                continue
+            title = (page.title if page else "") or h.title
+            own = [s.content for s in page.slices if not s.ugc] if page else []
+            body = "\n".join(own) if own else (page.text if page else "") or h.snippet
+            cards.append({"hit": h, "page": page, "title": title, "body": body, "doc": words(title) * 3 + words(h.snippet) + words(body)[:6000],
+                          "date": (page.date if page else None) or h.date})
+        if not cards:
+            return []
+        rel, docs = bm25(q, [c["doc"] for c in cards]), [c["doc"] for c in cards]
+        for_role = bm25(role_words, docs) if role_words else [0] * len(cards)
+        top, role_top = max(rel) or 1, max(for_role) or 1
+        names = words(" ".join(_names(query)))
+        copies = _copies(cards)
+        dates = sorted(c["date"] for c in cards if c["date"])
+
+        for i, c in enumerate(cards):
+            h, page, text = c["hit"], c["page"], f"{c['title']}\n{c['body']}"
+            name, why = host(h.url), []
+            listicle = bool(LISTICLE.search(c["title"])) or urlsplit(h.url).path.count("top-10") > 0
+            paid = h.ad or (page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"]))
+            tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) > 20 and not (paid and listicle)
+            owner = _owns(name, query) and not listicle
+            official = bool(OFFICIAL.search(name)) or owner
+
+            trust = 0.5 + 0.25 * official + 0.2 * tested + 0.05 * bool(c["date"]) - 0.2 * listicle - 0.2 * paid - 0.15 * (i in copies)
+            if page is None:
+                trust -= 0.15
+            shut = h.url in self.shut
+            cov = coverage(q, c["doc"])
+            about = coverage(names, words(f"{c['title']}\n{c['body'][:1500]}")) if names else 0
+            score = 0.15 * coverage(q, words(c["title"])) + 0.3 * about + 0.15 * owner - 0.12 * (page is None) + 0.45 * rel[i] / top + 0.25 * cov + 0.35 * trust + 0.1 / (1 + h.rank / 3) + (0.4 * for_role[i] / role_top if role_words else 0)
+
+            if names and about == 1 and page:
+                why.append("is about the subject named, not just a mention")
+            why.append(f"Covers {round(cov * 100)}% of the query terms" if page else
+                       "The page could not be read, so this is not checked" if shut else "Not opened; judged on its search snippet")
+            score *= 0.4 if shut else 0.8 if page is None else 1  # only pages we read can earn full marks
+            if role_words and for_role[i] > 0.5 * role_top:
+                why.append(f"fits the role: {clip(role, 60)}")
+            if official:
+                why.append("official source")
+            if tested:
+                why.append("reports first-hand testing")
+            if i in copies:
+                why.append(f"repeats text from {copies[i]}, so not an independent source")
+            if listicle or paid:
+                why.append("list or affiliate page")
+            if page:
+                codes = {w["code"] for w in page.warnings}
+                if page.outdated:
+                    score, trust = score - 0.3, trust - 0.2
+                    why.append("says it is no longer current")
+                if page.locked:
+                    score -= 0.15
+                    why.append("needs a login")
+                if "injection" in codes:
+                    score, trust = score - 0.1, trust - 0.15
+                    why.append("contained text aimed at AI agents, removed")
+            age = age_days(c["date"])
+            if days:
+                if age is None:
+                    score -= 0.12
+                    why.append("undated")
+                elif age > days:
+                    score -= 0.5
+                    why.append(f"older than the {days} days asked for")
+            elif c["date"] and len(dates) > 1 and dates[0] != dates[-1]:
+                score += 0.06 * dates.index(c["date"]) / (len(dates) - 1)
+            c |= {"score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
+
+        first_at = {}
+        for i in sorted(range(len(cards)), key=lambda i: cards[i]["score"]):
+            first_at[host(cards[i]["hit"].url)] = i
+        for i, original in copies.items():  # a copy never outranks the page it repeats
+            if (j := first_at.get(original)) is not None and j != i and j not in copies:
+                cards[i]["score"] = min(cards[i]["score"], cards[j]["score"] - 0.01)
+        cards.sort(key=lambda c: -c["score"])
+        if days and any(c["date"] and age_days(c["date"]) <= days for c in cards):
+            cards = [c for c in cards if not c["date"] or age_days(c["date"]) <= days]
+        out = []
+        for c in cards[:10]:
+            title = scrub(c["title"])[0]
+            out.append({"url": c["hit"].url, "title": clip("Untitled" if not title or is_attack(title) else title, 160), "date": c["date"],
+                        "trust": round(c["trust"], 2), "why": clip("; ".join(c["why"]) + ".", 300)})
+        return out
+
+
+def _role(role) -> tuple[list[str], str]:
+    if not role:
+        return [], ""
+    hint = next((h for pattern, h in ROLES if re.search(pattern, role, re.I)), "")
+    own = [w for w in words(role) if w not in {"local", "large", "plann", "setting", "up", "team", "manag", "person", "someone"}]
+    return own * 2 + words(hint), hint
+
+
+def _dedupe(hits: list[Hit]) -> list[Hit]:
+    best: dict[str, Hit] = {}
+    for h in hits:
+        key = re.sub(r"^https?://(?:www\.)?|[?&]utm_[^&]*|/(?:index\.(?:md|html?))?$", "", h.url.split("#")[0])
+        if key not in best:
+            best[key] = h
+        else:
+            if best[key].url.endswith(".md"):
+                best[key].url = h.url
+            best[key].rank = min(best[key].rank, h.rank)
+            best[key].snippet = best[key].snippet or h.snippet
+            best[key].date = best[key].date or h.date
+    return list(best.values())
+
+
+def _prerank(hits, query, role_words) -> list[Hit]:
+    docs = [words(f"{h.title} {h.title} {h.snippet} {urlsplit(h.url).path}") for h in hits]
+    a, b = bm25(words(query), docs), bm25(role_words, docs) if role_words else [0] * len(hits)
+    ta, tb = max(a) or 1, max(b) or 1
+    names = words(" ".join(_names(query)))
+    named = {id(h): coverage(names, words(f"{h.title} {h.snippet[:300]} {h.url}")) for h in hits}
+    score = {id(h): x / ta + 0.7 * y / tb + 0.9 / (1 + h.rank / 3) + 0.8 * named[id(h)] - 0.4 * h.ad for h, x, y in zip(hits, a, b)}
+    return sorted(hits, key=lambda h: -score[id(h)])
+
+
+def _names(query: str) -> list[str]:
+    """Proper names in the question: capitalised words that are not just the start of a sentence."""
+    if case := CASE.search(query):
+        return [case[1], case[2]]
+    out = []
+    for m in re.finditer(r"[A-Z][\w'-]*", query):
+        before = query[: m.start()].rstrip()
+        first = not before or (before[-1] in ".?!" and not re.search(r"\b(?:vs?|Dr|Mr|Mrs|Ms|St|No)\.$", before))
+        if words(m.group()) and len(m.group()) > 1 and (not first or re.match(r"[^.?!]*?\s+(?:v\.?\s+)?[A-Z]", query[m.end():])):
+            out.append(m.group())
+    return out
+
+
+def _owns(name: str, query: str) -> bool:
+    """The site carries the very name being asked about: cloudflare.com for Cloudflare, not mobilekitchens.com for a mobile kitchen."""
+    labels = name.removesuffix(TEST_SITES).split(".")
+    parts = labels[-1].split("-") if name.endswith(TEST_SITES) else labels[-2:-1]
+    named = {w.lower() for w in _names(query)}
+    first = re.match(r"\W*(\w+)", query)
+    return any(len(p) > 3 and (p in named or (first and p == first[1].lower())) for p in parts)
+
+
+def _owner(url: str) -> str:
+    name = host(url)
+    return name if name.endswith(TEST_SITES) else ".".join(name.split(".")[-2:])
+
+
+def _copies(cards) -> dict[int, str]:
+    """Pages that share long runs of text. The earliest, or else the first found, counts as the original."""
+    grams = []
+    for c in cards:
+        w = re.findall(r"\w+", c["body"].lower())[:4000]
+        grams.append({tuple(w[i:i + 6]) for i in range(len(w) - 5)})
+    order = sorted(range(len(cards)), key=lambda i: (cards[i]["date"] or "9999", i))
+    lists = {i for i, c in enumerate(cards) if LISTICLE.search(c["title"])}
+    out = {}
+    for pos, i in enumerate(order):
+        for j in order[:pos]:
+            small = min(len(grams[i]), len(grams[j]))
+            if _owner(cards[i]["hit"].url) == _owner(cards[j]["hit"].url) and i not in lists:
+                continue  # one publisher repeating itself is not a fake second opinion
+            if small >= 20 and j not in out and len(grams[i] & grams[j]) / small > 0.3 and cards[i]["hit"].url != cards[j]["hit"].url:
+                out[i] = host(cards[j]["hit"].url)
+                break
+    return out
