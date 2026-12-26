@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+import time
 from datetime import date, timedelta
 from urllib.parse import quote
 
@@ -10,6 +11,7 @@ from .text import MONTHS, STOP, find_date, squash
 from .web import Hit
 
 INDEX = "https://endoflife.date"
+A_LITTLE = 3.0  # seconds that a better address still gets once a page has stated the date
 LTS = re.compile(r"\bLTS\b|\blong[- ]term[- ](?:support|release)", re.I)
 RELEASE = re.compile(r"\b(?:releases?|released|came out|launch(?:ed)?|general(?:ly)? availab\w+)\b", re.I)
 ENDS = re.compile(r"\bend[- ]of[- ](?:life|support|maintenance)\b|\bEOL\b|\bsupport(?:ed)? (?:ends?|until|till)\b|\b(?:stop|end)s? (?:being )?support(?:ed|ing)?\b", re.I)
@@ -140,7 +142,8 @@ class Releases:
             raise RuntimeError(f"HTTP {reply.status}")
         return json.loads(reply.text())["result"]
 
-    async def product(self, query: str) -> tuple[str, str] | None:
+    async def warm(self):
+        """The list of products, before the first question needs it."""
         async with self.lock:
             if not self.names:
                 for p in await self._json(""):
@@ -148,6 +151,9 @@ class Releases:
                         self.names.setdefault(name.lower(), (p["name"], p["label"]))
                 labels = {n: label for n, label in self.names.values()}
                 self.names |= {k: (n, labels[n]) for k, n in OTHER_NAMES.items() if n in labels}
+
+    async def product(self, query: str) -> tuple[str, str] | None:
+        await self.warm()
         found = []
         for name, who in self.names.items():
             if len(name) < 2 or name not in query.lower():
@@ -179,14 +185,27 @@ class Releases:
         return line[:2][::-1] if BEFORE.search(query) and not BOTH.search(BEFORE.sub(" ", query)) else line[:2]
 
     async def _notes(self, product: str, release: dict, policy: str = "") -> tuple[str, bool] | None:
-        """The publisher's page about this release that states its date, or failing that, one that at least exists."""
+        """The publisher's page about this release that states its date, or failing that, one that at least exists.
+        The best address comes first. Once a page states the date, better addresses get a little longer and the others are not waited for."""
         async def read(url):
             page = await self.load(url)
             return page if page.status == 200 and not page.blank and re.search(rf"(?<![\d.]){re.escape(release['name'])}(?!\d)", f"{page.title}\n{page.text}") else None
         urls = addresses(product, release)[:8] + ([policy] if policy else [])  # some publishers keep one table of all versions
-        pages = await asyncio.gather(*map(read, urls), return_exceptions=True)
-        good = [(u, says(f"{p.date or ''}\n{p.text}", release["releaseDate"])) for u, p in zip(urls, pages) if p and not isinstance(p, BaseException)]
-        return next((g for g in good if g[1]), good[0] if good else None)
+        tasks = [asyncio.ensure_future(read(u)) for u in urls]
+        waiting, states, until = set(tasks), {}, None
+        while waiting:
+            done, waiting = await asyncio.wait(waiting, timeout=until and max(0, until - time.monotonic()), return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                if not t.cancelled() and not t.exception() and (page := t.result()):
+                    states[tasks.index(t)] = says(f"{page.date or ''}\n{page.text}", release["releaseDate"])
+            if (best := min((i for i, s in states.items() if s), default=None)) is not None:
+                until = until or time.monotonic() + A_LITTLE
+                if not done or all(t.done() for t in tasks[:best]):
+                    break
+        for t in waiting:
+            t.cancel()
+        i = min((i for i, s in states.items() if s), default=min(states, default=None))
+        return None if i is None else (urls[i], states[i])
 
     async def _elsewhere(self, query: str) -> list[Hit]:
         """The release asked about of software that the index leaves out. Its number is enough to search for the maker's announcement."""
@@ -217,6 +236,22 @@ class Releases:
             return out or [Hit(r["link"] or f"https://www.wikidata.org/w/index.php?search={quote(name)}", f"{name} {r['name']}", "", r["releaseDate"], 0, then=f"{name} {r['name']} release announcement")]
         return [h for hits in await asyncio.gather(*map(told, self.choose(query, self.known[name.lower()]["releases"]))) for h in hits]
 
+    async def _about(self, name: str) -> dict:
+        """What the index knows of this product. The publisher's own list, where that is finer, is fetched at the same time."""
+        async def own() -> dict:
+            if name not in OWN_LIST:
+                return {}
+            try:
+                source = (await self.fetcher.get(OWN_LIST[name])).text()
+                rows = series_in(re.sub(r"<[^>]*>", " ", re.sub(r"</(?:tr|li|p)>|<br\b[^>]*>", "\n", source)))
+            except Exception:
+                return {}  # asked again with the next question
+            return {"own": True, "releases": rows} if rows else {}
+        if name not in self.known or name in OWN_LIST and not self.known[name].get("own"):
+            about, finer = await asyncio.gather(self._json(f"{name}/"), own())
+            self.known[name] = about | finer
+        return self.known[name]
+
     async def look_up(self, query: str) -> list[Hit]:
         ends = ENDS.search(query)
         if not (RELEASE.search(query) or LTS.search(query) or ends or NEWEST.search(query) and VERSION.search(query)) or ABOUT_MONEY.search(query):
@@ -226,12 +261,7 @@ class Releases:
             if not who:
                 return await self._elsewhere(query)
             name, label = who
-            if name not in self.known:
-                self.known[name] = await self._json(f"{name}/")
-            about = self.known[name]
-            if name in OWN_LIST and not about.get("own"):
-                own = series_in("\n".join(s.content for s in (await self.load(OWN_LIST[name])).slices))
-                about = self.known[name] = about | ({"own": True, "releases": own} if own else {})
+            about = await self._about(name)
             wanted = self.choose(query, about["releases"])
             if not wanted:
                 return []

@@ -83,7 +83,7 @@ class Fetcher:
         self.allow_local = os.environ.get("FLAME_ALLOW_LOCAL") == "1"
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(18, connect=9), follow_redirects=False,
-            limits=httpx.Limits(max_connections=60, max_keepalive_connections=30),
+            limits=httpx.Limits(max_connections=200, max_keepalive_connections=60),
             headers={"User-Agent": UA, "Accept-Language": "en;q=0.9,*;q=0.5",
                      "Accept": "text/html,application/xhtml+xml,application/pdf,application/json;q=0.9,*/*;q=0.8"})
         self.names = Names()

@@ -24,6 +24,7 @@ class Hit:
     who: str = ""  # the person a question describes without naming them
     sure: str = ""  # why this is the original source: it was looked up by name, not found by searching
     then: str = ""  # what to search for next, now that the name is known
+    place: int = 0  # which lookup found it. The first ones are the most certain
 
 
 def article_address(host: str, title: str) -> str:

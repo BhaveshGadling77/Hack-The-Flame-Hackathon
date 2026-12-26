@@ -67,6 +67,7 @@ OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|g
 # One call may take 20 seconds. Every page that was started is waited for until LAST_MOMENT, counted from the start of the
 # call. That leaves time to rank and answer. LINKS_BY is when links are followed even if a promising page is still loading.
 LINKS_BY, LAST_MOMENT = 8.0, 16.0
+LOOKUPS_BY = 8.0  # when the reading starts even if a lookup is still under way. Its results join in later.
 
 
 GATE = re.compile(r"[/.?&](?:log-?in|sign-?in|sso|auth|consent|captcha|challenge)\b", re.I)  # a page that stands in the way of the one asked for
@@ -89,13 +90,16 @@ class Finder:
         days = (freshness or {}).get("max_age_days")
         role_words, role_hint = _role(role)
         search_url = (source or {}).get("search_url")
+        late: list[asyncio.Task] = []  # lookups that are still under way when the reading starts
         if search_url:
             hits = await self._site(search_url, query, role, account)
         else:
-            hits = await self._web(query, role, role_hint, days)
+            hits = await self._web(query, role, role_hint, days, late)
         for u in reversed(re.findall(r"https?://[^\s\"'<>)\]]+", query)):  # an address in the question is a candidate
             hits.insert(0, Hit(u.rstrip(".,;")))
         hits = _dedupe(hits)
+        if not hits and late:  # nothing else to read, so wait for them
+            hits = _dedupe([h for found in await gather_quietly(*late, patience=start + LAST_MOMENT - 2 - time.monotonic()) for h in found or []])
         if not hits:
             if not search_url and self.web.last_error:  # an outage must not look like "nothing exists"
                 return {"error": {"code": "internal", "message": f"Web search is unavailable, so nothing was searched. {clip(self.web.last_error, 160)}"}}
@@ -106,7 +110,7 @@ class Finder:
         if so_far is not None:  # if the call runs out of time, this is still an answer
             so_far[:] = [{"url": h.url, "title": clip(scrub(h.title)[0] or "Untitled", 160), "date": h.date, "trust": 0.5,
                           "why": clip(h.sure or "Found by search, but there was no time to read it.", 300)} for h in order[:6]]
-        pages = await self._read(order[:24 if search_url else 16], hits, query, search_url, account, start, bool(days or role))
+        pages = await self._read(order[:24 if search_url else 16], hits, query, search_url, account, start, bool(days or role), late)
         results = self._rank(hits, pages, about, role, role_words, days, 10 if search_url else MOST)
         any_exact = any(r["exact"] for r in results[:1])
         if role_words:  # /inspect is not told the role, so remember whose answer each page is
@@ -165,7 +169,8 @@ class Finder:
             merged.append(Hit(f"{parts.scheme}://{parts.netloc}/", rank=9))
         return merged
 
-    async def _web(self, query, role, hint, days) -> list[Hit]:
+    async def _web(self, query, role, hint, days, late: list | None = None) -> list[Hit]:
+        """Everything that searching and looking up brings in time. Lookups that need longer go on, and are left in `late`."""
         asks, begun = [query], time.monotonic()
         if role:
             about, need = subject(query, _role(role)[0]), job(_role(role)[0])
@@ -200,9 +205,10 @@ class Finder:
 
         more: list[asyncio.Task] = []
 
-        async def begin(lookup):
+        async def begin(place, lookup):
             found = await lookup
             for h in found or []:
+                h.place = place
                 if h.sure:  # certain to be read, so start now instead of after the web search
                     self._prepare(h.url, full=False)
                 if h.then:  # the question never said this name, so its own search could not look for it
@@ -210,7 +216,7 @@ class Finder:
                         self.engine.who[query] = h.who
                     more.append(asyncio.create_task(self.web.search(h.then, days)))
             return found
-        originals = asyncio.create_task(gather_quietly(*map(begin, lookups), patience=9.5 if ties(query) else 8))
+        originals = [asyncio.create_task(begin(i, x)) for i, x in enumerate(lookups, 1)]
         tasks = [asyncio.create_task(self.web.search(q, days, main=q == query)) for q in asks]
         for patience in (5, 4.5):  # don't let one slow search use up the time needed to read pages
             await asyncio.wait(tasks, timeout=patience)
@@ -219,13 +225,23 @@ class Finder:
                 break
         for t in tasks:
             t.cancel()
-        looked_up = [x or [] for x in await originals]
+        await asyncio.wait(originals, timeout=max(0, begun + LOOKUPS_BY + 1.5 * bool(ties(query)) - time.monotonic()))
+        looked_up = [t.result() or [] for t in originals if t.done() and not t.cancelled() and not t.exception()]
         if more:
             await asyncio.wait(more, timeout=max(0.5, min(4.5, begun + 11 - time.monotonic())))
         named = [replace(h, rank=h.rank + 1) for t in more if t.done() and not t.exception() for h in t.result()[:8]]
-        hits = [h for hits in [*looked_up, named, *got] for h in hits]
-        for h in hits:
-            h.url = contents.in_english(readable(TRACKING.sub(r"\1", re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url)).rstrip("?&")), query)  # "https://anything@site.org/" is just site.org
+        hits = _tidy([h for hits in [*looked_up, named, *got] for h in hits], query)
+
+        async def joins(lookup) -> list[Hit]:
+            """A late lookup's results. If all it found is a name, then what a search for that name brings."""
+            known = len(more)
+            found = _tidy(list(await lookup or []), query)
+            after = await asyncio.gather(*more[known:], return_exceptions=True)
+            return found + _tidy([replace(h, rank=h.rank + 1) for x in after if isinstance(x, list) for h in x[:4]], query)
+        for t in originals:
+            if not t.done() and late is not None:
+                late.append(asyncio.create_task(joins(t)))
+                late[-1].add_done_callback(lambda t: t.cancelled() or t.exception())
         if role:
             hits = await self._from_index(hits, query, role) + hits
         if wanted := versions.asked(query):  # the manual of the version asked for, when the search only knew another one
@@ -246,8 +262,9 @@ class Finder:
         picks = contents.for_job(pages, job(role_words), set(words(role)) - VAGUE, set(words(hint)), names if whole_site else [])
         return [Hit(u, title, clip(more, 300), None, 1) for u, title, more in picks]
 
-    async def _read(self, first, hits, query, search_url, account, start, days_or_role=False) -> dict[str, Page]:
-        """Read all of these at once, and what they link to. A slow page is never given up on while the call still has time."""
+    async def _read(self, first, hits, query, search_url, account, start, days_or_role=False, late=()) -> dict[str, Page]:
+        """Read all of these at once, and what they link to. A slow page is never given up on while the call still has time.
+        Nor is a lookup in `late`: what it finds joins the hits, and is read as well."""
         pages: dict[str, Page] = {}
         reading: dict[asyncio.Task, Hit] = {}
 
@@ -259,11 +276,18 @@ class Finder:
         promising = {t for i, (t, h) in enumerate(reading.items()) if i < 6 or h.sure or official_copy(h.url) or OFFICIAL.search(host(h.url))}
         room, followed, fresh = 8 if search_url else 4, False, {}
         steps = 0 if search_url or days_or_role else 5  # pages of the subject's own site
-        while reading and (left := start + LAST_MOMENT - time.monotonic()) > 0:
+        looking = set(late)
+        while (reading or looking) and (left := start + LAST_MOMENT - time.monotonic()) > 0:
             pause = left if followed else max(0.01, min(left, start + LINKS_BY - time.monotonic()))
-            done, _ = await asyncio.wait(reading, timeout=pause, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait({*reading, *looking}, timeout=pause, return_when=asyncio.FIRST_COMPLETED)
             came = []
-            for t in done:
+            for t in done & looking:
+                looking.discard(t)
+                if found := [] if t.cancelled() or t.exception() else t.result():
+                    began = {h.url for h in reading.values()} | set(pages)
+                    hits[:] = _dedupe([*found, *hits])
+                    begin([h for h in hits if h.url not in began and any(h.url == f.url for f in found)])
+            for t in done & set(reading):
                 came.append(h := reading.pop(t))
                 if t.cancelled() or t.exception():
                     if not t.cancelled() and "No such host" in str(t.exception()):
@@ -290,7 +314,7 @@ class Finder:
                 begin(extra)
             elif time.monotonic() >= start + LINKS_BY:
                 followed = True
-        for t in reading:  # the download itself goes on, so opening the page later is quick
+        for t in {*reading, *looking}:  # a download itself goes on, so opening the page later is quick
             t.cancel()
         return pages
 
@@ -381,7 +405,7 @@ class Finder:
         found, life = next((h for h in hits if h.who), None), bool(BIRTH.search(query))
         who, thing = (found.who, words(found.title.split(" - ")[0])) if found else ("", [])
         own_sites = {_owner(h.url) for h in hits if h.title == OWN_SITE}
-        order_found = {id(h): n for n, h in enumerate(h for h in hits if h.sure)}
+        order_found = {id(h): n for n, h in enumerate(sorted((h for h in hits if h.sure), key=lambda h: h.place))}
         dates = sorted(c["date"] for c in cards if c["date"])
 
         for i, c in enumerate(cards):
@@ -608,12 +632,12 @@ def _path(card) -> str:
 
 
 def _address(card) -> str:
-    """Where the page is, which is what to cite. "aws.com/lambda/pricing" only forwards to it."""
+    """Where the page is, which is what to cite. "aws.com/lambda/pricing" only forwards to it, and so does the address without its last "/"."""
     page, url = card["page"], urldefrag(card["hit"].url)[0]
     if page and page.canonical:
         return urldefrag(page.canonical)[0]
     at = urldefrag(page.url)[0] if page and page.status == 200 and not page.locked else ""
-    return at if at.startswith("http") and at.rstrip("/") != url.rstrip("/") and not GATE.search(at) else url
+    return at if at.startswith("http") and not GATE.search(at) else url
 
 
 def _names_its_site(link: str, text: str) -> bool:
@@ -671,6 +695,13 @@ def _core(query: str, hint: str) -> str:
     return core if hint and not re.search(r"\bpric", hint) and words(core) else query
 
 
+def _tidy(hits: list[Hit], query: str) -> list[Hit]:
+    """The same pages under their plain addresses: "https://anything@site.org/" is just site.org."""
+    for h in hits:
+        h.url = contents.in_english(readable(TRACKING.sub(r"\1", re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url)).rstrip("?&")), query)
+    return hits
+
+
 def _dedupe(hits: list[Hit]) -> list[Hit]:
     best: dict[str, Hit] = {}
     for h in hits:
@@ -685,6 +716,7 @@ def _dedupe(hits: list[Hit]) -> list[Hit]:
         else:
             if h.sure and not best[key].sure:
                 best[key] = best.pop(key)  # looked-up pages keep the order they were looked up in
+                best[key].place = h.place
             if best[key].url.endswith(".md"):
                 best[key].url = h.url
             best[key].rank = min(best[key].rank, h.rank)

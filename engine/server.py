@@ -23,6 +23,15 @@ LIMITS = {"/find": 64 * 1024, "/inspect": 64 * 1024, "/open": 256 * 1024}
 BUDGET = {"/find": 19, "/inspect": 57, "/open": 57}  # large sources are allowed 60 seconds
 
 
+def allow_open_files(wanted=4096):
+    """A terminal often allows 256 open files, and every connection is one. Many downloads at once need more."""
+    with contextlib.suppress(ImportError, ValueError, OSError):  # Windows has no such limit
+        import resource
+        now, most = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if now != resource.RLIM_INFINITY and now < wanted:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted if most == resource.RLIM_INFINITY else min(wanted, most), most))
+
+
 def load_env():
     path = HERE / ".env"
     for line in path.read_text().splitlines() if path.exists() else []:
@@ -61,7 +70,7 @@ def make_app() -> Starlette:
         load_env()
         state["engine"] = Engine()
         state["finder"] = Finder(state["engine"])
-        for start in (state["engine"].fetcher.browser(), state["engine"].warm()):  # so the first request isn't slow
+        for start in (state["engine"].fetcher.browser(), state["engine"].warm(), state["finder"].releases.warm()):  # so the first request isn't slow
             asyncio.create_task(start).add_done_callback(lambda t: t.cancelled() or t.exception())
         yield
         await state["engine"].close()
@@ -129,6 +138,7 @@ def trace(path, body, answer, seconds):
 app = make_app()
 
 if __name__ == "__main__":
+    allow_open_files()
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, default=8787)
     uvicorn.run(app, host="127.0.0.1", port=p.parse_args().port, log_level="warning")
