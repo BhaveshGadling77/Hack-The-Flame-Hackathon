@@ -15,10 +15,12 @@ from .fetch import Blocked, Fetcher, Reply, host, netloc
 from .guard import scrub
 from .large import LargePdf
 from .page import RELATED, Page, Slice, best_passages, focused_rows, item_rows, get_slice, is_pdf, parse, rank_slices, thread_note
-from .text import clip, coverage, words
+from .reference import ENCYCLOPEDIA
+from .text import clip, coverage, find_date, words
 
 CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|unusual traffic|captcha", re.I)
-MAX_OUTLINE = 24
+MAX_OUTLINE = 24  # without a question: what is on the page
+NEXT_BEST = 2  # with one: this many slices after the answer. Everything an agent is sent costs it tokens, and the last entry leads to the rest.
 SAME_MOMENT = 1.5  # seconds
 # Official documents that never change once published. They are kept on disk, so a slow archive is only waited for once.
 PERMANENT = re.compile(r"^https://(?:www\.)?(?:sec\.gov/Archives/|govinfo\.gov/content/pkg/|static\.case\.law/|aclanthology\.org/[^?]+\.pdf$)")
@@ -51,6 +53,7 @@ class Engine:
         self.css: dict[str, str] = {}
         self.finishing: set[asyncio.Task] = set()
         self.given: dict[tuple, float] = {}  # when /inspect or /open last handed out this page
+        self.beside: set[tuple] = set()  # (url, query) of results listed after a page that has the very rows asked about
         self.asked: dict[tuple, list[str]] = {}  # (url, query) -> what the role that was given this result cares about
         # Reading a page is pure computation. In other processes it can't stall the requests that arrive meanwhile.
         self.workers = ProcessPoolExecutor(WORKERS, initializer=_follow_parent)
@@ -274,7 +277,7 @@ class Engine:
             page.warn("not_found", "The page says this address does not exist.")
         also = self.asked.get((page.url, query)) or self.asked.get((urldefrag(url.strip())[0], query)) or []
         ranked = [s for _, s in rank_slices(page, query, also)]
-        best = best_passages(page, query, also)
+        best = best_passages(page, query, also, 90 if (page.url, query) in self.beside else 0)
         chosen = ranked[:MAX_OUTLINE]
         outline = []
         for s in chosen:
@@ -282,16 +285,17 @@ class Engine:
                 outline.append(focus)
             outline.append(s)
         if best:  # after an exact table match, before everything else
-            outline.insert(1 if ".rows." in outline[0].id and not also else 0, best)
+            outline.insert(1 if ".rows." in outline[0].id and not also and not fact_box(page, outline[0]) else 0, best)
         if items := item_rows(page, query):
             outline = [items] + [s for s in outline if s.id != items.id]
+        if words(query) and outline:
+            outline = nearest(page, outline, 2 * NEXT_BEST if also else NEXT_BEST)
         if links := related_links(page, query):
             outline.append(links)
-        if len(ranked) > MAX_OUTLINE:
-            outline.append(rest_of(page, chosen))
-        warnings = list(page.warnings)
-        return {"outline": [{"slice_id": s.id, "kind": s.kind, "title": s.title, "tokens": s.tokens} for s in outline],
-                "warnings": warnings}
+        if len({s.id for s in ranked} - {s.id for s in outline}):
+            outline.append(rest_of(page, outline))
+        return {"outline": [{"slice_id": s.id, "kind": s.kind, "title": clip(s.title, 80 if words(query) else 110), "tokens": s.tokens} for s in outline],
+                "warnings": list(page.warnings)}
 
     async def open(self, url: str, slice_id: str, account=None) -> dict:
         page = await self.load(url, account, max_age=SAME_MOMENT if self._recheck(account, url, slice_id) else 180, full=True)
@@ -300,15 +304,31 @@ class Engine:
             if page.locked:
                 return {"error": {"code": "blocked", "message": "This page needs a login."}}
             return {"error": {"code": "not_found", "message": "No such slice. Inspect the page again for current ids."}}
-        content = s.content.encode()[:250_000].decode("utf-8", "ignore")
+        said = f"From: {page.title}\n" if find_date(page.title) and not find_date(s.content) else ""  # "Release 3.50.0 On 2025-05-29" is said nowhere else
+        content = (said + s.content).encode()[:250_000].decode("utf-8", "ignore")
         return {"slice_id": slice_id, "kind": s.kind, "content": content, "date": page.date, "warnings": page.warnings}
+
+
+def fact_box(page: Page, rows: Slice) -> bool:
+    """The box beside an encyclopedia article has a caption where a table has its column names. Rows of it out of context say little."""
+    origin = next((s for s in page.slices if s.id.split("-")[0] == rows.id.split(".rows.")[0]), None)
+    head = next((x for x in origin.content.split("\n") if " | " in x), "") if origin else ""
+    return len({c.strip() for c in head.split(" | ")}) < 2
+
+
+def nearest(page: Page, outline: list[Slice], more: int) -> list[Slice]:
+    """The slice that answers, then only what an agent would open next: the whole table its rows came from, and the next best parts."""
+    first, rest = outline[0], [s for s in outline[1:] if s.kind != "table" or ".rows." not in s.id]
+    if ".rows." in first.id:
+        origin = [s for s in page.slices if s.id.split("-")[0] in {x.split(".rows.")[0] for x in first.id.split("+")}]
+        return [first, *origin[:2]]
+    return [first, *rest[:more]]
 
 
 def rest_of(page: Page, shown: list[Slice]) -> Slice:
     """A long page has more slices than an outline should list, so the last entry leads to all of them."""
     lines = [f"{s.id} | {clip(s.title, 90)}" for s in page.slices]
-    n = len(lines) - len(shown)
-    return Slice("contents", "section", f"{n} more slices, which match these words less well: open for their ids and titles", "\n".join(lines[:1500]))
+    return Slice("contents", "section", f"All {len(lines)} slices: ids and titles", "\n".join(lines[:1500]))
 
 
 def related_links(page: Page, query: str) -> Slice | None:
@@ -318,8 +338,9 @@ def related_links(page: Page, query: str) -> Slice | None:
         if url == page.url or len(text) < 3:
             continue
         text, _ = scrub(text)
-        score = 2 * bool(RELATED.search(text)) + 2 * coverage(q, words(text)) + (url == page.successor) * 3
-        if RELATED.search(text) or url == page.successor:
+        shared = coverage(q, words(text)) if q else 1
+        score = 2 * bool(RELATED.search(text)) + 2 * shared + (url == page.successor) * 3
+        if RELATED.search(text) and (shared or not ENCYCLOPEDIA.search(host(page.url))) or url == page.successor:  # an encyclopedia links to thousands of things
             best[url] = max(best.get(url, (0, ""))[0], score), text
     if not best:
         return None

@@ -2,17 +2,17 @@
 import asyncio
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urldefrag, urlsplit
 
-from .cases import CASE, another_decision, archived, by_citation, cited_report, names_case, official_copy, readable, trusted, worth_reading_first
+from .cases import ABOUT_IT, CASE, another_decision, archived, by_citation, cited_report, is_ruling, names_case, official_copy, readable, trusted, worth_reading_first
 from .editions import BEFORE, Editions, by_year, gather_quietly, newer, newest_year, series, years_asked
 from .releases import Releases
 from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
 from .guard import is_attack, scrub
-from .people import look_up as person
-from .page import FITS, RELATED, Page, answering_table
+from .people import BIRTH, look_up as person
+from .page import FITS, RELATED, Page, answering_table, item_rows
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .text import address_date, age_days, bm25, clip, coverage, squash, words
 from .web import Hit, WebSearch, fill_search_url, read_results
@@ -59,6 +59,10 @@ OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|g
 LINKS_BY, LAST_MOMENT = 8.0, 16.0
 
 
+MOST = 5  # results. An agent reads the first few, and pays for all of them.
+CAREFUL = re.compile(r"no longer current|needs a login|aimed at AI agents|different decision|about another case|job advert|older|latest|nothing newer|could not be read|not checked|repeats text|not a source|affiliate|undated|Not opened|still loading", re.I)
+
+
 class Finder:
     def __init__(self, engine: Engine):
         self.engine = engine
@@ -91,7 +95,8 @@ class Finder:
             so_far[:] = [{"url": h.url, "title": clip(scrub(h.title)[0] or "Untitled", 160), "date": h.date, "trust": 0.5,
                           "why": clip(h.sure or "Found by search, but there was no time to read it.", 300)} for h in order[:6]]
         pages = await self._read(order[:24 if search_url else 16], hits, query, search_url, account, start)
-        results = self._rank(hits, pages, query, role, role_words, days)
+        results = self._rank(hits, pages, query, role, role_words, days, 10 if search_url else MOST)
+        any_exact = any(r["exact"] for r in results[:1])
         if role_words:  # /inspect is not told the role, so remember whose answer each page is
             for r in results[:3]:
                 self.engine.asked.setdefault((r["url"], query), role_words)
@@ -99,6 +104,9 @@ class Finder:
                 self.engine.asked[(results[0]["url"], query)] = role_words
             while len(self.engine.asked) > 2000:
                 del self.engine.asked[next(iter(self.engine.asked))]
+        if len(self.engine.beside) > 5000:
+            self.engine.beside.clear()
+        self.engine.beside |= {(r["url"], query) for r in results if not r.pop("exact") and any_exact}
         for r in results[:3]:  # these are opened next, so have them ready
             self._prepare(r["url"], account)
         return {"results": results}
@@ -168,7 +176,7 @@ class Finder:
                     self._prepare(h.url, full=False)
             return found
         originals = asyncio.create_task(gather_quietly(*map(begin, lookups), patience=8))
-        tasks = [asyncio.create_task(self.web.search(q, days)) for q in asks]
+        tasks = [asyncio.create_task(self.web.search(q, days, main=q == query)) for q in asks]
         for patience in (5, 4.5):  # don't let one slow search use up the time needed to read pages
             await asyncio.wait(tasks, timeout=patience)
             got = [t.result() for t in tasks if t.done() and not t.exception()]
@@ -244,7 +252,7 @@ class Finder:
 
     # -------------------------------------------------------- ranking
 
-    def _rank(self, hits, pages, query, role, role_words, days) -> list[dict]:
+    def _rank(self, hits, pages, query, role, role_words, days, most) -> list[dict]:
         q, whole = words(_core(query, _role(role)[1]) if role else query), words(query)
         cards = []
         for h in hits:
@@ -271,6 +279,7 @@ class Finder:
         copies = {i: j for i, j in _copies(cards, case).items() if official_copy(cards[i]["hit"].url) or not trusted(cards[i]["hit"].url)}
         copies = {i: j for i, j in copies.items() if not cards[i]["hit"].sure}
         originals = any(c["hit"].sure for c in cards)
+        who, life = next((h.who for h in hits if h.who), ""), bool(BIRTH.search(query))
         order_found = {id(h): n for n, h in enumerate(h for h in hits if h.sure)}
         dates = sorted(c["date"] for c in cards if c["date"])
 
@@ -278,23 +287,26 @@ class Finder:
             h, page, text = c["hit"], c["page"], f"{c['title']}\n{c['body']}"
             name, why = host(h.url), []
             listicle = bool(LISTICLE.search(c["title"])) or urlsplit(h.url).path.count("top-10") > 0
-            court = official_copy(h.url) and about_case(query, text)
+            court = official_copy(h.url) and about_case(query, text) and not ABOUT_IT.search(f"{h.url} {c['title']}")
             owner = (_owns(name, query) and not (VISITORS.search(h.url) and not name.endswith(TEST_SITES)) or court) and not listicle
             paid = h.ad or not (ENCYCLOPEDIA.search(name) or owner and not name.endswith(TEST_SITES)) and ((page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"])))
             tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) >= 10 and not (paid and listicle)
-            official = bool(OFFICIAL.search(name)) and not (case and name.endswith(".edu")) or owner  # a university's article on a case is not the case
+            itself = bool(case) and page is not None and is_ruling(h.url, c["title"], page.text, case) and not another_decision(query, c["title"], c["date"])
+            official = bool(OFFICIAL.search(name)) and not (case and (name.endswith(".edu") or ABOUT_IT.search(f"{h.url} {c['title']}"))) or owner  # a university's article on a case is not the case
             library = bool(case) and not official and trusted(h.url) and names_case(text[:1500], case)
             primary = not official and bool(PRIMARY.search(name.replace("-", " ")))  # where a rule itself is published, not talk about it
 
             general = not (role_words or case or h.sure)
             known = general and bool(ENCYCLOPEDIA.search(name))
-            chatter = general and bool(CHATTER.search(name) or COPIES_WIKIPEDIA.search(name))
+            chatter = general and bool(CHATTER.search(name) or COPIES_WIKIPEDIA.search(name) or "/wikipedia_" in h.url)
             trust = 0.5 + 0.25 * official + 0.15 * (primary or library or known) - 0.2 * chatter + 0.2 * tested + 0.05 * bool(c["date"]) - 0.25 * listicle - 0.25 * paid - 0.15 * (i in copies)
             if page is None:
                 trust -= 0.15
             shut = h.url in self.shut
             cov = coverage(q, c["doc"])
             about = coverage(names, words(f"{c['title']}\n{c['body'][:1500]}")) if names else 0
+            if known and page and len(article := words(re.split(r" - | \| ", c["title"])[0])) > 1 and f" {' '.join(article)} " in f" {' '.join(whole)} ":
+                about = 1  # the very name in the question is the article's name, whoever else the question also names
             score = 0.15 * coverage(q, words(c["title"])) + 0.3 * about + 0.25 * owner - 0.12 * (page is None) + 0.45 * rel[i] / top + 0.25 * cov + 0.35 * trust + 0.1 / (1 + h.rank / 3)
             if names:
                 score += 0.15 * coverage(names, words(c["title"]))
@@ -303,8 +315,8 @@ class Finder:
                 if trusted(h.url) and another_decision(query, c["title"], c["date"]):
                     score -= 0.6
                     why.append("a different decision in the same case")
-                elif trusted(h.url) and page and len(page.text) > 4000:
-                    score += 0.7  # the ruling itself, not a page discussing it
+                elif itself:
+                    score += 0.7 + 0.35 * bool(re.search(r"static\.case\.law/us/", h.url))  # the ruling itself, not a page discussing it. Harvard's copy is clean text, the others are scans
                     if cited_report(query, h.url):
                         score += 0.3
                         why.append("the court's own printed report, at the volume and page cited")
@@ -320,7 +332,11 @@ class Finder:
                 score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
             if known and page and (about == 1 or not names and cov >= 0.7):
                 score += 0.3
-            if general and page and (fit := answering_table(page, query)[0]) >= FITS:  # it has the very rows and columns asked about
+            if who and not h.sure:  # a question about the person's life wants biographies, one about the thing wants pages about the thing
+                on_person = words(who)[-1] in words(c["title"])
+                score += (0.5 if on_person else -0.5) if life else -0.5 * on_person
+            fit = answering_table(page, query)[0] if general and page and not who else 0
+            if fit >= FITS:  # it has the very rows and columns asked about
                 score += 0.5 + 0.3 * min(fit - FITS, 3)
                 why.append("has a table with the rows and columns asked about")
             score -= 0.35 * chatter + 0.3 * (originals and not official and not h.sure)
@@ -386,7 +402,7 @@ class Finder:
                     why.insert(0, f"an older edition: there is {clip(later[0], 60)}")
             elif age and age > 1500 and not (h.sure or case or years_asked(query)) and any(c2["date"] and age_days(c2["date"]) < 700 for c2 in cards):
                 score -= 0.08
-            c |= {"copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
+            c |= {"itself": itself, "fit": fit, "copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
 
         first_at = {}
         for i in sorted(range(len(cards)), key=lambda i: cards[i]["score"]):
@@ -395,8 +411,18 @@ class Finder:
             if (j := first_at.get(original)) is not None and j != i and j not in copies:
                 cards[i]["score"] = min(cards[i]["score"], cards[j]["score"] - 0.01)
         cards.sort(key=lambda c: -c["score"])
+        at = [i for i, c in enumerate(cards) if c["hit"].sure and c["page"]]  # looked up in a set order: the release asked for, then its neighbour
+        for i, c in zip(at, sorted((cards[i] for i in at), key=lambda c: order_found[id(c["hit"])])):
+            cards[i] = c
+        settled = [c for c in cards if c["hit"].sure and c["page"] and not c["hit"].who and (not c["page"].filing or item_rows(c["page"], query))]
+        if len(settled) > 1:  # the publisher's own pages for exactly this. Anything else is one more thing to read and to doubt.
+            cards = settled
+        elif settled and settled[0]["page"].filing:  # an annual report can keep its statements in an exhibit: the page that has the lines comes first
+            cards = settled + [c for c in cards if c is not settled[0]]
         if case and any(trusted(c["hit"].url) and c["page"] and names_case(c["title"], case) for c in cards):
             cards = [c for c in cards if not c["copy"]]  # one ruling, many reposts: keep the ones people can cite
+        if sum(c["itself"] for c in cards) > 1:  # copies of the decision to check one against the other: talk about it adds nothing
+            cards, most = [c for c in cards if c["itself"]], 3
         if WANTS_TEST.search(query) and any(c["tested"] for c in cards[:1]):
             # Someone really tested this, which is what was asked for. Paid lists and copies of them don't meet the request.
             cards = [c for c in cards if c["tested"] or not c["spam"]]
@@ -413,6 +439,7 @@ class Finder:
             same = {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/|$)", "", parts.path).rstrip("/"), "" if len(c["body"]) > 300 and c["page"] else parts.query, c["body"][:1500])}
             same |= {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/)", "", parts.path).rstrip("/"), parts.query)}
             same |= {(_owner(c["hit"].url), c["title"], c["body"][:1500])} if len(c["body"]) > 1500 else set()
+            same |= {urldefrag(c["hit"].url)[0]} if len(c["body"]) > 1500 else set()
             same |= {c["page"].canonical} if c["page"] and c["page"].canonical else set()  # "2004 Athens Olympics" leads to the article "2004 Summer Olympics"
             if not same & seen:
                 kept.append(c)
@@ -421,12 +448,25 @@ class Finder:
         cards = cards[:5] + [c for c in cards[5:] if coverage(q, c["doc"]) >= 0.35]  # padding costs the agent tokens
         if days and any(c["date"] and age_days(c["date"]) <= days for c in cards):
             cards = [c for c in cards if not c["date"] or age_days(c["date"]) <= days]
+        if cards and cards[0]["fit"] >= FITS:  # the rows asked about are found, so only pages that have them too add anything
+            cards, most = [c for c in cards if c["fit"] >= FITS] + [c for c in cards if c["fit"] < FITS], 3
         out = []
-        for c in cards[:10]:
+        for c in cards[:most]:
             title = scrub(c["title"])[0]
-            out.append({"url": (c["page"] and c["page"].canonical) or c["hit"].url, "title": clip("Untitled" if not title or is_attack(title) else title, 160), "date": c["date"],
-                        "trust": round(c["trust"], 2), "why": clip("; ".join(c["why"]) + ".", 300)})
+            out.append({"url": (c["page"] and c["page"].canonical) or c["hit"].url, "title": clip("Untitled" if not title or is_attack(title) else title, 100), "date": c["date"],
+                        "trust": round(c["trust"], 2), "why": _brief(c["why"]), "exact": c["fit"] >= FITS})
         return out
+
+
+def _brief(why: list[str]) -> str:
+    """The reasons that matter: anything to be careful about, then what makes it a good source. How many words match only if there is nothing better to say."""
+    said = [w for w in why if not w.startswith("Covers")] or why
+    said.sort(key=lambda w: not CAREFUL.search(w))
+    keep = said[:1]
+    for w in said[1:]:
+        if CAREFUL.search(w) or len("; ".join([*keep, w])) <= 130:
+            keep.append(w)
+    return clip("; ".join(keep) + ".", 300)
 
 
 def quotes_the_question(query: str, url: str, text: str) -> bool:
