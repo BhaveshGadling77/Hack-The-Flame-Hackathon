@@ -4,6 +4,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
+from .cases import CASE, archived, by_citation, names_case, official_copy, readable, trusted, worth_reading_first
 from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
 from .guard import is_attack, scrub
@@ -34,8 +35,6 @@ LISTICLE = re.compile(r"\b(?:top|best)\s+\d+\b|\b\d+\s+(?:best|top)\b|\bultimate
 AFFILIATE = re.compile(r"affiliate|earn(?:s)? (?:a |us )?(?:small )?commission|sponsored (?:post|content|by)|paid partnership|we may (?:earn|receive|be compensated)", re.I)
 FIRSTHAND = re.compile(
     r"\b(?:we|i)(?:'ve| have)? (?:ran|run|measured|tested|benchmarked|timed|compared|recorded|deployed|used)\b|\b(?:our|my) (?:tests?|benchmarks?|measurements?|results?|setup|methodology)\b|\braw (?:data|results)\b|\btest (?:setup|rig)\b", re.I)
-COURT = re.compile(r"(?:^|\.)(?:\w*uscourts|supremecourt|courts?|judiciary|judicial)\.|\.(?:courts?|judiciary)\.", re.I)  # a court's own site
-CASE = re.compile(r"\b([A-Z][\w'-]+) vs?\.? ([A-Z][\w'-]+)")
 OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|gob)\.[a-z]{2}$")
 
 
@@ -131,7 +130,10 @@ class Finder:
                 break
         for t in tasks:
             t.cancel()
-        return [h for hits in got for h in hits]
+        hits = [h for hits in got for h in hits]
+        for h in hits:
+            h.url = readable(h.url)
+        return by_citation(query) + hits
 
     async def _read(self, hits, account, deadline, case=None) -> dict[str, Page]:
         async def one(h, render):
@@ -143,7 +145,7 @@ class Finder:
         done, late = set(), set(tasks)
         best, grace = set(tasks[:6]), None
         # The court's own copy of the case asked about is the answer itself, so it is worth waiting for.
-        own = {t for h, t in zip(hits[:6], tasks) if case and COURT.search(host(h.url)) and case[1].lower() in f"{h.title} {h.snippet}".lower()}
+        own = {t for h, t in zip(hits[:6], tasks) if case and worth_reading_first(h.url) and case[1].lower() in f"{h.title} {h.snippet}".lower()}
         while late and (left := deadline - time.monotonic()) > 0:
             # Once most pages are in, give the stragglers a moment, not the whole time limit.
             # The most promising pages get a longer moment: losing one of those can cost the answer.
@@ -172,7 +174,7 @@ class Finder:
 
     def _follow(self, pages: dict[str, Page], hits, query, search_url) -> list[Hit]:
         """One hop: newer versions, amendments, notices and original sources that search did not return."""
-        q, known, out = words(query), {h.url.rstrip("/") for h in hits}, {}
+        q, known, out, case = words(query), {h.url.rstrip("/") for h in hits}, {}, CASE.search(query)
         for url, page in pages.items():
             for link, text in page.links:
                 if link.rstrip("/") in known or link in out or link == page.url:
@@ -181,6 +183,7 @@ class Finder:
                 if not same or re.search(r"\.(?:png|jpe?g|gif|css|js|zip|svg)$|/(?:login|logout|signup|search|cart)\b", link):
                     continue
                 score = 1.5 * coverage(q, words(text)) + bool(RELATED.search(text)) + 3 * (link == page.successor)
+                score += 3 * (trusted(url) and names_case(text, case))  # a law library's summary, linking to the full ruling
                 if score >= (0.5 if search_url else 1.8):
                     out[link] = (score, Hit(link, text, rank=6))
         return [h for _, h in sorted(out.values(), key=lambda p: -p[0])[: 8 if search_url else 4]]
@@ -207,7 +210,7 @@ class Finder:
         top, role_top = max(rel) or 1, max(for_role) or 1
         names = words(" ".join(_names(query)))
         case = CASE.search(query)
-        copies = _copies(cards, case)
+        copies = {i: j for i, j in _copies(cards, case).items() if official_copy(cards[i]["hit"].url) or not trusted(cards[i]["hit"].url)}
         dates = sorted(c["date"] for c in cards if c["date"])
 
         for i, c in enumerate(cards):
@@ -216,12 +219,13 @@ class Finder:
             listicle = bool(LISTICLE.search(c["title"])) or urlsplit(h.url).path.count("top-10") > 0
             paid = h.ad or (page is not None and page.ads >= 2) or bool(AFFILIATE.search(c["body"]))
             tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) >= 10 and not (paid and listicle)
-            court = bool(COURT.search(name)) and about_case(query, text)
+            court = official_copy(h.url) and about_case(query, text)
             owner = (_owns(name, query) or court) and not listicle
             official = bool(OFFICIAL.search(name)) or owner
+            library = bool(case) and not official and trusted(h.url) and names_case(text[:1500], case)
             primary = not official and bool(PRIMARY.search(name.replace("-", " ")))  # where a rule itself is published, not talk about it
 
-            trust = 0.5 + 0.25 * official + 0.15 * primary + 0.2 * tested + 0.05 * bool(c["date"]) - 0.25 * listicle - 0.25 * paid - 0.15 * (i in copies)
+            trust = 0.5 + 0.25 * official + 0.15 * (primary or library) + 0.2 * tested + 0.05 * bool(c["date"]) - 0.25 * listicle - 0.25 * paid - 0.15 * (i in copies)
             if page is None:
                 trust -= 0.15
             shut = h.url in self.shut
@@ -230,7 +234,7 @@ class Finder:
             score = 0.15 * coverage(q, words(c["title"])) + 0.3 * about + 0.25 * owner - 0.12 * (page is None) + 0.45 * rel[i] / top + 0.25 * cov + 0.35 * trust + 0.1 / (1 + h.rank / 3)
             if names:
                 score += 0.15 * coverage(names, words(c["title"]))
-            if case and all(n.lower() in c["title"].lower() for n in case.groups()):
+            if names_case(c["title"], case):
                 score += 0.3
             elif case and (titled := CASE.search(c["title"])):
                 score -= 0.35
@@ -248,6 +252,8 @@ class Finder:
                 why.append(f"fits the role: {clip(role, 60)}")
             if official:
                 why.append("official source")
+            elif library:
+                why.append("full ruling in an established law library" if page and len(page.text) > 5000 else "established law library")
             elif primary:
                 why.append("appears to publish the rule itself")
             if tested:
@@ -277,7 +283,7 @@ class Finder:
                     why.append(f"older than the {days} days asked for")
             elif c["date"] and len(dates) > 1 and dates[0] != dates[-1]:
                 score += 0.06 * dates.index(c["date"]) / (len(dates) - 1)
-            c |= {"tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
+            c |= {"copy": i in copies, "tested": tested, "spam": listicle or bool(paid), "score": score, "trust": min(0.98, max(0.05, trust)), "why": why}
 
         first_at = {}
         for i in sorted(range(len(cards)), key=lambda i: cards[i]["score"]):
@@ -286,6 +292,8 @@ class Finder:
             if (j := first_at.get(original)) is not None and j != i and j not in copies:
                 cards[i]["score"] = min(cards[i]["score"], cards[j]["score"] - 0.01)
         cards.sort(key=lambda c: -c["score"])
+        if case and any(trusted(c["hit"].url) and c["page"] and names_case(c["title"], case) for c in cards):
+            cards = [c for c in cards if not c["copy"]]  # one ruling, many reposts: keep the ones people can cite
         if WANTS_TEST.search(query) and any(c["tested"] for c in cards[:1]):
             # Someone really tested this, which is what was asked for. Paid lists and copies of them don't meet the request.
             cards = [c for c in cards if c["tested"] or not c["spam"]]
@@ -342,7 +350,7 @@ def _prerank(hits, query, role_words) -> list[Hit]:
     names = words(" ".join(_names(query)))
     named = {id(h): coverage(names, words(f"{h.title} {h.snippet[:300]} {h.url}")) for h in hits}
     case = bool(CASE.search(query))
-    score = {id(h): 1.5 * (case and bool(COURT.search(host(h.url)))) + x / ta + 0.7 * y / tb + 0.9 / (1 + h.rank / 3) + 0.8 * named[id(h)] - 0.4 * h.ad for h, x, y in zip(hits, a, b)}
+    score = {id(h): 1.5 * (case and worth_reading_first(h.url)) * named[id(h)] + x / ta + 0.7 * y / tb + 0.9 / (1 + h.rank / 3) + 0.8 * named[id(h)] - 0.4 * h.ad for h, x, y in zip(hits, a, b)}
     return sorted(hits, key=lambda h: -score[id(h)])
 
 
@@ -381,17 +389,18 @@ def _copies(cards, case=None) -> dict[int, str]:
         grams.append({tuple(w[i:i + 6]) for i in range(len(w) - 5)})
     # A court's own copy of the case asked about is the original, whatever date a copy shows.
     # Otherwise the earliest is, and on the same day whoever publishes officially.
-    own = [bool(case and COURT.search(host(c["hit"].url)) and all(n.lower() in c["title"].lower() for n in case.groups())) for c in cards]
-    order = sorted(range(len(cards)), key=lambda i: (not own[i], cards[i]["date"] or "9999", not OFFICIAL.search(host(cards[i]["hit"].url)), i))
+    own = [official_copy(c["hit"].url) and names_case(c["title"], case) for c in cards]
+    order = sorted(range(len(cards)), key=lambda i: (not own[i], own[i] and not archived(cards[i]["hit"].url), cards[i]["date"] or "9999", not OFFICIAL.search(host(cards[i]["hit"].url)), i))
     picks = [_picks(c["body"]) for c in cards]
     lists = {i for i, c in enumerate(cards) if LISTICLE.search(c["title"])}
     out = {}
     for pos, i in enumerate(order):
         for j in order[:pos]:
             small = min(len(grams[i]), len(grams[j]))
-            if _owner(cards[i]["hit"].url) == _owner(cards[j]["hit"].url) and i not in lists:
+            twice = own[i] and own[j]  # one ruling filed under two case numbers
+            if _owner(cards[i]["hit"].url) == _owner(cards[j]["hit"].url) and i not in lists and not twice:
                 continue  # one publisher repeating itself is not a fake second opinion
-            alike = 0.12 if i in lists and j in lists else 0.3  # the same picks in the same order is copying, even if reworded
+            alike = 0.8 if twice else 0.12 if i in lists and j in lists else 0.3  # the same picks in the same order is copying, even if reworded
             same_list = min(len(picks[i]), len(picks[j])) >= 4 and picks[i][:4] == picks[j][:4]
             if j not in out and (same_list or small >= 20 and len(grams[i] & grams[j]) / small > alike) and cards[i]["hit"].url != cards[j]["hit"].url:
                 out[i] = host(cards[j]["hit"].url)
