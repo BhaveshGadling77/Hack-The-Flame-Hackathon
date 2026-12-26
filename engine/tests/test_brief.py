@@ -66,7 +66,7 @@ def test_a_courts_teaching_page_is_not_its_ruling():
 
 
 def test_the_year_of_what_is_asked():
-    assert _events("Statue of Liberty dedication year history") == ("dedica",) and _events("Harvard University year founded") == ("found",)
+    assert _events("Statue of Liberty dedication year history") == ("dedic",) and _events("Harvard University year founded") == ("found",)
     assert not ties("Harvard University year founded history") and ties("founder of Harvard University")
     assert DATELINE.search("Dmitri Shuralyov, on behalf of the Go team\n13 August 2024") and not DATELINE.search("On August 13, 2024 we shipped it.")
 

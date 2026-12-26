@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import re
+import signal
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -28,6 +30,7 @@ FILL_BY = 15  # seconds a page may take altogether when a browser has to put its
 # Official documents that never change once published. They are kept on disk, so a slow archive is only waited for once.
 PERMANENT = re.compile(r"^https://(?:www\.)?(?:sec\.gov/Archives/|govinfo\.gov/content/pkg/|static\.case\.law/|aclanthology\.org/[^?]+\.pdf$)")
 SHELF = Path(__file__).parent.parent / "logs" / "documents"
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 10_000))  # a page can be nested thousands of levels deep
 WORKERS = max(2, min(6, (os.cpu_count() or 4) // 2))
 PASSING = re.compile(r"\b\d+ (?:seconds?|minutes?|hours?|days?) ago\b|\b(?:just now|visitors? online|page views?|generated (?:at|in|on)|server time)\b", re.I)  # different on every visit
 SIGNED = re.compile(r"\b(?:signed|logged) in\b|\b(?:sign|log) ?(?:in|out)\b", re.I)
@@ -42,6 +45,18 @@ def _follow_parent():
             time.sleep(1)
         os._exit(0)
     threading.Thread(target=watch, daemon=True).start()
+
+
+def read_in_time(reply, css="", quick=False, limit: float = 60) -> Page:
+    """Read a page in a helper process. No page may keep one busy for good, however oddly it is written."""
+    def stop(*_):
+        raise TimeoutError("This page takes too long to read.")
+    signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, limit)
+    try:
+        return parse(reply, css, quick)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 class Engine:
@@ -59,6 +74,7 @@ class Engine:
         self.beside: set[tuple] = set()  # (url, query) of results listed after a page that has the very rows asked about
         self.leading: set[tuple] = set()  # (url, query) of first results for a role. The others are second choices, so they are kept short
         self.who: dict[str, str] = {}  # question -> the person it describes, once found
+        self.dated: dict[str, tuple] = {}  # question -> the releases it is about, as (version, day), once found
         self.asked: dict[tuple, list[str]] = {}  # (url, query) -> what the role that was given this result cares about
         # Reading a page is pure computation. In other processes it can't stall the requests that arrive meanwhile.
         self.workers = ProcessPoolExecutor(WORKERS, initializer=_follow_parent)
@@ -74,7 +90,7 @@ class Engine:
 
     async def _parse(self, reply, css="", quick=False) -> Page:
         if is_pdf(reply) or len(reply.body) > 15_000:
-            return await asyncio.get_running_loop().run_in_executor(self.workers, parse, reply, css, quick)
+            return await asyncio.get_running_loop().run_in_executor(self.workers, read_in_time, reply, css, quick)
         return await asyncio.to_thread(parse, reply, css)
 
     def _recheck(self, account, url: str, part: str) -> bool:
@@ -314,7 +330,7 @@ class Engine:
         asked, query = query, subject(query, also)
         ranked = [s for _, s in rank_slices(page, query, also)]
         second = also and not {(page.url, asked), (urldefrag(url.strip())[0], asked)} & self.leading
-        best = best_passages(page, query, also, 90 if beside else 400 if second else 0, who)
+        best = best_passages(page, query, also, 90 if beside else 400 if second else 0, who, self.dated.get(asked, ()))
         chosen = ranked[:MAX_OUTLINE]
         outline = []
         for s in chosen:
@@ -323,7 +339,7 @@ class Engine:
             outline.append(s)
         if best:  # after an exact table match, before everything else
             outline = [s for s in outline if s.id != best.id] or [best]
-            outline.insert(1 if ".rows." in outline[0].id and not also and not fact_box(page, outline[0]) else 0, best)
+            outline.insert(1 if ".rows." in outline[0].id and not also and not fact_box(page, outline[0]) and not self.dated.get(asked) else 0, best)
             outline = list({s.id: s for s in outline}.values())
         if items := item_rows(page, query):
             outline = [items] + [s for s in outline if s.id != items.id]
