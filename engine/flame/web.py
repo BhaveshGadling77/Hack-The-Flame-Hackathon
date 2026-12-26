@@ -1,0 +1,177 @@
+"""Where candidate links come from: a site's own search, or a web search provider."""
+import asyncio
+import json
+import os
+import re
+from dataclasses import dataclass
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
+
+from bs4 import BeautifulSoup
+
+from .fetch import netloc
+from .text import past_date, squash
+
+
+@dataclass
+class Hit:
+    url: str
+    title: str = ""
+    snippet: str = ""
+    date: str | None = None
+    rank: int = 0
+    ad: bool = False
+
+
+def fill_search_url(template: str, query: str, role: str | None) -> list[str]:
+    q = quote(query, safe="")
+    if re.search(r"\{[^}]*\}|%s", template):
+        def sub(m):
+            return quote(role or "", safe="") if "role" in m.group().lower() else q
+        return [re.sub(r"\{[^}]*\}|%s", sub, template)]
+    parts = urlsplit(template)
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    names = [k for k, _ in pairs]
+    slot = next((k for k, v in pairs if not v), None) or next((k for k in names if k in ("q", "query", "search", "s", "term", "text")), None)
+    if slot:
+        return [urlunsplit(parts._replace(query=urlencode([(k, query if k == slot else v) for k, v in pairs])))]
+    return [urlunsplit(parts._replace(query=urlencode([*pairs, (name, query)]))) for name in ("q", "query")]
+
+
+def read_results(reply) -> list[Hit]:
+    """Results from a search page of unknown shape: JSON or HTML."""
+    text = reply.text()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    hits: list[Hit] = []
+    if data is not None:
+        def visit(node):
+            if isinstance(node, dict):
+                low = {k.lower(): v for k, v in node.items()}
+                url = next((low[k] for k in ("url", "link", "href", "permalink", "path") if isinstance(low.get(k), str)), None)
+                if url:
+                    pick = lambda *ks: next((squash(BeautifulSoup(str(low[k]), "lxml").get_text(" ")) for k in ks if low.get(k)), "")
+                    hits.append(Hit(urljoin(reply.url, url), pick("title", "name", "heading"),
+                                    pick("snippet", "description", "summary", "excerpt", "text", "content")[:600],
+                                    past_date(pick("date", "updated", "modified", "published", "page_age")), len(hits),
+                                    bool(low.get("sponsored") or low.get("ad"))))
+                for v in node.values():
+                    visit(v)
+            elif isinstance(node, list):
+                for v in node:
+                    visit(v)
+        visit(data)
+    else:
+        soup = BeautifulSoup(text, "lxml")
+        for junk in soup.select("nav, footer, script, style"):
+            junk.decompose()
+        seen = set()
+        for a in soup.select("a[href]"):
+            href = urljoin(reply.url, a["href"]).split("#")[0]
+            title = squash(a.get_text(" "))
+            if not href.startswith("http") or not title or href in seen or urlsplit(href).path == urlsplit(reply.url).path and netloc(href) == netloc(reply.url):
+                continue
+            if urlsplit(href).path in ("", "/") and netloc(href) == netloc(reply.url):
+                continue
+            seen.add(href)
+            box = a.find_parent(["li", "article", "tr", "dd"]) or a.find_parent("div") or a
+            around = squash(box.get_text(" ")) if len(box.select("a[href]")) <= 4 else title
+            label = " ".join([*box.get("class", []), *(a.get("rel") or [])]) + " " + around[:40]
+            hits.append(Hit(href, title, around[:600], past_date(around), len(hits),
+                            bool(re.search(r"\b(?:sponsored|promoted|ad|advert\w*)\b", label, re.I))))
+    return hits
+
+
+class WebSearch:
+    """Asks every provider that has a key, at the same time, and merges the lists. Keyless search is the fallback."""
+
+    def __init__(self, fetcher):
+        self.http = fetcher.http
+        self.memo: dict[tuple, list[Hit]] = {}
+        self.last_error = ""
+        self.free_turn = asyncio.Lock()
+
+    @property
+    def providers(self):
+        env = os.environ
+        table = [("YDC_API_KEY", self._you), ("BRAVE_API_KEY", self._brave), ("TAVILY_API_KEY", self._tavily),
+                 ("EXA_API_KEY", self._exa), ("SERPER_API_KEY", self._serper)]
+        return [(f, env[k]) for k, f in table if env.get(k)]
+
+    async def search(self, query: str, days: int | None = None) -> list[Hit]:
+        self.last_error = ""
+        key = (query, days)
+        if key in self.memo:
+            return self.memo[key]
+
+        async def ask(fn, secret, patience) -> list[Hit]:
+            try:
+                raw = await asyncio.wait_for(fn(query[:380], days, secret), patience)
+            except Exception as e:
+                self.last_error = f"{fn.__name__.strip('_')}: {type(e).__name__}"  # no detail: it could contain a key
+                return []
+            return [Hit(u.split("#")[0], squash(t or ""), squash(s or "")[:600], past_date(d), i)
+                    for i, (u, t, s, d) in enumerate(raw) if str(u).startswith("http")]
+
+        lists = await asyncio.gather(*(ask(f, k, 4.5) for f, k in self.providers))
+        hits = [h for found in lists for h in found] or await ask(self._you_free, "", 6)
+        if hits:
+            self.memo[key] = hits
+        return hits
+
+    async def _json(self, method, url, **kw):
+        r = await self.http.request(method, url, follow_redirects=True, timeout=7, **kw)
+        r.raise_for_status()
+        return r.json()
+
+    @staticmethod
+    def _you_rows(d):
+        res = d.get("results") or {}
+        return [(r.get("url"), r.get("title"), " ".join([r.get("description") or "", *(r.get("snippets") or [])]), r.get("page_age"))
+                for r in [*(res.get("web") or []), *(res.get("news") or [])[:3]]]
+
+    async def _you(self, q, days, key):
+        body = {"query": q, "count": 12} | ({"freshness": _bucket(days)} if days else {})
+        return self._you_rows(await self._json("POST", "https://ydc-index.io/v1/search", json=body, headers={"X-API-Key": key}))
+
+    async def _you_free(self, q, days, _):
+        args = {"query": q, "count": 12} | ({"freshness": _bucket(days)} if days else {})
+        for wait in (1.2, 2.5, 0):  # the keyless tier refuses bursts, so go one at a time and back off
+            async with self.free_turn:
+                r = await self.http.post("https://api.you.com/mcp/free", timeout=7, headers={"Accept": "application/json, text/event-stream"},
+                                         json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "you-search", "arguments": args}})
+            text = r.text
+            if text.startswith(("event:", "data:")):
+                text = next(x[5:] for x in text.split("\n") if x.startswith("data:"))
+            res = json.loads(text).get("result") or {}
+            if not res.get("isError"):
+                break
+            if not wait or "rate" not in res["content"][0]["text"].lower():
+                raise RuntimeError(res["content"][0]["text"])
+            await asyncio.sleep(wait)
+        return self._you_rows(res.get("structuredContent") or json.loads(res["content"][0]["text"]))
+
+    async def _brave(self, q, days, key):
+        params = {"q": q, "count": 12} | ({"freshness": {"day": "pd", "week": "pw", "month": "pm", "year": "py"}[_bucket(days)]} if days else {})
+        d = await self._json("GET", "https://api.search.brave.com/res/v1/web/search", params=params, headers={"X-Subscription-Token": key})
+        return [(r["url"], r.get("title"), " ".join([r.get("description") or "", *(r.get("extra_snippets") or [])]), r.get("page_age"))
+                for r in (d.get("web") or {}).get("results", [])]
+
+    async def _tavily(self, q, days, key):
+        body = {"query": q, "max_results": 12} | ({"time_range": _bucket(days)} if days else {})
+        d = await self._json("POST", "https://api.tavily.com/search", json=body, headers={"Authorization": f"Bearer {key}"})
+        return [(r["url"], r.get("title"), r.get("content"), r.get("published_date")) for r in d.get("results", [])]
+
+    async def _exa(self, q, days, key):
+        d = await self._json("POST", "https://api.exa.ai/search", headers={"x-api-key": key},
+                             json={"query": q, "numResults": 12, "contents": {"highlights": True}})
+        return [(r["url"], r.get("title"), " ".join(r.get("highlights") or []), r.get("publishedDate")) for r in d.get("results", [])]
+
+    async def _serper(self, q, days, key):
+        d = await self._json("POST", "https://google.serper.dev/search", headers={"X-API-KEY": key}, json={"q": q, "num": 12})
+        return [(r["link"], r.get("title"), r.get("snippet"), r.get("date")) for r in d.get("organic", [])]
+
+
+def _bucket(days: int) -> str:
+    return "day" if days <= 1 else "week" if days <= 7 else "month" if days <= 31 else "year"
