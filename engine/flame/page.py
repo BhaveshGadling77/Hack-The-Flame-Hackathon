@@ -413,7 +413,9 @@ def _page_date(soup, url: str = "") -> tuple[str | None, str]:
                   if not by_visitors(" ".join(_attrs(p) for p in t.parents if isinstance(p, Tag)))), None)
     latest = got.get("shownUpdate") or got.get("dateModified") or got.get("datePublished") or shown or first
     out = address_date(url) or got.get("datePublished") or got.get("shownFirst") or (first if latest == first else None)
-    return latest or address_date(url), f"published {out}" if out else f"last updated {latest}" if latest else ""
+    changed = got.get("shownUpdate") or got.get("dateModified")
+    said = [f"published {out}"] * bool(out) + [f"last updated {changed or latest}"] * bool(changed and (not out or changed[:7] > out[:7]) or latest and not out)
+    return latest or address_date(url), ", ".join(said)
 
 
 def _sections(blocks: list[Block], page: Page) -> list[tuple[str, bool, list[Block]]]:
