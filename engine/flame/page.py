@@ -596,10 +596,10 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     if (has_password and size < 900) or (lock and size < 700) or reply.status == 401 or (
             re.search(r"/(?:log-?in|sign-?in|auth)\b", urlsplit(reply.url).path) and size < 900):
         page.locked = True
-        page.warn("login_required", "This page needs a login. What came back is the sign-in screen, not the content.")
-        page.slices = page.slices or [Slice("s1-sign-in", "section", clip(page.title or "Sign-in screen", 110), squash(body.get_text(" "))[:300])]
-        for s in page.slices:  # "0 replies" on a sign-in screen must not read as a fact
-            s.content = f"[Sign-in screen. The real content is hidden, so counts and text here prove nothing.]\n{s.content}"
+        page.warn("login_required", "Blocked: this page needs a login, so its content was not read. That does not mean the page is empty. Ask the person to sign in, or send their account.")
+        real = [x for x in visible.split("\n") if not LOCKED.search(x) and not find_date(x) and squash(x) not in page.title]
+        if len(words(" ".join(real))) < 40:  # only a sign-in screen: "0 replies shown" on it must not be passed on as a fact
+            page.slices = []
     elif lock and any(len(b.text) < 260 and LOCKED.search(b.text) for b in blocks if not b.ugc):
         page.warn("login_required", "Part of this page is only shown after signing in, so what is here may be incomplete.")
     if reply.status in (404, 410) or (size < 600 and MISSING.search(f"{page.title} {visible[:300]}") and not page.locked):
@@ -839,8 +839,27 @@ def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[floa
 
 PICK = re.compile(r"best(?:\.\w+:[\d,]+)+")
 FINDING = re.compile(
-    r"\bwe (?:\w+ )?(?:hold|conclude|decline|reject|affirm|reverse|overrule|agree|find|found|show|observed)\b|\b(?:court|panel|study|authors?|results?) (?:\w+ )?(?:held|holds|concluded?|found|finds|shows?|showed|suggests?|indicates?)\b|"
+    r"\bwe (?:\w+ )?(?:hold|conclude|reject|affirm|reverse|overrule|agree|find|found|show|observed)\b|\b(?:court|panel|study|authors?|results?) (?:\w+ )?(?:held|holds|concluded?|found|finds|shows?|showed|suggests?|indicates?)\b|"
     r"\bno (?:significant|evidence|difference)\b", re.I)
+ACCEPTED = re.compile(r"\b(?:accepted (?:answer|solution)|marked as (?:the )?(?:answer|solution))\b", re.I)
+CORRECTS = re.compile(r"\b(?:do not|don't|stand corrected|(?:that|this) is wrong|that's wrong|did(?:n't| not) (?:work|help)|made it worse)\b", re.I)
+WORKED = re.compile(r"\b(?:fixed it|solved it|that worked|did the trick|working (?:again|now))\b", re.I)
+
+
+def thread_note(page: Page) -> str:
+    """An "accepted answer" that people further down the thread correct."""
+    lines = [x.strip() for s in page.slices if s.kind == "section" for x in s.content.split("\n")]
+    at = next((i for i, x in enumerate(lines) if ACCEPTED.search(x)), None)
+    if at is None:
+        return ""
+    against = next((x for x in lines[at + 1:] if CORRECTS.search(x)), "")
+    worked = next((x for x in reversed(lines[at + 1:]) if WORKED.search(x)), "")
+    if not against:
+        return ""
+    return f'The accepted answer is corrected later in this thread: "{clip(against, 120)}"' + (f' Last reported result: "{clip(worked, 80)}"' if worked else "")
+
+
+HOLDS = re.compile(r"\bwe (?:\w+ )?(?:hold|conclude)\b|\bwe (?:affirm|reverse|vacate)\b", re.I)
 UNIT = 85  # tokens
 QUANTITY = re.compile(r"\b\d[\d,.]*\s?(?:%|percent|hours?|days?|weeks?|months?|minutes?|seconds?|ms|[KMGT]i?B|kg|km|tonnes?|million|billion)(?!\w)", re.I)
 CONCLUDES = re.compile(r"\b(?:as a result|therefore|in short|in summary|overall|in total|(?:is|are) now)\b", re.I)
@@ -883,6 +902,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
     if sum(s.tokens for s in page.slices) < 900 or len(page.slices) < 3:
         return None
     budget = budget or (620 if also else 540)  # a job usually needs more than one fact
+    floor = 0.33 if also else 0.4
     q, want = words(query), set(words(query)) | set(also)
     pool = []  # (slice number, unit number, its words, its text, tokens)
     for si, s in enumerate(page.slices):
@@ -892,6 +912,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
     docs = [p[2] for p in pool]
     if not any(want & set(d) for d in docs):
         return None
+    ruling = bool(re.search(r"\w vs?\.? [A-Z]", query))
     argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", query, re.I))
     money = bool(want & set(words("price pricing cost charge fee bill billing")))
     rarity = {t: math.log(1 + len(docs) / (1 + sum(t in d for d in map(set, docs)))) for t in want}
@@ -908,6 +929,11 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
         x *= (1 - 0.2 * si / len(page.slices)) * (0.6 if EXAMPLE.search(page.slices[si].title) else 1) * (0.5 if page.slices[si].ugc else 1)
         score.append(x)
+    ruling = ruling and any(HOLDS.search(p[3]) and s > 0.5 * max(score) for s, p in zip(score, pool))
+    if ruling:
+        # In a judgment one sentence decides. Give that one and what surrounds it, not every court it discusses.
+        score = [s + 0.8 * bool(HOLDS.search(p[3])) for s, p in zip(score, pool)]
+        budget, floor = 300, 0.5
     picked, seen, spent, left = [], set(), 0, set(range(len(pool)))
     most = max(sum(rarity[t] for t in want & set(d)) for d in docs) or 1
 
@@ -919,7 +945,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         return (score[i] * (0.8 if fact or new else 0.5) + 0.6 * new) * (0.75 if crowd > 1 else 1)  # and a new part of the question beats more of the same
     while left:
         i = max(left, key=gain)
-        if picked and gain(i) < (0.33 if also else 0.4) * score[picked[0]]:
+        if picked and gain(i) < floor * score[picked[0]]:
             break
         left.discard(i)
         if picked and spent + pool[i][4] > budget:
@@ -934,7 +960,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         chosen.setdefault(pool[i][0], []).append(pool[i][1])
     main = max(chosen, key=lambda si: sum(p[4] for i, p in enumerate(pool) if i in picked and p[0] == si))
     inside = sum(pool[i][4] for i in picked if pool[i][0] == main)
-    if inside > 0.8 * spent and page.slices[main].tokens <= spent * 1.3:
+    if not ruling and inside > 0.8 * spent and page.slices[main].tokens <= spent * 1.3:
         return None  # one ordinary slice already does the job
     name = "best" + "".join(f".{page.slices[si].id.split('-')[0].replace('.', '_')}:{','.join(map(str, sorted(us)))}" for si, us in sorted(chosen.items()))
     return _picked(page, name) if len(name) <= 200 else None
