@@ -42,6 +42,18 @@ Every call is recorded in `logs/trace.jsonl`, except accounts, which are never w
 | 9. Same results for everyone | Searches and ranks with the role's own words | `find.py` |
 | 10. Many pages | Follows amendments, notices and sources one hop, reads paged threads, and lists related links | `find.py`, `engine.py` |
 
+## Practice results
+
+All 8 practice cases pass (26 December 2026). Each run scored:
+
+| Run | Solved | What changed before it |
+|---|---|---|
+| 1 | 2 of 8 | First version |
+| 2 | 5 of 8 | Best passages first, roles used in search, stale pages flagged |
+| 3 | 7 of 8 | Locked pages reported as blocked, paid lists dropped |
+| 4 | 7 of 8 | Court rulings named, dated and opened at the deciding sentence |
+| 5 | 8 of 8 | The 8th case, the court citation (A2-05): rulings now come from official archives and law libraries |
+
 ## Known limits
 
 - Charts that are only images give their description, not their values. Scanned PDFs are not read.
