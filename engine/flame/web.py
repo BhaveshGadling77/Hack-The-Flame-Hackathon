@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -20,6 +21,7 @@ class Hit:
     date: str | None = None
     rank: int = 0
     ad: bool = False
+    who: str = ""  # the person a question describes without naming them
     sure: str = ""  # why this is the original source: it was looked up by name, not found by searching
 
 
@@ -92,15 +94,25 @@ class WebSearch:
         self.memo: dict[tuple, list[Hit]] = {}
         self.last_error = ""
         self.free_turn = asyncio.Lock()
+        self.refused: dict[str, float] = {}  # provider -> when it said the key is used up or not valid
 
     @property
     def providers(self):
         env = os.environ
         table = [("YDC_API_KEY", self._you), ("BRAVE_API_KEY", self._brave), ("TAVILY_API_KEY", self._tavily),
                  ("EXA_API_KEY", self._exa), ("SERPER_API_KEY", self._serper)]
-        return [(f, env[k]) for k, f in table if env.get(k)]
+        return [(f, env[k]) for k, f in table if env.get(k) and self._willing(f)]
 
-    async def search(self, query: str, days: int | None = None) -> list[Hit]:
+    def _willing(self, ask) -> bool:
+        return time.monotonic() - self.refused.get(ask.__name__, -1e9) > 300
+
+    def _failed(self, ask, e: Exception):
+        self.last_error = f"{ask.__name__.strip('_')}: {type(e).__name__}"  # no detail: it could contain a key
+        if getattr(getattr(e, "response", None), "status_code", 0) in (401, 402, 403, 432, 433):  # out of credit: asking again only costs time
+            self.refused[ask.__name__] = time.monotonic()
+
+    async def search(self, query: str, days: int | None = None, main: bool = True) -> list[Hit]:
+        """`main` is the question as it was asked. When the keyless service has to stand in, its slow single line is kept for those."""
         self.last_error = ""
         key = (query, days)
         if key in self.memo:
@@ -110,13 +122,15 @@ class WebSearch:
             try:
                 raw = await asyncio.wait_for(fn(query[:380], days, secret), patience)
             except Exception as e:
-                self.last_error = f"{fn.__name__.strip('_')}: {type(e).__name__}"  # no detail: it could contain a key
+                self._failed(fn, e)
                 return []
             return [Hit(u.split("#")[0], squash(t or ""), squash(s or "")[:600], past_date(d), i)
                     for i, (u, t, s, d) in enumerate(raw) if str(u).startswith("http")]
 
-        lists = await asyncio.gather(*(ask(f, k, 4.5) for f, k in self.providers))
-        hits = [h for found in lists for h in found] or await ask(self._you_free, "", 6)
+        stand_in = main and os.environ.get("YDC_API_KEY") and not self._willing(self._you)
+        lists = await asyncio.gather(*(ask(f, k, 4.5) for f, k in self.providers), *([ask(self._you_free, "", 7)] if stand_in else []))
+        hits = [h for found in reversed(lists) for h in found] if stand_in else [h for found in lists for h in found]
+        hits = hits or ([] if stand_in else await ask(self._you_free, "", 6))
         if hits:
             self.memo[key] = hits
         return hits
@@ -130,9 +144,13 @@ class WebSearch:
             if not os.environ.get(name):
                 continue
             try:
-                raw = await asyncio.wait_for(ask(f"site:{site} {query[:330]}", None, os.environ[name]), 4.5)
+                if not self._willing(ask):
+                    if ask != self._you:
+                        continue
+                    ask = self._you_free
+                raw = await asyncio.wait_for(ask(f"site:{site} {query[:330]}", None, os.environ[name]), 7 if ask == self._you_free else 4.5)
             except Exception as e:
-                self.last_error = f"{ask.__name__.strip('_')}: {type(e).__name__}"
+                self._failed(ask, e)
                 continue
             hits = [Hit(u.split("#")[0], squash(t or ""), squash(s or "")[:600], past_date(d), i) for i, (u, t, s, d) in enumerate(raw) if netloc(str(u)).endswith(site)]
             if hits:
