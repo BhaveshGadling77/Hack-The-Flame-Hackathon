@@ -1,9 +1,12 @@
 """Court rulings: citation lookup, trusted copies, and quotes that match the original."""
 from types import SimpleNamespace
 
-from flame.cases import CASE, archived, by_citation, names_case, official_copy, readable, trusted
+import pytest
+
+from flame.cases import CASE, archived, by_citation, names_case, official_copy, own_words, readable, separate_opinion, trusted
+from flame.fetch import Reply
 from flame.find import _copies
-from flame.page import parse_html
+from flame.page import best_passages, parse, parse_html
 
 
 def test_a_citation_is_turned_into_an_address():
@@ -40,3 +43,32 @@ def test_printed_page_numbers_do_not_break_a_quote():
     page = parse_html(SimpleNamespace(url="https://static.case.law/f3d/1/html/0002-01.html", status=200, rendered=False, charts=[], text=lambda: html, headers={}, ctype="text/html", body=html.encode()))
     assert "did not include a watermark that would appear" in page.text
     assert names_case(page.title, CASE.search("Alder v. Finch")) and page.date == "2008-08-05"
+
+
+@pytest.mark.parametrize("text, after, name", [
+    ("Justice Teal,", "dissenting. The court today sinks the boat.", "Dissenting opinion: Justice Teal"),
+    ("JUSTICE TEAL, with whom JUSTICE DRAKE joins, dissenting.", "", "Dissenting opinion: JUSTICE TEAL"),
+    ("*413 Mr. Justice Teal,", "whom Mr. Justice Drake joins, concurring in part and dissenting in part.", "Opinion dissenting in part: Justice Teal"),
+    ("MALLARD, Circuit Judge,", "concurring in the judgment:", "Concurring opinion: MALLARD, Circuit Judge"),
+    ("Justice Teal delivered the opinion of the Court, in which Drake joined. Mallard filed a dissenting opinion.", "", ""),
+    ("MALLARD, Circuit Judge.", "Quack appeals from a decision dissenting shareholders won.", ""),
+    ("The dissenting shareholders own two boats.", "", "")])
+def test_a_judge_who_writes_alone_is_told_from_the_court(text, after, name):
+    assert separate_opinion(text, after) == name
+
+
+def test_a_list_of_other_cases_is_not_the_courts_own_reasoning():
+    assert own_words("See Quack v. Drake, 970 F.2d 501 (9th Cir. 1991); Teal v. Mallard, 12 F.3d 44 (2d Cir. 1993).") == 0
+    assert own_words("A pond owner breaches the duty of fair dealing only when the conduct toward the ducks is arbitrary or in bad faith. See Quack v. Drake, 375 U.S. 335 (1964).") == 1
+
+
+def test_the_answer_comes_from_the_court_and_not_from_the_dissent():
+    filler = "".join(f"<p>The ducks came back to the harbour in week {n}, and the harbour master wrote down how many boats of paper were lost that week in the storm.</p>" for n in range(40))
+    html = f"""<html><head><title>Quack v. Drake, 512 F.3d 44 (8th Cir. 2008)</title></head><body><h1>Quack v. Drake</h1><p>TEAL, Circuit Judge.</p>{filler}
+        <p>We hold that a paper boat is a vessel for the purposes of harbour fees, because it floats and carries ducks.</p>{filler}
+        <p>MALLARD, Circuit Judge,</p><p>dissenting.</p><p>I would hold that a paper boat is not a vessel for the purposes of harbour fees, whatever a paper boat carries, and harbour fees are not owed on a paper boat vessel.</p></body></html>"""
+    page = parse(Reply("https://law.example.org/quack-v-drake", 200, {"content-type": "text/html"}, html.encode()))
+    best = best_passages(page, "Quack v. Drake, 512 F.3d 44 (8th Cir. 2008) paper boat vessel harbour fees")
+    assert "We hold that a paper boat is a vessel" in best.content
+    assert best.content.find("We hold that") < (best.content + "Dissenting opinion").find("Dissenting opinion")
+    assert any("Dissenting opinion: MALLARD" in s.title for s in page.slices)

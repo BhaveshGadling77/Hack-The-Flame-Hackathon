@@ -58,3 +58,12 @@ def test_column_names_are_given_once():
 
 def test_no_more_results_than_an_agent_reads():
     assert MOST == 3
+
+
+def test_a_free_allowance_in_words_comes_with_its_figure():
+    """ "one million sails" is harder to calculate with than "1 million sails", which the same page says next to the price."""
+    page = _page("https://quack.com/sails/pricing", "Quack Sails pricing",
+                 ("Pricing", "You pay for the sails you raise. The free tier includes one million sails and 400 harbour hours per month."), ("Harbour", CHAT * 3), ("Pier", CHAT * 3),
+                 ("Example 1", "The monthly sail price is $0.20 per one million sails and the free tier provides 1 million sails per month."), ("Weather", CHAT * 3))
+    text = _for("finance", "Quack Sails launch review", page).content
+    assert "one million sails and 400" in text and "provides 1 million sails per month" in text and "harbour master" not in text, text

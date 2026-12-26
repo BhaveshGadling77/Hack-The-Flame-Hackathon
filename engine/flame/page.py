@@ -15,7 +15,7 @@ from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableSt
 from . import accounts, charts, ledger, rows, grids
 from .jobs import job
 from .people import BIRTH, BORN, born, ties, names_person
-from .cases import CASE, names_case, plain_law, trusted
+from .cases import CASE, COURTS_OWN, names_case, own_words, plain_law, separate_opinion, trusted
 from .fetch import Reply
 from .ligatures import lost_letters, restore
 from .guard import AIMED, WEAK, subject, is_attack, scrub, sentences, strip_invisible
@@ -896,6 +896,9 @@ def parse_html(reply: Reply, css: str = "") -> Page:
             page.title, grid.text = page.title or clip(name, 160), bar.lstrip() + rest if len(name) > 12 else grid.text
     if page.filing and (named := ledger.cover("\n".join(b.text for b in blocks[:60]), registrant(raw))):
         page.title = clip(named[0], 160)
+    if re.search(r"\bvs?\. |\bIn re ", page.title):  # who speaks: the court, or a judge who disagrees with it
+        said = [separate_opinion(b.text[:600], " ".join(n.text[:200] for n in blocks[i + 1:i + 4] if n.kind == "text")) if b.kind == "text" else "" for i, b in enumerate(blocks)]
+        blocks = [x for name, b in zip(said, blocks) for x in ((Block(name, 2, "heading"), b) if name else (b,))]
     _assemble(blocks, page)
     if size < 900 or reply.status == 401:
         lock, rest = _sign_in_screen(visible, page.title, has_password, reply)
@@ -1380,6 +1383,8 @@ def thread_note(page: Page) -> str:
     return f'The accepted answer is corrected later in this thread: "{clip(against, 120)}"' + (f' Last reported result: "{clip(worked, 80)}"' if worked else "")
 
 
+IN_WORDS = re.compile(r"\b(?:one|two|three|five|ten|twenty|fifty|(?:one |a )?hundred) (?:million|billion|thousand) (?:free )?(\w+)", re.I)
+FREE_FIGURE = re.compile(r"\bfree\b[^.\n]{0,40}\b\d[\d,.]* ?(?:million|billion|thousand|[MBK]\b)? ?(?:free )?(\w+) (?:per|each|a|every) month", re.I)
 HOLDS = re.compile(r"\bwe (?:\w+ )?(?:hold|conclude)\b|\bwe (?:affirm|reverse|vacate)\b", re.I)
 UNIT = 85  # tokens
 ENOUGH = 200  # tokens. A citation is the sentence or two that carry the fact, not the pages around them.
@@ -1718,8 +1723,11 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         # In a judgment, give the sentence closest to the claim and the court's own holding, not every court it discusses.
         pairs = set(zip(q, q[1:]))
         near = [a + 1.2 * len(pairs & set(zip(d, d[1:]))) / (len(pairs) or 1) for a, d in zip(both(docs), docs)]
+        apart = [0.0 if COURTS_OWN.search(asked) else 0.6 if "issenting" in s.title else 0.3 if "Concurring opinion: " in s.title else 0.0 for s in page.slices]
+        weight = [(0.55 + 0.45 * own_words(p[3])) * (1 - apart[p[0]]) for p in pool]  # the court's own words, not a judge who disagrees or a list of other cases
+        near, score = [a * w for a, w in zip(near, weight)], [a * w for a, w in zip(score, weight)]
         first, second = sorted(range(len(pool)), key=near.__getitem__, reverse=True)[:2] if len(pool) > 1 else (0, 0)
-        score = [s + 0.8 * bool(HOLDS.search(p[3])) for s, p in zip(score, pool)]
+        score = [s + 0.8 * w * bool(HOLDS.search(p[3])) for s, w, p in zip(score, weight, pool)]
         budget, floor, left = ENOUGH, 0.5, holds
         holding = set(docs[max(left, key=score.__getitem__)]) if left else set()
         if sum(rarity[t] for t in want & set(docs[first]) - holding) > 0.15 * sum(rarity[t] for t in want & set().union(*docs)):  # it says something the holding does not
@@ -1779,6 +1787,13 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
             spent += sum(pool[i][4] for i in units)
         for again in (False, True):  # the best statement of every kind, then a second one from another section: the one named after the product, if there is one
             about = []
+            for i in [i for i in picked if again and IN_WORDS.search(flat[i]) and re.search(r"\bfree\b", flat[i], re.I)][:1]:
+                # "one million requests" is told in figures elsewhere on such a page, next to the price: that is what one can calculate with
+                of = {m[1].lower() for m in IN_WORDS.finditer(flat[i])}
+                if not any(m[1].lower() in of for j in picked for m in FREE_FIGURE.finditer(flat[j])):
+                    figures = [j for j in left if clear(j) and pool[j][4] <= 110 and any(m[1].lower() in of for m in FREE_FIGURE.finditer(flat[j]))]
+                    if figures and spent + pool[j := min(figures, key=lambda j: (not MONEY.search(flat[j]), pool[j][0]))][4] <= (brief or 800):
+                        take([j])
             for fact, head in zip(need.facts, need.heads):
                 told = [i for i in picked if fact.search(flat[i])]
                 has = [i for i in left if fact.search(flat[i]) and clear(i) and not (again and (worked[i] or pool[i][0] in {pool[j][0] for j in told}))]
