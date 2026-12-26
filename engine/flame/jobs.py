@@ -4,38 +4,38 @@ from dataclasses import dataclass
 
 from .text import coverage, words
 
-UNIT = r"(?:[KMGTP]i?B|bytes?|seconds?|minutes?|hours?|days|ms|v?CPUs?|cores?|requests?|instances?|connections?)"
-
 
 @dataclass(frozen=True)
 class Job:
     ask: str  # what to search for next to the product's name
     page: re.Pattern  # what the maker calls the page that has it
     facts: tuple[re.Pattern, ...]  # one statement of each kind, where the page has it
+    heads: tuple[re.Pattern, ...]  # and what a section that is just about such a fact is called
 
 
-def _job(ask: str, page: str, *facts: str) -> Job:
-    return Job(ask, re.compile(page, re.I), tuple(re.compile(f, re.I) for f in facts))
+def _job(ask: str, page: str, *facts: tuple[str, str]) -> Job:
+    return Job(ask, re.compile(page, re.I), tuple(re.compile(f, re.I) for f, _ in facts), tuple(re.compile(rf"\b(?:{h})", re.I) for _, h in facts))
 
 
 JOBS = {
     "pricing": _job("pricing", r"\bpric(?:e|es|ing)\b|\bbilling\b|\bfree tier\b",
-                    r"(?:\d|\bmillion|\bone)\b[^.\n]{0,70}\bfree\b|\bfree\b[^.\n]{0,90}(?:\d|\bmillion|\bone\b)",
-                    r"[$€£]\s?\d[\d.,]*[^\n]{0,60}(?:\bper\b|/|\beach\b|\bmonth)",
-                    r"\b(?:rounded up|minimum (?:charge|commitment|duration)|you (?:are|are only|only) (?:charged|billed|pay)|pay (?:only )?for)\b"),
+                    (r"(?:\d|\bmillion|\bone)\b[^.\n]{0,70}\bfree\b|\bfree\b[^.\n]{0,90}(?:\d|\bmillion|\bone\b)", r"free\b|included\b|allowance"),
+                    (r"[$€£]\s?\d[\d.,]*[^\n]{0,60}(?:\bper\b|/|\beach\b|\bmonth)", r"pric|costs?\b|rates?\b"),
+                    (r"\b(?:rounded up|minimum (?:charge|commitment|duration)|you (?:are|are only|only) (?:charged|billed|pay)|pay (?:only )?for)\b", r"minimum|charge|bill")),
     "security": _job("security encryption", r"\bsecur\w*|\bencrypt\w*|\bdata protection\b|\bisolation\b",
-                     r"\bcustomer[- ](?:managed|supplied|owned)\b[^.\n]{0,60}\bkeys?\b|\bkeys?\b[^.\n]{0,40}\bcustomer[- ]managed\b",
-                     r"\b(?:hypervisor|virtual machine monitor|VMM|micro-?VMs?|gVisor|Firecracker|KVM|hardware[- ](?:backed|based|virtuali\w+))\b",
-                     r"\b(?:sandbox\w*|(?:tenants?|customers?|instances?|functions?|containers?)\b[^.\n]{0,60}\bisolat\w+|isolat\w+[^.\n]{0,60}\b(?:tenants?|customers?|instances?|functions?))\b",
-                     r"\bencrypt\w*[^.\n]{0,80}\b(?:at rest|by default|AES)|\bat rest\b[^.\n]{0,60}\bencrypt",
-                     r"\b(?:IAM|RBAC|least[- ]privilege|managed identit\w+|service accounts?|access control)\b",
-                     r"\b(?:in transit|TLS|HTTPS)\b"),
+                     (r"\bcustomer[- ](?:managed|supplied|owned)\b[^.\n]{0,60}\bkeys?\b|\bkeys?\b[^.\n]{0,40}\bcustomer[- ]managed\b", r"keys?\b|encrypt"),
+                     (r"\b(?:hypervisor|virtual machine monitor|VMM|micro-?VMs?|gVisor|Firecracker|KVM|hardware[- ](?:backed|based|virtuali\w+))\b", r"isolat|sandbox|virtual"),
+                     (r"\b(?:sandbox\w*|(?:tenants?|customers?|instances?|functions?|containers?)\b[^.\n]{0,60}\bisolat\w+|isolat\w+[^.\n]{0,60}\b(?:tenants?|customers?|instances?|functions?))\b", r"isolat|sandbox|tenan"),
+                     (r"\bencrypt\w*[^.\n]{0,80}\b(?:at rest|by default|AES)|\bat rest\b[^.\n]{0,60}\bencrypt", r"encrypt|at rest"),
+                     (r"\b(?:IAM|RBAC|least[- ]privilege|managed identit\w+|service accounts?|access control)\b", r"access|identit|IAM\b|permission|auth"),
+                     (r"\b(?:in transit|TLS|HTTPS)\b", r"in transit|TLS\b|HTTPS\b")),
     "limits": _job("memory CPU timeout size limits quotas", r"\b(?:limits?|quotas?|constraints)\b",
-                   rf"\bmemory\b[^\n]{{0,120}}\b\d[\d,.]*\s?[MGT]i?B\b|\b\d[\d,.]*\s?[MGT]i?B\b[^.\n]{{0,60}}\bmemory\b",
-                   r"\b(?:time-?outs?|(?:execution|maximum) (?:time|duration)|run for up to)\b[^\n]{0,120}\d[\d,]*\s?(?:seconds?|minutes?|hours?|ms)\b",
-                   r"\bv?CPUs?\b[^\n]{0,60}\b\d|\b\d+\s?v?CPUs?\b",
-                   rf"\b(?:payload|item|object|file|package|body|image|message|record|request|response|deployment)\b[^\n]{{0,50}}\bsize\b[^\n]{{0,60}}\d|\bsize\b[^\n]{{0,30}}\b(?:item|object|file|package|payload)\b[^\n]{{0,60}}\d",
-                   r"\b(?:concurren\w+|requests? per|instances?|throughput|connections?)\b[^\n]{0,80}\b\d|\b\d[\d,]*\s+(?:concurren\w+|requests? per|instances?|connections?)\b"),
+                   (r"\bmemory\b[^\n]{0,120}\b\d[\d,.]*\s?[MGT]i?B\b|\b\d[\d,.]*\s?[MGT]i?B\b[^.\n]{0,60}\bmemory\b", r"memory"),
+                   (r"\b(?:time-?outs?|(?:execution|maximum) (?:time|duration)|run for up to)\b[^\n]{0,120}\d[\d,]*\s?(?:seconds?|minutes?|hours?|ms)\b", r"time-?out|duration"),
+                   (r"\b(?:v?CPUs?|cores)\b[^\n]{0,60}\b\d|\b\d[\d,]*\s?(?:v?CPUs?|cores)\b", r"v?CPUs?\b|cores?\b"),
+                   (r"\b(?:payload|item|object|file|package|body|image|message|record|request|response|deployment)\b[^\n]{0,50}\bsize\b[^\n]{0,60}\d|\bsize\b[^\n]{0,30}\b(?:item|object|file|package|payload)\b[^\n]{0,60}\d", r"size|payload|object|item"),
+                   (r"\b(?:concurren\w+|requests? per|instances?|replicas?|throughput|connections?)\b[^\n]{0,80}\b\d|\b\d[\d,]*\s+(?:concurren\w+|requests? per|instances?|replicas?|connections?)\b", r"concurren|instance|throughput|scal|quota|limit"),
+                   (r"\b(?:limited to|up to|at most|no more than|a maximum of)\b[^.\n]{0,40}\d", r"limit|quota|maximum")),
     "terms": _job("terms data processing agreement", r"\b(?:terms|privacy|legal|agreement|DPA|SLA|compliance)\b"),
     "troubleshooting": _job("troubleshooting", r"\btroubleshoot\w*|\bknown issues\b|\bFAQs?\b"),
 }
