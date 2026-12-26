@@ -130,6 +130,11 @@ def us_reports(volume, page) -> str:
     return f"https://www.govinfo.gov/content/pkg/USREPORTS-{volume}/pdf/USREPORTS-{volume}-{page}.pdf"
 
 
+def cited_report(query: str, url: str) -> bool:
+    """Is this the official report at the very volume and page the question cites?"""
+    return any(url == us_reports(vol, int(page)) for vol, reporter, page in CITATION.findall(query) if re.sub(r"[.'’ ]", "", reporter).lower() == "us")
+
+
 def readable(url: str) -> str:
     """The archive's pages about an opinion hold no text, so go to the opinion itself."""
     if ARCHIVE.search(host(url)) and "/pdf/" not in url and (m := re.search(r"/USREPORTS-(\d+)-(\d+)(?:/|$)", url)):

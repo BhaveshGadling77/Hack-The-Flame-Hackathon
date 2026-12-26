@@ -4,8 +4,9 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .cases import CASE, another_decision, archived, by_citation, names_case, official_copy, readable, trusted, worth_reading_first
+from .cases import CASE, another_decision, archived, by_citation, cited_report, names_case, official_copy, readable, trusted, worth_reading_first
 from .editions import BEFORE, Editions, by_year, gather_quietly, newer, newest_year, series, years_asked
+from .releases import Releases
 from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
 from .filings import Filings
@@ -58,6 +59,7 @@ class Finder:
         self.web = WebSearch(engine.fetcher)
         self.filings = Filings(engine.fetcher)
         self.editions = Editions(engine.fetcher)
+        self.releases = Releases(engine.fetcher, lambda url: engine.load(url, render=False))
         self.shut: set[str] = set()  # addresses that refused us
         self.preparing: set[asyncio.Task] = set()
 
@@ -146,7 +148,7 @@ class Finder:
         if case := CASE.search(query):  # a named case: look for the ruling, not just papers citing it
             asks.append(f"{case[0]} court opinion")
         asks += by_year(query)
-        lookups = [self.filings.look_up(query), self.editions.look_up(query)]
+        lookups = [self.filings.look_up(query), self.editions.look_up(query), self.releases.look_up(query)]
         if not role and not case:
             lookups += [encyclopedia(self.engine.fetcher, query), by_title(self.engine.fetcher, query)]
 
@@ -294,6 +296,9 @@ class Finder:
                     why.append("a different decision in the same case")
                 elif trusted(h.url) and page and len(page.text) > 4000:
                     score += 0.7  # the ruling itself, not a page discussing it
+                    if cited_report(query, h.url):
+                        score += 0.3
+                        why.append("the court's own printed report, at the volume and page cited")
             elif case and (titled := CASE.search(c["title"])):
                 score -= 0.35
                 why.append(f"about another case, {clip(titled[0], 60)}")
@@ -308,7 +313,7 @@ class Finder:
             score += (0.25 if WANTS_TEST.search(query) else 0.05) * tested - 0.25 * (listicle or paid)
 
             if h.sure:  # looked up by name in the publisher's own index, so there is nothing to guess
-                score, trust = score + 1.5 - 0.1 * order_found[id(h)], trust + 0.35
+                score, trust = score + 1.5 - 0.35 * order_found[id(h)], trust + 0.35
                 why.append(h.sure)
             if names and about == 1 and page and not h.sure:
                 why.append("is about the subject named, not just a mention")
@@ -336,7 +341,7 @@ class Finder:
             if page:
                 codes = {w["code"] for w in page.warnings}
                 if page.outdated:
-                    score, trust = score - 0.3, trust - 0.2
+                    score, trust = (score, trust) if h.sure else (score - 0.3, trust - 0.2)  # that very version was asked for
                     why.append("says it is no longer current")
                 if page.locked:
                     score -= 0.15
@@ -393,6 +398,7 @@ class Finder:
             parts = urlsplit(c["hit"].url)
             same = {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/|$)", "", parts.path).rstrip("/"), "" if len(c["body"]) > 300 and c["page"] else parts.query, c["body"][:1500])}
             same |= {(_owner(c["hit"].url), re.sub(r"/[a-z]{2}(?:-[a-zA-Z]{2})?(?=/)", "", parts.path).rstrip("/"), parts.query)}
+            same |= {(_owner(c["hit"].url), c["title"], c["body"][:1500])} if len(c["body"]) > 1500 else set()
             if not same & seen:
                 kept.append(c)
             seen |= same

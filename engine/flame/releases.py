@@ -1,0 +1,175 @@
+"""Software releases: which versions exist and when each first came out, then the publisher's own notes for exactly that release."""
+import asyncio
+import json
+import re
+from datetime import date, timedelta
+
+from .editions import NEWEST, years_asked
+from .text import MONTHS, find_date
+from .web import Hit
+
+INDEX = "https://endoflife.date"
+LTS = re.compile(r"\bLTS\b|\blong[- ]term[- ](?:support|release)", re.I)
+RELEASE = re.compile(r"\b(?:releases?|released|came out|launch(?:ed)?|general(?:ly)? availab\w+)\b", re.I)
+ENDS = re.compile(r"\bend[- ]of[- ](?:life|support|maintenance)\b|\bEOL\b|\bsupport(?:ed)? (?:ends?|until|till)\b|\b(?:stop|end)s? (?:being )?support(?:ed|ing)?\b", re.I)
+VERSION = re.compile(r"\b(?:versions?|series|releases?|branch(?:es)?)\b", re.I)
+BEFORE = re.compile(r"\b(?:previous|prior|preceding|second[- ](?:newest|latest)|(?:one|series|version|release|LTS) before)\b", re.I)
+BOTH = re.compile(r"\b(?:two|both|newest|latest|most recent|current)\b", re.I)
+ABOUT_MONEY = re.compile(r"\b(?:press|earnings|news) releases?\b|\b(?:sales|revenues?|price|stock|shares?|10-?[kq])\b", re.I)
+WORDS = set("go express ember surface office consul vault nomad tails chef puppet salt bun composer commerce pixel chrome react next rust ruby swift kindle neo eclipse couchbase tower horizon".split())
+OTHER_NAMES = {"java": "oracle-jdk", "jdk": "oracle-jdk", ".net": "dotnet", ".net core": "dotnet", "linux": "linux", "k8s": "kubernetes"}
+DATES = re.compile(r"\b(?:as of|by|on|before|until)?\s*(?:[A-Z][a-z]{2,8}\.? \d{1,2},? \d{4}|\d{1,2} [A-Z][a-z]{2,8}\.? \d{4}|\d{4}-\d\d-\d\d)")
+
+# Where a publisher announces the first release of a version, when the index's own link to the newest patch does not show the way.
+# {v} is the version, {f} its first release, {y} {m} {d} the day it came out.
+NOTES = {
+    "nodejs": ["https://nodejs.org/en/blog/release/v{f}"],
+    "ubuntu": ["https://documentation.ubuntu.com/release-notes/{v}/", "https://wiki.ubuntu.com/Releases"],
+    "go": ["https://go.dev/doc/devel/release", "https://go.dev/doc/go{v}"],
+    "kubernetes": ["https://kubernetes.io/blog/{y}/{m}/{d}/kubernetes-v{v-}-release/"],
+    "debian": ["https://www.debian.org/News/{y}/{y}{m}{d}"],
+    "ruby": ["https://www.ruby-lang.org/en/news/{y}/{m}/{d}/ruby-{f-}-released/"],
+    "php": ["https://www.php.net/releases/{v}/en.php", "https://www.php.net/releases/{v_}_0.php"],
+    "rust": ["https://blog.rust-lang.org/{y}/{m}/{d}/Rust-{f}/", "https://blog.rust-lang.org/{y}/{m}/{d}/Rust-{f}.html"],
+    "rails": ["https://guides.rubyonrails.org/{v_}_release_notes.html"],
+    "linux": ["https://www.kernel.org/category/releases.html"],
+    "oracle-jdk": ["https://www.oracle.com/java/technologies/javase/{v}-relnote-issues.html", "https://www.oracle.com/java/technologies/javase/{v}all-relnotes.html"],
+    "openssl": ["https://openssl-library.org/news/openssl-{v}-notes/"],
+}
+
+
+def says(text: str, day: str) -> bool:
+    """Is this calendar date written in the text, in any of the usual ways? The next day counts too: it is already tomorrow somewhere."""
+    return _written(text, day) or _written(text, _next(day))
+
+
+def _next(day: str) -> str:
+    return (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+
+
+def _written(text: str, day: str) -> bool:
+    y, m, d = day.split("-")
+    month = next(k for k, n in MONTHS.items() if n == int(m))
+    return bool(re.search(rf"\b{month}[a-z]*\.?\s+0?{int(d)}(?:st|nd|rd|th)?,?\s+{y}\b|\b0?{int(d)}(?:st|nd|rd|th)?\s+{month}[a-z]*\.?,?\s+{y}\b|\b{y}[-/.]{m}[-/.]{d}\b", text, re.I))
+
+
+def addresses(product: str, release: dict) -> list[str]:
+    """Likely addresses of the notes for the first release of this version, best first."""
+    v, day, newest = release["name"], release["releaseDate"], release.get("latest") or {}
+    first = v if v.count(".") >= 2 else f"{v}.0" if "." in v else f"{v}.0.0"
+    out = []
+    for p in NOTES.get(product, []):
+        for y, m, d in (x.split("-") for x in ((day, _next(day)) if "{d}" in p else (day,))):
+            out.append(p.format(**{"v": v, "f": first, "v-": v.replace(".", "-"), "v_": v.replace(".", "_"), "f-": first.replace(".", "-"), "y": y, "m": m, "d": d}))
+    link, last = newest.get("link") or "", newest.get("name") or ""
+    if last and last != v:  # ".../releases/5.2.20/" -> ".../releases/5.2/", "python-31411" -> "python-3140"
+        for join in (".", "-", "_", ""):
+            old = last.replace(".", join)
+            if len(old) > 2 and old in link:
+                firsts = [v.replace(".", join), first.replace(".", join), f"{v}.0".replace(".", join)]
+                moved = [link.replace(old, new) for new in (firsts if join == "." else firsts[1:])]
+                out += moved + [u.replace(f"/v{first}", f"/{first}") for u in moved]  # tags were once named v21.0.0, later 21.0.0
+                break
+        else:
+            out.append(link)
+    elif link:
+        out.append(link)
+    return list(dict.fromkeys(u for u in out if "archive.org" not in u))
+
+
+class Releases:
+    def __init__(self, fetcher, load):
+        self.fetcher, self.load = fetcher, load
+        self.names: dict[str, tuple[str, str]] = {}  # "node.js" -> ("nodejs", "Node.js")
+        self.known: dict[str, dict] = {}
+        self.lock = asyncio.Lock()
+
+    async def _json(self, path: str) -> dict:
+        reply = await self.fetcher.get(f"{INDEX}/api/v1/products/{path}", timeout=6)
+        if reply.status != 200:
+            raise RuntimeError(f"HTTP {reply.status}")
+        return json.loads(reply.text())["result"]
+
+    async def product(self, query: str) -> tuple[str, str] | None:
+        async with self.lock:
+            if not self.names:
+                for p in await self._json(""):
+                    for name in (p["label"], p["name"].replace("-", " "), *p["aliases"]):
+                        self.names.setdefault(name.lower(), (p["name"], p["label"]))
+                labels = {n: label for n, label in self.names.values()}
+                self.names |= {k: (n, labels[n]) for k, n in OTHER_NAMES.items() if n in labels}
+        found = []
+        for name, who in self.names.items():
+            if len(name) < 2 or name not in query.lower():
+                continue
+            for m in re.finditer(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", query, re.I):
+                plain = name in WORDS or len(name) < 4
+                if not plain or re.match(r"\W*(?:LTS\b|v?\d+(?:\.\d+)*\b(?!\s*(?:%|years?|days?)))", query[m.end():]) or m[0] == who[1] and VERSION.search(query):
+                    found.append((len(name), who))
+        return max(found)[1] if found else None
+
+    def choose(self, query: str, releases: list[dict]) -> list[dict]:
+        """The releases asked about: those named, or the newest one and the one before it."""
+        text = DATES.sub(" ", query)
+        named = {m[1] for m in re.finditer(r"(?<![\w.$-])v?(\d{1,4}(?:\.\d{1,3}){0,2})(?![\w%]|\.\d|,\d)", text)}
+        dated = re.search(r"\bas of\b(.{0,30})", query, re.I)
+        today = date.today().isoformat()
+        limit = min(today, (dated and find_date(dated[1])) or (f"{max(ys)}-12-31" if (ys := years_asked(query)) else today))
+        out = sorted((r for r in releases if r.get("releaseDate") and r["releaseDate"] <= limit), key=lambda r: r["releaseDate"], reverse=True)
+        lts = [r for r in out if r.get("isLts") and (r.get("ltsFrom") or "") <= limit]
+        line = lts if LTS.search(query) else out
+        if picked := [r for r in out if r["name"] in named]:
+            if BEFORE.search(query) and len(picked) == 1:  # "the LTS before 5.2"
+                picked += [r for r in line if r["releaseDate"] < picked[0]["releaseDate"]][:1]
+            return picked[:3]
+        if not (LTS.search(query) or NEWEST.search(query) or re.search(r"\bnewest|latest\b", query, re.I)):
+            return []
+        return line[:2][::-1] if BEFORE.search(query) and not BOTH.search(BEFORE.sub(" ", query)) else line[:2]
+
+    async def _notes(self, product: str, release: dict, policy: str = "") -> tuple[str, bool] | None:
+        """The publisher's page about this release that states its date, or failing that, one that at least exists."""
+        async def read(url):
+            page = await self.load(url)
+            return page if page.status == 200 and not page.blank and re.search(rf"(?<![\d.]){re.escape(release['name'])}(?!\d)", f"{page.title}\n{page.text}") else None
+        urls = addresses(product, release)[:8] + ([policy] if policy else [])  # some publishers keep one table of all versions
+        pages = await asyncio.gather(*map(read, urls), return_exceptions=True)
+        good = [(u, says(f"{p.date or ''}\n{p.text}", release["releaseDate"])) for u, p in zip(urls, pages) if p and not isinstance(p, BaseException)]
+        return next((g for g in good if g[1]), good[0] if good else None)
+
+    async def look_up(self, query: str) -> list[Hit]:
+        ends = ENDS.search(query)
+        if not (RELEASE.search(query) or LTS.search(query) or ends or NEWEST.search(query) and VERSION.search(query)) or ABOUT_MONEY.search(query):
+            return []
+        try:
+            who = await self.product(query)
+            if not who:
+                return []
+            name, label = who
+            if name not in self.known:
+                self.known[name] = await self._json(f"{name}/")
+            about = self.known[name]
+            wanted = self.choose(query, about["releases"])
+            if not wanted:
+                return []
+            policy = ((about.get("links") or {}).get("releasePolicy") or "").split("#")[0]
+            policy = "" if "archive.org" in policy or policy.endswith(".pdf") else policy
+            if ends and policy:
+                return [Hit(policy, f"{label}: supported versions", "", None, 0, sure=f"{label}'s own page on how long each version is supported"), self._table(name, label)]
+            notes = await asyncio.gather(*(self._notes(name, r, policy) for r in wanted))
+        except Exception:
+            return []  # the web search is still running
+        lts = [r for r in sorted(about["releases"], key=lambda r: r["releaseDate"], reverse=True) if r.get("isLts")]
+        out: dict[str, Hit] = {}
+        for r, found in zip(wanted, notes):
+            if found:
+                says_so = f"{r['name']}{', a long-term support series,' if r in lts else ''} first released {r['releaseDate']}"
+                if found[0] in out:  # one page for all versions
+                    out[found[0]].sure += f"; {says_so}"
+                else:
+                    out[found[0]] = Hit(found[0], f"{label} {r['name']} release notes", "", r["releaseDate"], 0, sure=f"{label}'s own page about {says_so}")
+        table = self._table(name, label, sure=not any(f and f[1] for f in notes))
+        return [table, *out.values()] if table.sure and RELEASE.search(query) and not re.search(r"\bnotes\b", query, re.I) else [*out.values(), table]
+
+    @staticmethod
+    def _table(name: str, label: str, sure: bool = False) -> Hit:
+        return Hit(f"{INDEX}/{name}", f"{label}: every release and its dates", "", None, 0, sure=f"A maintained table of every {label} version with its release and end-of-support dates" if sure else "")

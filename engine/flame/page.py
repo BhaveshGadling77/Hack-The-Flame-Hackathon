@@ -63,6 +63,7 @@ class Page:
     url: str
     title: str = ""
     date: str | None = None
+    stated: str = ""  # what the page says about its own dates: "published 2025-05-06" or "last updated 2026-10-01"
     slices: list[Slice] = field(default_factory=list)
     warnings: list[dict] = field(default_factory=list)
     links: list[tuple[str, str]] = field(default_factory=list)
@@ -381,7 +382,8 @@ def _span(cell, name) -> int:
     return min(max(int(v), 1), 60) if v.isdigit() else 1
 
 
-def _page_date(soup) -> str | None:
+def _page_date(soup, url: str = "") -> tuple[str | None, str]:
+    """The page's latest date, and in words what the page says about it."""
     got = {}
     for s in soup.find_all("script", type="application/ld+json"):
         for key in ("dateModified", "datePublished"):
@@ -399,10 +401,19 @@ def _page_date(soup) -> str | None:
         if d := past_date(m[2]):
             if re.match(r"last|updated|modified|revised", m[1], re.I):
                 got["shownUpdate"] = max(d, got.get("shownUpdate") or "")
+            else:
+                got.setdefault("shownFirst", d)
             shown = shown or d
-    first = next((past_date(t.get("datetime") or t.get_text()) for t in soup.find_all("time")
+    if not shown and (h := soup.find("h1")):  # "Django 5.2 release notes", and right below it "April 2, 2025"
+        below = [x for x in (squash(t) for t in h.find_all_next(string=True, limit=12) if not isinstance(t, (Comment, CData)) and h not in t.parents) if x][:2]
+        shown = next((d for x in below if len(x) < 30 and (d := past_date(x))), None)
+        if shown:
+            got.setdefault("shownFirst", shown)
+    first = next((past_date(t.get("datetime") or t.get_text()) for t in soup.find_all(["time", "relative-time"])
                   if not by_visitors(" ".join(_attrs(p) for p in t.parents if isinstance(p, Tag)))), None)
-    return got.get("shownUpdate") or got.get("dateModified") or got.get("datePublished") or shown or first
+    latest = got.get("shownUpdate") or got.get("dateModified") or got.get("datePublished") or shown or first
+    out = address_date(url) or got.get("datePublished") or got.get("shownFirst") or (first if latest == first else None)
+    return latest or address_date(url), f"published {out}" if out else f"last updated {latest}" if latest else ""
 
 
 def _sections(blocks: list[Block], page: Page) -> list[tuple[str, bool, list[Block]]]:
@@ -578,7 +589,7 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     page.title = clip(short_caption(scrub(squash(title) or (squash(h1.get_text(" ")) if h1 else ""), False, "")[0]), 160)
     base = soup.find("base", href=True)
     base_url = urljoin(reply.url, base["href"]) if base else reply.url
-    page.date = _page_date(soup) or address_date(reply.url)
+    page.date, page.stated = _page_date(soup, reply.url)
     body = soup.body or soup
     if re.search(r"\bv\. ", page.title) and (not page.date or trusted(reply.url)):  # a ruling: "Decided: August 5, 2008"
         opening = "\n".join(x.strip() for x in body.get_text("\n")[:12000].split("\n") if x.strip())
@@ -788,7 +799,7 @@ def _finish_pdf(reply: Reply, meta: dict, blocks: list[Block], quick: bool = Fal
     if reported:  # a volume of the Supreme Court's own reports
         page.title = clip(f"{squash(reported[1]).rstrip('.')} | Supreme Court of the United States", 160)
     head = " ".join(b.text for b in blocks[:4])[:1500]
-    stamped = (find_date(m[1]) if reported and (m := DECIDED.search(first)) else None) or next((d for m in STAMPED.finditer(first) if (d := past_date(m[1]))), None)  # "Filed: 5 August" beats the day the file was made
+    stamped = (find_date(m[1]) if (reported or "Argued" in first) and (m := DECIDED.search(first)) else None) or next((d for m in STAMPED.finditer(first) if (d := past_date(m[1]))), None)  # "Filed: 5 August" beats the day the file was made
     page.date = stamped or past_date(head) or page.date
     if OUTDATED.search(head):
         page.outdated = True
@@ -963,6 +974,14 @@ def get_slice(page: Page, slice_id: str) -> Slice | None:
 MINOR = re.compile(r"(?:^|> )(?:references|see also|external links|further reading|gallery|bibliography|notes|related (?:articles|posts|content)|was this helpful)\b", re.I)
 
 
+def _menu(page: Page, s: Slice) -> bool:
+    """What stands above the first heading and is only links to other languages, versions and parts of the site."""
+    lines = [x for x in s.content.split("\n") if x.strip() and x.strip() != s.title]
+    skip = 3 if any(re.match(r"\W*skip to\b", x, re.I) for x in lines[:3]) else 0
+    short = sum(x.startswith("- ") and len(x.split()) <= 6 for x in lines)
+    return s is page.slices[0] and len(page.slices) > 2 and s.kind == "section" and short >= 5 and short + skip >= 0.7 * len(lines) and all(len(x.split()) < 10 for x in lines)
+
+
 def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[float, Slice]]:
     q = words(query)
     docs = [words(s.title) * 2 + words(s.content) for s in page.slices]
@@ -970,7 +989,7 @@ def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[floa
     if also and scores:  # what the asker's job needs counts as much as the words of the question
         extra = bm25(list(also), docs)
         scores = [a / (max(scores) or 1) + 0.9 * b / (max(extra) or 1) for a, b in zip(scores, extra)]
-    thin = [len(words(re.sub(r"\[image: [^\]]*\]", "", s.content.replace(s.title, "")))) < 6 for s in page.slices]
+    thin = [_menu(page, s) or len(words(re.sub(r"\[image: [^\]]*\]", "", s.content.replace(s.title, "")))) < 6 for s in page.slices]
     lead = next((i for i, s in enumerate(page.slices) if not s.ugc and not thin[i] and s.tokens > 20), None)
     for i, s in enumerate(page.slices):
         if MINOR.search(s.title) or (thin[i] and s.kind == "section"):  # logos, breadcrumbs, link lists
@@ -1012,6 +1031,8 @@ def thread_note(page: Page) -> str:
 HOLDS = re.compile(r"\bwe (?:\w+ )?(?:hold|conclude)\b|\bwe (?:affirm|reverse|vacate)\b", re.I)
 UNIT = 85  # tokens
 QUANTITY = re.compile(r"\b\d[\d,.]*\s?(?:%|percent|hours?|days?|weeks?|months?|minutes?|seconds?|ms|[KMGT]i?B|kg|km|tonnes?|million|billion)(?!\w)", re.I)
+WANTS_DATE = re.compile(r"\bwhen\b|\brelease notes\b|\b(?:what|which) (?:day|date)\b|\brelease dates?\b|\b(?:first )?released\b|\bdates? of\b|\bcame out\b|\blaunch(?:ed)? (?:date|on)\b|\b(?:effective|publication|issue) date\b|\bdate\b", re.I)
+IS_DATED = re.compile(r"\b(?:released?|release date|published|launched|announced|effective|issued|dated|available)\b[^.\n]{0,40}", re.I)
 WANTS_COUNT = re.compile(r"\bhow many\b|\b(?:number|count|total) of\b|\baccepted papers?\b|\bpapers? accepted\b|\bsubmissions?\b", re.I)
 COUNTED = re.compile(r"(?<![\w.,-])\d[\d,]*(?:\.\d+)?\s+((?:[A-Za-z][\w-]*\s+){0,2}[A-Za-z][\w-]*)")
 TOTALS = re.compile(r"\b(?:in total|overall|altogether|a total of|total(?:l?ed|s)?)\b", re.I)
@@ -1077,7 +1098,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
     q, want = words(query), set(words(query)) | set(also)
     pool = []  # (slice number, unit number, its words, its text, tokens)
     for si, s in enumerate(page.slices):
-        if not MINOR.search(s.title) and not _repeated(page, s):
+        if not MINOR.search(s.title) and not _repeated(page, s) and not _menu(page, s):
             head, units = _units(s)
             pool += [(si, ui, words(f"{s.title} {head}") + words(u) * 2, u, est_tokens(u)) for ui, u in enumerate(units)]
     docs = [p[2] for p in pool]
@@ -1085,7 +1106,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
         return None
     ruling = bool(re.search(r"\w vs?\.? [A-Z]", asked))
     argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", asked, re.I))
-    counting = bool(WANTS_COUNT.search(asked))
+    counting, dating = bool(WANTS_COUNT.search(asked)), bool(WANTS_DATE.search(asked))
     money = bool(want & set(words("price pricing cost charge fee bill billing")))
     rarity = {t: math.log(1 + len(docs) / (1 + sum(t in d for d in map(set, docs)))) for t in want}
 
@@ -1095,10 +1116,15 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0)
     section = both([words(s.title) * 2 + words(s.content) for s in page.slices])
     names = [set(words(s.title.split(" > ")[-1])) for s in page.slices]
     score = []
-    for own, (si, _, _, text, _) in zip(both(docs), pool):
+    newest = bool(re.search(r"\b(?:newest|latest|current|most recent|LTS)\b", asked, re.I))
+    for own, (si, ui, _, text, _) in zip(both(docs), pool):
         x = 0.65 * own + 0.35 * section[si] + 0.3 * len(names[si] & want) / (len(names[si]) or 1)
         x += 0.45 * (argued and own > 0.35 and bool(FINDING.search(text))) + 0.4 * (money and own > 0 and bool(MONEY.search(text)))
         x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
+        if dating and own > 0.2 and find_date(text):
+            x += 0.25 + 0.3 * any(find_date(m[0]) for m in IS_DATED.finditer(text)) + 0.2 * (si < 3 and bool(find_date(text[:160])))
+        if newest and page.slices[si].kind == "table":  # such tables start with the newest
+            x *= 1 - 0.3 * ui / (len(docs) or 1)
         if counting and own > 0.2:  # a number standing right next to the thing being counted
             near = max((len(want & set(words(m[1]))) for m in COUNTED.finditer(text)), default=0)
             x += 0.3 * min(near, 2) + 0.35 * (near > 0 and bool(TOTALS.search(text)))
@@ -1171,6 +1197,7 @@ def _picked(page: Page, name: str) -> Slice | None:
             body = "\n".join(text)
             parts.append((f"{UGC_NOTE}\n" if s.ugc and UGC_NOTE not in body else "") + (f"{label}\n" if label and not body.startswith(label) else "") + body)
     text = "\n[...]\n".join(parts)
-    if page.title and coverage(words(page.title), words(text[:400])) < 0.7:  # a passage from the middle should still say what it is from
-        text = f"From: {page.title}\n{text}"
+    undated = "" if find_date(f"{page.title}\n{text}") else page.stated
+    if page.title and (undated or coverage(words(page.title), words(text[:400])) < 0.7):  # a passage from the middle should still say what it is from, and from when
+        text = f"From: {page.title}{f' ({undated})' if undated else ''}\n{text}"
     return Slice(name, "section", "Best passages for this question, from across the page", text, ugc) if parts else None
