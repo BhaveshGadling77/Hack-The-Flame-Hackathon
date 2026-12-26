@@ -30,6 +30,17 @@ def _key(cells: list[str]) -> str:
     return ""
 
 
+def called(lines: list[str], query: str) -> dict[int, str]:
+    """Row number -> its name, for the rows with a cell that is written out in the question: "x25519", "Domain Server". A word that many rows share ("tcp") names none of them."""
+    asked, cells = _plain(query), []
+    for line in lines:
+        cells.append({p for c in line.split(" | ")[:4] if 1 < len(p := _plain(MARKS.sub(" ", c)).strip()) <= 60 and re.search(r"[a-z]", p) and f" {p} " in asked and not set(words(p)) <= RANKS and p not in STOP})
+    count = {p: sum(p in c for c in cells) for c in cells for p in c}
+    found = {i: max(own, key=len) for i, c in enumerate(cells) if (own := [p for p in c if count[p] <= 3])}
+    longer = {p for p in found.values() if any(f" {p} " in f" {o} " and o != p for o in found.values()) and asked.count(f" {p} ") < 2}  # "Subnet Mask" is asked for, and not also "Mask"
+    return {i: p for i, p in found.items() if p not in longer}
+
+
 def named_rows(tables: list[tuple[str, str]], query: str, page_title: str = "") -> tuple[float, int, list[int]] | None:
     """(how well it fits, table number, row numbers) for the table that has rows and columns the question names, or None.
 
@@ -57,6 +68,11 @@ def named_rows(tables: list[tuple[str, str]], query: str, page_title: str = "") 
             hits.setdefault(plain, i)
         if not hits:
             continue
+        rows = [x.split(" | ") for x in lines[head + 1:]]
+        at = {next((j for j, c in enumerate(rows[i]) if _plain(_key([c])) == k), -1) for k, i in hits.items()}  # the column that holds the names
+        for i, p in called(lines[head + 1:], query).items():  # and names too short to be sure of on their own: "MX", "x25519"
+            if any(0 <= j < len(rows[i]) and _plain(MARKS.sub(" ", rows[i][j])).strip() == p for j in at) and f" {p} " not in hits and not any(f" {p} " in k for k in hits):
+                hits[f" {p} "] = i
         others = {k: i for k, i in hits.items() if not set(words(k)) <= known}  # in "2010 United States census" the country is not the row asked for
         hits, own_page = others or hits, not others
         names = set(words(" ".join(hits)))

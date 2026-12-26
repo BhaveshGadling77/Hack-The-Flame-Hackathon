@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl, urldefrag, urljoin, urlsplit
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag, XMLParsedAsHTMLWarning
 
 from . import accounts, charts, ledger, rows, grids
+from .rows import called
 from .jobs import job
 from .people import BIRTH, BORN, born, ties, names_person
 from .cases import CASE, COURTS_OWN, names_case, own_words, plain_law, separate_opinion, trusted
@@ -1212,6 +1213,10 @@ def focused_rows(s: Slice, query: str) -> Slice | None:
     scores = bm25(words(query), [words(r) for r in rows])
     top = max(scores, default=0)
     pick = sorted(sorted((i for i, v in enumerate(scores) if v >= top * 0.5 and v > 0), key=lambda i: -scores[i])[:12])
+    if named := called(rows, query):  # those called just what is asked for, and then the best one for each word they leave open
+        said = set(words(" ".join(named.values()))) | set(words(f"{s.title} {lines[head]}"))
+        left = {w: [i for i in pick if w in words(rows[i])] for w in set(words(query)) - said}
+        pick = sorted({*list(named)[:12], *(max(have, key=scores.__getitem__) for have in left.values() if 0 < len(have) <= 3)})[:14]
     if not pick or len(pick) > len(rows) * 0.5:
         return None
     name = f"{s.id.split('-')[0]}.rows.{','.join(map(str, pick))}"

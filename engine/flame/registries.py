@@ -12,6 +12,7 @@ ASKED = re.compile(r"\bIANA\b")
 PLAIN = set(words("iana registry registries assignment assignments assigned value values number numbers code codes name names list table reference references official type types parameter parameters"))
 # What IANA keeps besides the registries of protocols.
 OTHERS = [("https://www.iana.org/domains/root/db", "Root Zone Database", "Domain Names"), ("https://www.iana.org/time-zones", "Time Zone Database", ""), ("https://www.iana.org/numbers", "Number Resources", "")]
+IN_PARTS = "/service-names-port-numbers.xhtml"  # 15,000 entries, of which its page shows the first hundred. The same registry as one file has them all.
 index: list[tuple[str, str, str]] = []  # (address, what it is a registry of, the protocol it belongs to)
 
 
@@ -65,4 +66,5 @@ async def look_up(fetcher, query: str) -> list[Hit]:
     for score, url, title in best[:6]:
         if score > 0.75 * best[0][0]:
             found.setdefault(url, title)
+    found = {full: title for url, title in found.items() for full in ([url.replace(".xhtml", ".csv"), url] if url.endswith(IN_PARTS) else [url])}
     return [Hit(url, title, "", None, i, sure="The registry itself, at IANA") for i, (url, title) in enumerate(list(found.items())[:2])]

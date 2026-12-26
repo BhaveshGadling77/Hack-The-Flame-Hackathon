@@ -289,3 +289,14 @@ def test_the_registry_with_that_very_name_comes_before_registries_of_one_protoco
     from flame.registries import fitting
     entries = [("a", "ICMP Type Numbers", "Internet Control Message Protocol (ICMP) Parameters"), ("b", "UDP Option Kind Numbers", "User Datagram Protocol (UDP)"), ("c", "Assigned Internet Protocol Numbers", "Protocol Numbers")]
     assert fitting("IANA protocol numbers registry ICMP TCP UDP SCTP decimal", entries)[0][1] == "c"
+
+
+def test_rows_called_what_the_question_says_and_no_others():
+    from flame.page import Page, Slice, item_rows
+    from flame.rows import called
+    rows = ["1 | Subnet Mask | 4", "3 | Router | N", "6 | Domain Server | N", "29 | Mask Discovery | 1", "31 | Router Discovery | 1", "9 | tcp | 1", "8 | tcp | 1", "7 | tcp | 1", "5 | tcp | 1"]
+    assert set(called(rows, "subnet mask router domain server tcp tag")) == {0, 1, 2}
+    table = "Records > Types\nTYPE | Value | Meaning\n" + "\n".join(f"{n} | {i} | a kind of record" for i, n in enumerate(["AAAA", "MX", "TXT", "SOA", "CNAME", "LOC", "SRV", "CERT"]))
+    page = Page("https://pond.test/types", "Pond parameters", slices=[Slice("t1", "table", "Records > Types", table)])
+    got = item_rows(page, "pond record types registry AAAA MX TXT value").content
+    assert "| AAAA |" in got and "| MX |" in got and "| TXT |" in got and "SOA" not in got
