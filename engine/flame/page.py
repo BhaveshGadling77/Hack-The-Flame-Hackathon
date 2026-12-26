@@ -2,18 +2,20 @@
 import csv
 import io
 import json
+import math
 import re
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag
 
 from . import charts
 from .fetch import Reply
 from .guard import WEAK, is_attack, scrub, sentences, strip_invisible
-from .text import bm25, clip, est_tokens, past_date, slug, squash, words
+from .text import age_days, bm25, clip, coverage, est_tokens, find_date, past_date, slug, squash, words
 
 MAX_SLICE = 420  # tokens
+INLINE = 220  # a table up to this size is also shown inside its section
 UGC_NOTE = "[Written by site visitors, not by the site owner]"
 SKIP = {"script", "style", "template", "iframe", "object", "head", "title", "input", "select", "option", "textarea", "link", "meta", "noscript"}
 BLOCK = set(
@@ -24,6 +26,7 @@ TABBED = re.compile(r"tab|accordion|collaps|panel|faq|expand|toggle|carousel|sli
 OUTDATED = re.compile(
     r"\b(?:superseded|replaced) by\b|\bno longer (?:current|maintained|supported|in force|valid|applies|up to date)\b|"
     r"\b(?:this|you are (?:viewing|reading)|you're (?:viewing|reading)|these)\b[^.\n]{0,60}\b(?:archived|deprecated|outdated|out of date|obsolete|retired|withdrawn|superseded|repealed|older version|old version|previous version)\b|"
+    r"\b(?:is|are) not (?:updated|revised|kept up to date|maintained)\b(?! (?:in real|live|hourly|daily))|\bmay (?:be out of date|not be (?:current|up to date))\b|"
     r"\b(?:newer|latest|current) (?:version|edition|release|guide|page)\b[^.\n]{0,30}\b(?:available|here|is at|see)\b|^\W*(?:archived|deprecated|superseded|obsolete|outdated)\b", re.I)
 LOCKED = re.compile(
     r"\b(?:sign|log) ?in (?:to|or (?:register|sign up|join)|required|with)\b|\bplease (?:log|sign) ?in\b|\b(?:must|need to) (?:be )?(?:logged|log|signed|sign) ?in\b|"
@@ -63,9 +66,11 @@ class Page:
     successor: str | None = None
     next_page: str | None = None
     ads: int = 0
+    rendered: bool = False
+    quick: bool = False  # a fast read of a long PDF, not good enough to quote from
 
     def warn(self, code: str, detail: str):
-        if not any(w["code"] == code for w in self.warnings):
+        if not any(w["code"] == code and (code != "other" or w["detail"] == clip(detail, 300)) for w in self.warnings):
             self.warnings.append({"code": code, "detail": clip(detail, 300)})
 
     @property
@@ -119,14 +124,19 @@ def _apply_css(soup, css: str):
     """Attach stylesheet declarations we care about to elements, as data-ff-css."""
     css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
     css = re.sub(r"@(?:media|supports|keyframes|-webkit-keyframes|font-face|page|layer|container)[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}", "", css, flags=re.S)
-    for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
-        if not (_HIDE.search(body) or _COLOUR.search(body)) or re.search(r":|\*|@", selector):
+    present = {x for el in soup.find_all(True) for x in (el.name, *("." + c for c in el.get("class", [])), "#" + str(el.get("id")))}
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+        if not (_HIDE.search(body) or _COLOUR.search(body)):
             continue
-        try:
-            for el in soup.select(selector.strip())[:500]:
-                el["data-ff-css"] = el.get("data-ff-css", "") + ";" + body
-        except Exception:
-            continue
+        for selector in selectors.split(","):
+            needs = re.findall(r"[.#]?[\w-]+", re.sub(r"\[[^\]]*\]", "", selector))
+            if re.search(r":|\*|@", selector) or not all(n in present for n in needs):  # a cheap check that skips most of a big stylesheet
+                continue
+            try:
+                for el in soup.select(selector.strip())[:500]:
+                    el["data-ff-css"] = el.get("data-ff-css", "") + ";" + body
+            except Exception:
+                continue
 
 
 def _camouflaged(el) -> bool:
@@ -152,7 +162,7 @@ def _drop_hidden(soup, page: Page, rendered: bool):
     dropped = []
     external = bool(soup.select("link[rel~=stylesheet]"))
     for el in soup.find_all(True):
-        if el.decomposed or el.name in SKIP or el.find_parent("svg"):
+        if el.decomposed or el.name in SKIP:
             continue
         style = f"{el.get('data-ff-css', '')};{el.get('style', '')}"
         if rendered:
@@ -163,7 +173,7 @@ def _drop_hidden(soup, page: Page, rendered: bool):
                 hide, sure = True, not external
         classes = " ".join(el.get("class", []))
         reader_only = bool(re.search(r"\b(?:sr-only|visually-?hidden|screen-?reader(?:-text)?)\b", classes))
-        if not (hide or reader_only):
+        if not (hide or reader_only) or el.find_parent("svg"):
             continue
         text = strip_invisible(squash(el.get_text(" ")))
         attack = is_attack(text, hidden=True)
@@ -217,7 +227,7 @@ class Walker:
             is_ugc = ugc or bool(UGC.search(attrs)) or "Review" in str(c.get("itemtype", ""))
             is_alert = alert or c.get("role") in ("alert", "status", "note") or bool(
                 re.search(r"\b(?:alert|banner|notice|warning|callout|deprecat\w*|admonition)\b", attrs, re.I))
-            if name in ("nav", "footer") and not is_alert:
+            if (name in ("nav", "footer") or name == "header" and _masthead(c)) and not is_alert:
                 continue
             if name == "button" or "mw-editsection" in attrs:
                 continue
@@ -327,6 +337,11 @@ class Walker:
         cap = t.find("caption")
         self.blocks.append(Block("\n".join(" | ".join(r) for r in grid), kind="table", ugc=ugc,
                                  title=squash(cap.get_text(" ")) if cap else (t.get("aria-label") or ""), level=heads))
+
+
+def _masthead(el) -> bool:
+    """The bar with the site's name and a sign-in link, as opposed to an article's own header."""
+    return not el.find("h1") and not el.find_parent(["article", "main", "section"]) and len(squash(el.get_text(" "))) < 200
 
 
 def _span(cell, name) -> int:
@@ -444,7 +459,9 @@ def _assemble(blocks: list[Block], page: Page):
                 else:
                     body = (f"{name}\n" if name else "") + b.text
                 pending.append((b.kind, name, body + (f"\n{note}" if note else ""), ugc))
-                prose.append(Block(f"[{b.kind}: {b.title or 'see separate slice'}]"))
+                around = sum(est_tokens(x.text) for x in group if x.kind == "text" and x.text not in captions)
+                inline = around > 25 and est_tokens(b.text) <= INLINE  # the text explains the numbers, so keep them together
+                prose.append(Block(b.text if inline else f"[{b.kind}: {b.title or 'see separate slice'}]"))
             else:
                 prose.append(b)
         if any(b.kind == "text" and not b.text.startswith(("[table:", "[chart:")) for b in prose):
@@ -456,10 +473,36 @@ def _assemble(blocks: list[Block], page: Page):
                 add("section", head, "\n".join(([title] if title and title != page.title else []) + part), ugc)
         for item in pending:
             add(*item)
+            if item[0] == "table" and not ugc and (note := _row_notes(item[2])):
+                page.warn("other", note)
+
+
+ACTS_ON = re.compile(r"\b(?:suspend|repeal|revok|rescind|replac|supersed|withdr|cancel|annul|amend|correct|void)\w*", re.I)
+STARTS = re.compile(r"\b(?:takes? effect|effective|in force|valid from|applies from|start|commence)", re.I)
+
+
+def _row_notes(table: str) -> str:
+    """In a register, one row can switch another off, and a row can be adopted but not yet apply. Say so."""
+    rows = [[c.strip() for c in x.split(" | ")] for x in table.split("\n") if " | " in x]
+    if len(rows) < 3:
+        return ""
+    head, body = rows[0], rows[1:]
+    ids = [r[0] for r in body if re.search(r"\d", r[0]) and 2 < len(r[0]) < 30]
+    when = next((i for i, h in enumerate(head) if STARTS.search(h)), None)
+    notes = []
+    for r in body:
+        rest = " ".join(r[1:])
+        if ACTS_ON.search(rest) and (hit := [x for x in ids if x != r[0] and re.search(rf"(?<!\w){re.escape(x)}(?!\w)", rest)]):
+            notes.append(f"{r[0]} changes {', '.join(hit[:3])}: \"{clip(next(c for c in r[1:] if ACTS_ON.search(c)), 90)}\".")
+    for r in body:
+        d = find_date(r[when]) if when is not None and when < len(r) else None
+        if d and age_days(d) < 0:
+            notes.append(f"{r[0]} only takes effect on {d}.")
+    return clip("Rows here affect each other. " + " ".join(notes[:4]), 300) if notes else ""
 
 
 def parse_html(reply: Reply, css: str = "") -> Page:
-    page = Page(reply.url, status=reply.status)
+    page = Page(reply.url, status=reply.status, rendered=reply.rendered)
     raw = reply.text()
     soup = BeautifulSoup(raw, "lxml")
     title = soup.title.get_text(" ") if soup.title else ""
@@ -493,6 +536,18 @@ def parse_html(reply: Reply, css: str = "") -> Page:
                 page.links.append((url, clip(text, 120)))
     nxt = soup.select_one("link[rel~=next][href], a[rel~=next][href]") or next(
         (a for a in body.find_all("a", href=True) if re.fullmatch(r"\W*(?:next(?: page)?|older(?: posts| replies)?)\W*", a.get_text(" ").strip(), re.I)), None)
+    of = re.search(r"\bpage (\d+) of (\d+)\b", squash(body.get_text(" ")), re.I)
+    if nxt is None and (not of or int(of[1]) < int(of[2])):  # numbered pages with no "next" link
+        here = dict(parse_qsl(urlsplit(reply.url).query))
+        at = int(of[1]) if of else next((int(here[k]) for k in ("page", "p") if here.get(k, "").isdigit()), 1)
+        for a in body.find_all("a", href=True):
+            to = dict(parse_qsl(urlsplit(a["href"]).query))
+            if re.fullmatch(rf"\W*(?:page )?{at + 1}\W*", a.get_text(" "), re.I) and (of or str(at + 1) in (to.get("page"), to.get("p"))):
+                nxt = a
+                break
+        else:
+            if of:
+                page.warn("partial", f"This is page {of[1]} of {of[2]}, and no link to the next page was found.")
     if nxt is not None:
         target = urljoin(base_url, nxt["href"])
         if urlsplit(target)[:3] == urlsplit(reply.url)[:3] and target != reply.url:
@@ -505,7 +560,7 @@ def parse_html(reply: Reply, css: str = "") -> Page:
     blocks = w.blocks
     if not blocks:  # the page may be all nav/footer, or only noscript text
         w = Walker(page, base_url)
-        for n in body.find_all(["nav", "footer", "noscript"]):
+        for n in body.find_all(["header", "nav", "footer", "noscript"]):
             for c in list(n.children):
                 if isinstance(c, Tag):
                     w.walk(BeautifulSoup(f"<div>{c}</div>", "lxml"))
@@ -523,10 +578,12 @@ def parse_html(reply: Reply, css: str = "") -> Page:
         seen += 1
         if (b.alert or seen <= 6) and OUTDATED.search(b.text):
             page.outdated = True
-            page.successor = b.href
+            page.successor = b.href or max(((coverage(words(t), words(b.text)), u) for u, t in page.links if len(words(t)) > 1), default=(0, None), key=lambda p: p[0])[1]
+            if not b.href and page.successor and not any(u == page.successor and coverage(words(t), words(b.text)) > 0.6 for u, t in page.links):
+                page.successor = None
             text, hit = scrub(b.text)
             page.warn("outdated", ("The page says: " + clip(text, 170) if not hit else "The page says it is no longer current.")
-                      + (f" See {b.href}" if b.href and len(b.href) < 100 else ""))
+                      + (f" See {page.successor}" if page.successor and len(page.successor) < 100 else ""))
             break
     if newer is not None and not page.outdated:
         page.outdated, page.successor = True, urljoin(base_url, newer["href"])
@@ -540,6 +597,9 @@ def parse_html(reply: Reply, css: str = "") -> Page:
             re.search(r"/(?:log-?in|sign-?in|auth)\b", urlsplit(reply.url).path) and size < 900):
         page.locked = True
         page.warn("login_required", "This page needs a login. What came back is the sign-in screen, not the content.")
+        page.slices = page.slices or [Slice("s1-sign-in", "section", clip(page.title or "Sign-in screen", 110), squash(body.get_text(" "))[:300])]
+        for s in page.slices:  # "0 replies" on a sign-in screen must not read as a fact
+            s.content = f"[Sign-in screen. The real content is hidden, so counts and text here prove nothing.]\n{s.content}"
     elif lock and any(len(b.text) < 260 and LOCKED.search(b.text) for b in blocks if not b.ugc):
         page.warn("login_required", "Part of this page is only shown after signing in, so what is here may be incomplete.")
     if reply.status in (404, 410) or (size < 600 and MISSING.search(f"{page.title} {visible[:300]}") and not page.locked):
@@ -560,7 +620,7 @@ def parse_pdf(reply: Reply, quick: bool = False) -> Page:
     if quick or len(fast) > 40:  # layout analysis is slow, so only short documents get it
         return _finish_pdf(reply, fast.get_metadata_dict(), [
             Block(t, n, k) for n in range(min(len(fast), 60 if quick else 1500))
-            for k, t in [("heading", f"Page {n + 1}"), *(("text", x) for x in _paragraphs(fast[n].get_textpage().get_text_bounded().replace("\r", "").replace("\ufffe\n", "").replace("\ufffe", "")))]])
+            for k, t in [("heading", f"Page {n + 1}"), *(("text", x) for x in _paragraphs(fast[n].get_textpage().get_text_bounded().replace("\r", "").replace("\ufffe\n", "").replace("\ufffe", "")))]], quick)
     blocks = []
     with pdfplumber.open(io.BytesIO(reply.body)) as pdf:
         meta = pdf.metadata or {}
@@ -583,8 +643,8 @@ def parse_pdf(reply: Reply, quick: bool = False) -> Page:
     return _finish_pdf(reply, meta, blocks)
 
 
-def _finish_pdf(reply: Reply, meta: dict, blocks: list[Block]) -> Page:
-    page = Page(reply.url, status=reply.status, title=clip(str(meta.get("Title") or ""), 160))
+def _finish_pdf(reply: Reply, meta: dict, blocks: list[Block], quick: bool = False) -> Page:
+    page = Page(reply.url, status=reply.status, title=clip(str(meta.get("Title") or ""), 160), quick=quick)
     for b in blocks:
         if b.kind == "heading":
             b.level = 2
@@ -735,6 +795,8 @@ def get_slice(page: Page, slice_id: str) -> Slice | None:
     for s in page.slices:
         if s.id == slice_id:
             return s
+    if PICK.fullmatch(slice_id):
+        return _picked(page, slice_id)
     if m := ROWS.match(slice_id):
         s = next((s for s in page.slices if s.id.split("-")[0] == m[1]), None)
         if s:
@@ -751,10 +813,13 @@ def get_slice(page: Page, slice_id: str) -> Slice | None:
 MINOR = re.compile(r"(?:^|> )(?:references|see also|external links|further reading|gallery|bibliography|notes|related (?:articles|posts|content)|was this helpful)\b", re.I)
 
 
-def rank_slices(page: Page, query: str) -> list[tuple[float, Slice]]:
+def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[float, Slice]]:
     q = words(query)
     docs = [words(s.title) * 2 + words(s.content) for s in page.slices]
     scores = bm25(q, docs)
+    if also and scores:  # what the asker's job needs counts as much as the words of the question
+        extra = bm25(list(also), docs)
+        scores = [a / (max(scores) or 1) + 0.9 * b / (max(extra) or 1) for a, b in zip(scores, extra)]
     thin = [len(words(re.sub(r"\[image: [^\]]*\]", "", s.content.replace(s.title, "")))) < 6 for s in page.slices]
     lead = next((i for i, s in enumerate(page.slices) if not s.ugc and not thin[i] and s.tokens > 20), None)
     for i, s in enumerate(page.slices):
@@ -762,4 +827,135 @@ def rank_slices(page: Page, query: str) -> list[tuple[float, Slice]]:
             scores[i] *= 0.35
         elif i == lead:
             scores[i] *= 1.25  # the opening usually says what the page is about
+    for i, s in enumerate(page.slices):  # a table already shown inside its section should not come before it
+        if s.kind == "table" and _repeated(page, s):
+            for j, t in enumerate(page.slices):
+                if t.kind == "section" and all(r in t.content for r in s.content.split("\n")[1:]):
+                    scores[j] = max(scores[j], scores[i] * 1.01)
     return sorted(zip(scores, page.slices), key=lambda p: -p[0])
+
+
+# ---------------------------------------------------------------- the best passages of a long page
+
+PICK = re.compile(r"best(?:\.\w+:[\d,]+)+")
+FINDING = re.compile(
+    r"\bwe (?:\w+ )?(?:hold|conclude|decline|reject|affirm|reverse|overrule|agree|find|found|show|observed)\b|\b(?:court|panel|study|authors?|results?) (?:\w+ )?(?:held|holds|concluded?|found|finds|shows?|showed|suggests?|indicates?)\b|"
+    r"\bno (?:significant|evidence|difference)\b", re.I)
+UNIT = 85  # tokens
+QUANTITY = re.compile(r"\b\d[\d,.]*\s?(?:%|percent|hours?|days?|weeks?|months?|minutes?|seconds?|ms|[KMGT]i?B|kg|km|tonnes?|million|billion)(?!\w)", re.I)
+CONCLUDES = re.compile(r"\b(?:as a result|therefore|in short|in summary|overall|in total|(?:is|are) now)\b", re.I)
+EXAMPLE = re.compile(r"\bexamples?\b", re.I)
+MONEY = re.compile(r"[$€£₹¥]\s?\d|\b\d[\d,.]*\s?(?:USD|EUR|GBP|INR|dollars|euros)\b")
+
+
+def _repeated(page: Page, s: Slice) -> bool:
+    """A table that its own section already shows."""
+    rows = s.content.split("\n")[1:]
+    return s.kind == "table" and len(rows) > 1 and any(t.kind == "section" and all(r in t.content for r in rows) for t in page.slices)
+
+
+def _units(s: Slice) -> tuple[str, list[str]]:
+    """Cut a slice into passages of whole sentences or whole rows. Same slice, same cut, so an id can name them."""
+    lines = s.content.split("\n")
+    head = ""
+    if s.kind == "table":
+        at = next((i for i, x in enumerate(lines) if " | " in x), 0)
+        head, lines = "\n".join(lines[: at + 1]), lines[at + 1:]
+    elif lines and s.title.startswith(clip(lines[0], 45)):
+        head, lines = lines[0], lines[1:]
+    out, cur, columns = [], "", ""
+    for line in lines:
+        joint = "\n"
+        if s.kind != "table":
+            columns = "" if " | " not in line else columns or line
+        for part in (sentences(line) if est_tokens(line) > UNIT and s.kind != "table" else [line]):
+            if cur and est_tokens(cur) + est_tokens(part) > UNIT:
+                out.append(cur.removesuffix(f"\n{columns}") if columns else cur)
+                cur = f"{columns}\n{part}" if columns and part != columns else part  # rows make no sense without their column names
+            else:
+                cur = f"{cur}{joint}{part}" if cur else part
+            joint = " "
+    return head, out + [cur] if cur else out
+
+
+def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0) -> Slice | None:
+    """One slice holding the passages that together answer the question, wherever on the page they are."""
+    if sum(s.tokens for s in page.slices) < 900 or len(page.slices) < 3:
+        return None
+    budget = budget or (620 if also else 540)  # a job usually needs more than one fact
+    q, want = words(query), set(words(query)) | set(also)
+    pool = []  # (slice number, unit number, its words, its text, tokens)
+    for si, s in enumerate(page.slices):
+        if not MINOR.search(s.title) and not _repeated(page, s):
+            head, units = _units(s)
+            pool += [(si, ui, words(f"{s.title} {head}") + words(u) * 2, u, est_tokens(u)) for ui, u in enumerate(units)]
+    docs = [p[2] for p in pool]
+    if not any(want & set(d) for d in docs):
+        return None
+    argued = bool(re.search(r"\bv\.? |\b(?:case|court|ruling|opinion|study|paper|trial|claim|evidence)\b", query, re.I))
+    money = bool(want & set(words("price pricing cost charge fee bill billing")))
+    rarity = {t: math.log(1 + len(docs) / (1 + sum(t in d for d in map(set, docs)))) for t in want}
+
+    def both(texts):  # the question's words and the job's words count about equally
+        a, b = bm25(q, texts), bm25(list(also), texts) if also else [0] * len(texts)
+        return [x / (max(a) or 1) + 0.9 * y / (max(b) or 1) for x, y in zip(a, b)]
+    section = both([words(s.title) * 2 + words(s.content) for s in page.slices])
+    names = [set(words(s.title.split(" > ")[-1])) for s in page.slices]
+    score = []
+    for own, (si, _, _, text, _) in zip(both(docs), pool):
+        x = 0.65 * own + 0.35 * section[si] + 0.3 * len(names[si] & want) / (len(names[si]) or 1)
+        x += 0.45 * (argued and own > 0.35 and bool(FINDING.search(text))) + 0.4 * (money and own > 0 and bool(MONEY.search(text)))
+        x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
+        x *= (1 - 0.2 * si / len(page.slices)) * (0.6 if EXAMPLE.search(page.slices[si].title) else 1) * (0.5 if page.slices[si].ugc else 1)
+        score.append(x)
+    picked, seen, spent, left = [], set(), 0, set(range(len(pool)))
+    most = max(sum(rarity[t] for t in want & set(d)) for d in docs) or 1
+
+    def gain(i):
+        hits = want & set(docs[i])
+        new = sum(rarity[t] for t in hits - seen) / most
+        crowd = sum(pool[j][0] == pool[i][0] for j in picked)  # a third passage from one section adds less than a first from another
+        fact = money and bool(MONEY.search(pool[i][3])) and sum(bool(MONEY.search(pool[j][3])) for j in picked) < 3
+        return (score[i] * (0.8 if fact or new else 0.5) + 0.6 * new) * (0.75 if crowd > 1 else 1)  # and a new part of the question beats more of the same
+    while left:
+        i = max(left, key=gain)
+        if picked and gain(i) < (0.33 if also else 0.4) * score[picked[0]]:
+            break
+        left.discard(i)
+        if picked and spent + pool[i][4] > budget:
+            if spent > budget * 0.8:
+                break
+            continue
+        picked.append(i)
+        seen |= want & set(docs[i])
+        spent += pool[i][4]
+    chosen: dict[int, list[int]] = {}
+    for i in picked:
+        chosen.setdefault(pool[i][0], []).append(pool[i][1])
+    main = max(chosen, key=lambda si: sum(p[4] for i, p in enumerate(pool) if i in picked and p[0] == si))
+    inside = sum(pool[i][4] for i in picked if pool[i][0] == main)
+    if inside > 0.8 * spent and page.slices[main].tokens <= spent * 1.3:
+        return None  # one ordinary slice already does the job
+    name = "best" + "".join(f".{page.slices[si].id.split('-')[0].replace('.', '_')}:{','.join(map(str, sorted(us)))}" for si, us in sorted(chosen.items()))
+    return _picked(page, name) if len(name) <= 200 else None
+
+
+def _picked(page: Page, name: str) -> Slice | None:
+    parts, ugc = [], False
+    for ref, nums in re.findall(r"\.(\w+):([\d,]+)", name):
+        s = next((s for s in page.slices if s.id.split("-")[0].replace(".", "_") == ref), None)
+        if s is None:
+            return None
+        head, units = _units(s)
+        text, last = [], None
+        for n in (int(x) for x in nums.split(",") if x):
+            if n < len(units):
+                if last is not None and n != last + 1 and s.kind != "table":
+                    text.append("[...]")
+                text.append(units[n])
+                last = n
+        if text:
+            label = head or re.sub(r" \(\d+/\d+\): .*", "", s.title)
+            body = "\n".join(text)
+            parts.append((f"{UGC_NOTE}\n" if s.ugc and UGC_NOTE not in body else "") + (f"{label}\n" if label and not body.startswith(label) else "") + body)
+    return Slice(name, "section", "Best passages for this question, from across the page", "\n[...]\n".join(parts), ugc) if parts else None
