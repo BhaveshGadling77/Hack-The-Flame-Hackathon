@@ -131,5 +131,5 @@ def test_a_month_without_a_day_is_looked_back_from_its_end():
 def test_the_publisher_of_a_rule_owns_questions_about_it():
     from flame.find import _kept_by, _owns
     for query, site in (("WCAG 2.2 target size minimum", "w3.org"), ("GDPR Article 83 fines", "europa.eu"), ("text of the Twenty-second Amendment", "constitution.congress.gov"), ("the amendment to the zoning plan", ""), ("domestic ducks", "")):
-        assert _kept_by(query) == site, query
+        assert (_kept_by(query) or [""])[0] == site, query
     assert _owns("www.w3.org", "WCAG 2.2 target size minimum") and not _owns("wcag-help.example.com", "WCAG 2.2 target size minimum")

@@ -278,6 +278,13 @@ def test_the_manual_of_the_product_named_is_opened_first():
     assert _manuals([], ["quack"]) == []
 
 
+def test_the_manual_in_the_products_own_folder_comes_first():
+    """The search can put a page on Quack Nets first, whose text names Quack Boats as well."""
+    site = "https://docs.quack.example/"
+    hits = [Hit(site + "nets/reference/data-security.html", "Data security · Quack Boats Nets", "", None, 0), Hit(site + "boats/platform/pricing.html", "Pricing · Quack Boats", "", None, 1)]
+    assert _manuals(hits, words("Quack Boats"))[0] == site + "boats/platform/pricing.html"
+
+
 def test_the_part_of_a_title_that_names_the_product_says_which_product():
     need, names = jobs.job(_role("engineering")[0]), words("Quack Boats")
     page = lambda title: jobs.its_page(need, "https://docs.quack.com/a/quotas", title, names)

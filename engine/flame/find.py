@@ -20,7 +20,7 @@ from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
 from .page import FITS, RELATED, Page, _subject, answering_table, item_rows, states
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .standards import look_up as standards
-from .text import address_date, age_days, bm25, clip, coverage, squash, words
+from .text import address_date, age_days, amendment, bm25, clip, coverage, squash, words
 from .web import Hit, WebSearch, fill_search_url, read_results
 
 # What each kind of job usually needs from a page. The role's own words are always used too.
@@ -57,7 +57,7 @@ MANUAL = re.compile(r"//(?:[\w-]+\.)*(?:docs?|developers?|help|support|learn|ref
 ANNOUNCED = re.compile(r"//(?:[\w-]+\.)*(?:blogs?|news)\.|/(?:blogs?|news|newsroom|press)/", re.I)
 TRACKING = re.compile(r"([?&])(?:(?:utm_\w+|fbclid|gclid|msclkid|srsltid|mc_[ce]id|hs_amp|_hs(?:enc|mi)|refer|ref_src)=[^&#]*(?:&|(?=#|$)))+")  # who sent the visitor, not which page
 PLAN = re.compile(r"\b(?:(?:paid|pro|free|business|enterprise|teams?|premium|plus|basic|starter|standard)\s+)?(?:plans?|pricing|prices?|tiers?|subscriptions?)\b", re.I)
-SEARCH_PAGE = re.compile(r"[?&](?:s|search|keyword|search_query)=[^&]+|/search(?:/|\?|$)", re.I)
+SEARCH_PAGE = re.compile(r"[?&]redirect=no\b|\(disambiguation\)|[?&](?:s|search|keyword|search_query|srsearch)=[^&]+|/search(?:/|\?|$)|/api\.php\b", re.I)
 BACKSTAGE = re.compile(r"\bwikipedia\.org/wiki/(?:Talk|User|User_talk|Wikipedia|Wikipedia_talk|File|Category|Template|Template_talk|Portal|Help|Special|Draft|Module):", re.I)  # editors talking about an article
 QUIZ = re.compile(r"//(?:www\.)?(?:huggingface\.co/datasets|kaggle\.com/(?:datasets|code|competitions))/", re.I)
 PRINTED = re.compile(r"\.pdf\b", re.I)
@@ -81,7 +81,7 @@ class Finder:
         self.web = WebSearch(engine.fetcher)
         self.filings = Filings(engine.fetcher)
         self.editions = Editions(engine.fetcher)
-        self.releases = Releases(engine.fetcher, lambda url: engine.load(url, render=False))
+        self.releases = Releases(engine.fetcher, lambda url: engine.load(url, render=False), lambda q: self.web.search(q), lambda site, q: self.web.within(site, q))
         self.shut: set[str] = set()  # addresses that refused us
         self.preparing: set[asyncio.Task] = set()
 
@@ -198,12 +198,11 @@ class Finder:
 
         async def described() -> list[Hit]:
             """Someone the question describes without a name."""
-            return await laureates(self.engine.fetcher, query) or await person(self.engine.fetcher, load, query, self.web, seen) or await by_deed(self.engine.fetcher, load, query, seen)
+            return await laureates(self.engine.fetcher, query, seen) or await person(self.engine.fetcher, load, query, self.web, seen) or await by_deed(self.engine.fetcher, load, query, seen)
 
         if not role and not case:
             lookups += [encyclopedia(self.engine.fetcher, query, self.web), by_title(self.engine.fetcher, query), described(), standards(self.engine.fetcher, load, query, seen), registries.look_up(self.engine.fetcher, query)]
-            if site := _kept_by(query):
-                lookups.append(self.web.within(site, query))
+            lookups += [self.web.within(site, query) for site in _kept_by(query)] + [founding(query)]
 
         more: list[asyncio.Task] = []
 
@@ -211,6 +210,8 @@ class Finder:
             found = await lookup
             for h in found or []:
                 h.place = place
+                if h.dated:
+                    self.engine.dated[query] = h.dated
                 if h.sure:  # certain to be read, so start now instead of after the web search
                     self._prepare(h.url, full=False)
                 if h.then:  # the question never said this name, so its own search could not look for it
@@ -392,6 +393,8 @@ class Finder:
             body = "\n".join(own) if own else (page.text if page else "") or h.snippet
             if not h.sure and quotes_the_question(query, h.url, f"{h.snippet}\n{body}"):
                 continue  # a list of test questions with their answers is not a source for any of them
+            if page and "wikipedia.org/" in h.url and ("(disambiguation)" in title or re.search(r"\bmay (?:also )?refer to\b[^.\n]{0,30}:", body[:500])):
+                continue  # only a list of things that share a name
             cards.append({"hit": h, "page": page, "title": title, "body": body, "doc": words(title) * 3 + words(h.snippet) + words(body)[:6000],
                           "date": (page.date if page else None) or h.date or address_date(h.url)})
         if not cards:
@@ -761,7 +764,8 @@ def _manuals(hits: list[Hit], names: list[str]) -> list[str]:
     """One page each of up to three manuals, the best first. A manual that knows only half of the name is about something else."""
     about = {id(h): coverage(names, words(f"{h.title} {h.url}")) if names else 1.0 for h in hits}
     best: dict[str, str] = {}
-    for h in sorted(hits, key=lambda h: h.rank):
+    its_own = lambda h: any((part := set(words(x))) and part <= set(names) for x in urlsplit(h.url).path.split("/")[1:-1])  # /workers/ for "Cloudflare Workers", not /kv/ on the same site
+    for h in sorted(hits, key=lambda h: (not its_own(h), h.rank)):
         if about[id(h)] == max(about.values()):
             best.setdefault(contents.folders(h.url)[0], h.url)
     return list(best.values())[:3]
@@ -795,17 +799,30 @@ KEEPERS = [(re.compile(rf"\b(?:{names})\b"), site) for names, site in (
     ("W3C|WCAG|ARIA|SVG|XPath|XSLT|XQuery|RDF|SPARQL|SHACL|WebAuthn|WebRTC|CSS", "w3.org"),
     ("ECMAScript|JavaScript|HTML5?|DOM|WebAssembly", "developer.mozilla.org"),
     ("NIST|FIPS", "nist.gov"), ("Unicode|UTF-(?:8|16|32)", "unicode.org"), ("GDPR|(?:Digital (?:Services|Markets)|EU AI) Act", "europa.eu"),
-    (r"U\.?S\.? Constitution|(?:First|Second|Third|(?:[A-Z]\w+-)?(?:first|second|third|fifth|ninth)|[A-Z]\w+th) Amendment|\d+(?:st|nd|rd|th) Amendment", "constitution.congress.gov"),
+    (r"U\.?S\.? Constitution|(?:First|Second|Third|(?:[A-Z]\w+-)?(?:first|second|third|fifth|ninth)|[A-Z]\w+(?:-\w+)?th) Amendment|\d+(?:st|nd|rd|th) Amendment", "constitution.congress.gov archives.gov"),  # the first of them often refuses to answer
+    (r"(?:Linux|POSIX)\b.*\b(?:system calls?|syscalls?|man(?:ual)? pages?)|O_[A-Z]{4,}|(?:open|fork|clone|mmap|epoll_\w+|ioctl|socket)\([23]\)", "man7.org"),
+    (r"Universal Declaration of Human Rights|(?:UN|United Nations) Charter|Charter of the United Nations", "un.org"), ("Paris Agreement|Kyoto Protocol|UNFCCC", "unfccc.int"),
+    (r"\d+ (?:CFR|C\.F\.R)|Code of Federal Regulations", "ecfr.gov law.cornell.edu"), (r"\d+ (?:USC|U\.S\.C)|United States Code", "law.cornell.edu uscode.house.gov"),
     (r"(?:UK|United Kingdom|British)\b.*\bAct (?:1[89]|20)\d\d|Act (?:1[89]|20)\d\d\b.*\b(?:UK|United Kingdom)", "legislation.gov.uk"))]
 
 
-def _kept_by(query: str) -> str:
-    return next((site for names, site in KEEPERS if names.search(query)), "")
+def _kept_by(query: str) -> list[str]:
+    return next((sites.split() for names, sites in KEEPERS if names.search(query)), [])
+
+
+async def founding(query: str) -> list[Hit]:
+    """The National Archives' own transcript of the US Constitution, or of the amendment that is asked about."""
+    if "archives.gov" not in _kept_by(query):
+        return []
+    nth = amendment(query)
+    page, title = ("constitution-transcript", "The Constitution of the United States: A Transcription") if not nth else \
+        ("bill-of-rights-transcript", "The Bill of Rights: A Transcription") if nth <= 10 else ("amendments-11-27", "The Constitution: Amendments 11-27")
+    return [Hit(f"https://www.archives.gov/founding-docs/{page}", title, "", None, 0, sure="The National Archives' own transcript")]
 
 
 def _owns(name: str, query: str) -> bool:
     """The site carries the very name being asked about: cloudflare.com for Cloudflare, not mobilekitchens.com for a mobile kitchen."""
-    if (site := _kept_by(query)) and (name == site or name.endswith(f".{site}")):
+    if any(name == site or name.endswith(f".{site}") for site in _kept_by(query)):
         return True
     if any(name == site or name.endswith(f".{site}") for w in re.findall(r"[a-z0-9]+", query.lower()) for site in MAKERS.get(w, ())):
         return True
