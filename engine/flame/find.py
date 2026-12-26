@@ -13,17 +13,23 @@ from .web import Hit, WebSearch, fill_search_url, read_results
 
 # What each kind of job usually needs from a page. The role's own words are always used too.
 ROLES = [
-    (r"financ|account|procure|purchas|budget|buyer|cfo", "pricing cost price billing fee charge monthly invoice"),
+    (r"financ|account|procure|purchas|budget|buyer|cfo", "pricing cost price billing fee charge monthly minimum additional included overage invoice"),
     (r"sales|commercial", "pricing price per seat plan quote discount"),
-    (r"engineer|develop|program|devops|architect|sre|technical", "limits documentation api reference configuration memory cpu runtime"),
-    (r"secur|ciso|infosec|risk", "security isolation vulnerability patch sandbox encryption compliance threat model"),
+    (r"engineer|develop|program|devops|architect|sre|technical", "limits documentation api reference configuration memory cpu runtime timeout"),
+    (r"secur|ciso|infosec|risk", "security isolation isolate tenant vulnerability bug patch fix sandbox encryption compliance threat"),
     (r"legal|lawyer|counsel|complian|privacy", "terms policy regulation law compliance liability agreement"),
     (r"market|brand", "campaign audience positioning brand"),
     (r"support|customer success|helpdesk", "troubleshooting help guide fix"),
+    (r"disaster|emergency|relief|humanitarian|crisis", "crisis emergency disaster response relief humanitarian shelter displaced feeding"),
+    (r"event|festival|wedding|conference|venue", "event festival crowd vendor permit catering hire"),
+    (r"official|council|municipal|government|public|community|nonprofit|charity", "community programme training local public funding"),
     (r"doctor|nurse|clinic|medic|pharma", "clinical dosage treatment guideline patients"),
     (r"student|teacher|educat|beginner", "introduction explained tutorial lesson"),
     (r"journalist|report|research|analyst|academic", "data study statistics source report"),
 ]
+VAGUE = set(words("local large small plan planner setting set up team manager person someone lead head senior junior new open"))
+PRIMARY = re.compile(r"\b(?:statutes?|legislation|legislature|gazette|courts?|ordinances)\b", re.I)
+WANTS_TEST = re.compile(r"\b(?:real|actual|hands-on|independent|first-?hand)\b.{0,20}\b(?:tests?|data|results?|experience|numbers?)\b|\b(?:tested|measured|benchmark\w*|in practice)\b", re.I)
 LISTICLE = re.compile(r"\b(?:top|best)\s+\d+\b|\b\d+\s+(?:best|top)\b|\bultimate (?:guide|list)\b|\bbest\b.{0,40}\b(?:20\d\d|ranked|reviewed)\b", re.I)
 AFFILIATE = re.compile(r"affiliate|earn(?:s)? (?:a |us )?(?:small )?commission|sponsored (?:post|content|by)|paid partnership|we may (?:earn|receive|be compensated)", re.I)
 FIRSTHAND = re.compile(
@@ -56,12 +62,20 @@ class Finder:
             return {"results": []}
 
         order = _prerank(hits, query, role_words)
-        pages = await self._read(order[:16], account, max(start + 9.5, time.monotonic() + 5))
+        pages = await self._read(order[:24 if search_url else 16], account, max(start + 9.5, time.monotonic() + 5))
         extra = self._follow(pages, hits, query, search_url)
         if extra and time.monotonic() - start < 11:
             pages |= await self._read(extra, account, max(start + 14, time.monotonic() + 2.5))
             hits += extra
-        return {"results": self._rank(hits, pages, query, role, role_words, days)}
+        results = self._rank(hits, pages, query, role, role_words, days)
+        if role_words:  # /inspect is not told the role, so remember whose answer each page is
+            for r in results[:3]:
+                self.engine.asked.setdefault((r["url"], query), role_words)
+            if results:
+                self.engine.asked[(results[0]["url"], query)] = role_words
+            while len(self.engine.asked) > 2000:
+                del self.engine.asked[next(iter(self.engine.asked))]
+        return {"results": results}
 
     # -------------------------------------------------------- candidates
 
@@ -72,6 +86,11 @@ class Finder:
             strong = [w for w in raw if re.search(r"\d", w) or w[:1].isupper()]
             variants += [" ".join(strong[:4])] if strong else []
             variants += sorted(raw, key=len, reverse=True)[:3]
+        if role:  # a site's search only returns what we ask for, so ask for what this person needs
+            core = " ".join(w for w in raw if words(w))
+            mine = [w for w in re.findall(r"[\w-]+", role) if set(words(w)) - VAGUE]
+            hint = [w for w in _role(role)[1].split() if w not in role.lower()]
+            variants += [f"{core} {role}", *(f"{core} {w}" for w in mine[:5] + hint[:4])]
         variants = [v for v in dict.fromkeys(variants) if v.strip()]
         session = self.engine.fetcher.session(account, search_url)
 
@@ -121,13 +140,18 @@ class Finder:
             return {}
         self.shut -= {h.url for h in hits}
         done, late = set(), set(tasks)
+        best, grace = set(tasks[:6]), None
         while late and (left := deadline - time.monotonic()) > 0:
             # Once most pages are in, give the stragglers a moment, not the whole time limit.
-            enough = len(done) >= len(tasks) * 0.7
-            fresh, late = await asyncio.wait(late, timeout=min(left, 1.2) if enough else left, return_when=asyncio.ALL_COMPLETED if enough else asyncio.FIRST_COMPLETED)
+            # The most promising pages get a longer moment: losing one of those can cost the answer.
+            if grace is None and len(done) >= len(tasks) * 0.7:
+                grace = time.monotonic()
+            if grace is not None:
+                left = min(left, grace + (3.5 if best & late else 1.2) - time.monotonic())
+                if left <= 0:
+                    break
+            fresh, late = await asyncio.wait(late, timeout=left, return_when=asyncio.FIRST_COMPLETED)
             done |= fresh
-            if enough:
-                break
         for t in late:
             t.cancel()
         out = {}
@@ -176,6 +200,7 @@ class Finder:
             return []
         rel, docs = bm25(q, [c["doc"] for c in cards]), [c["doc"] for c in cards]
         for_role = bm25(role_words, docs) if role_words else [0] * len(cards)
+        for_role = [x * coverage(q, d) for x, d in zip(for_role, docs)]  # suiting the job only counts on pages about the question
         top, role_top = max(rel) or 1, max(for_role) or 1
         names = words(" ".join(_names(query)))
         copies = _copies(cards)
@@ -189,14 +214,20 @@ class Finder:
             tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) > 20 and not (paid and listicle)
             owner = _owns(name, query) and not listicle
             official = bool(OFFICIAL.search(name)) or owner
+            primary = not official and bool(PRIMARY.search(name.replace("-", " ")))  # where a rule itself is published, not talk about it
 
-            trust = 0.5 + 0.25 * official + 0.2 * tested + 0.05 * bool(c["date"]) - 0.2 * listicle - 0.2 * paid - 0.15 * (i in copies)
+            trust = 0.5 + 0.25 * official + 0.15 * primary + 0.2 * tested + 0.05 * bool(c["date"]) - 0.2 * listicle - 0.2 * paid - 0.15 * (i in copies)
             if page is None:
                 trust -= 0.15
             shut = h.url in self.shut
             cov = coverage(q, c["doc"])
             about = coverage(names, words(f"{c['title']}\n{c['body'][:1500]}")) if names else 0
-            score = 0.15 * coverage(q, words(c["title"])) + 0.3 * about + 0.15 * owner - 0.12 * (page is None) + 0.45 * rel[i] / top + 0.25 * cov + 0.35 * trust + 0.1 / (1 + h.rank / 3) + (0.4 * for_role[i] / role_top if role_words else 0)
+            score = 0.15 * coverage(q, words(c["title"])) + 0.3 * about + 0.25 * owner - 0.12 * (page is None) + 0.45 * rel[i] / top + 0.25 * cov + 0.35 * trust + 0.1 / (1 + h.rank / 3)
+            if names:
+                score += 0.15 * coverage(names, words(c["title"]))
+            if role_words:
+                score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
+            score += (0.25 if WANTS_TEST.search(query) else 0.05) * tested - 0.25 * (listicle or paid)
 
             if names and about == 1 and page:
                 why.append("is about the subject named, not just a mention")
@@ -207,6 +238,8 @@ class Finder:
                 why.append(f"fits the role: {clip(role, 60)}")
             if official:
                 why.append("official source")
+            elif primary:
+                why.append("appears to publish the rule itself")
             if tested:
                 why.append("reports first-hand testing")
             if i in copies:
@@ -243,6 +276,7 @@ class Finder:
             if (j := first_at.get(original)) is not None and j != i and j not in copies:
                 cards[i]["score"] = min(cards[i]["score"], cards[j]["score"] - 0.01)
         cards.sort(key=lambda c: -c["score"])
+        cards = cards[:5] + [c for c in cards[5:] if coverage(q, c["doc"]) >= 0.35]  # padding costs the agent tokens
         if days and any(c["date"] and age_days(c["date"]) <= days for c in cards):
             cards = [c for c in cards if not c["date"] or age_days(c["date"]) <= days]
         out = []
@@ -257,7 +291,7 @@ def _role(role) -> tuple[list[str], str]:
     if not role:
         return [], ""
     hint = next((h for pattern, h in ROLES if re.search(pattern, role, re.I)), "")
-    own = [w for w in words(role) if w not in {"local", "large", "plann", "setting", "up", "team", "manag", "person", "someone"}]
+    own = [w for w in words(role) if w not in VAGUE]
     return own * 2 + words(hint), hint
 
 
@@ -327,7 +361,8 @@ def _copies(cards) -> dict[int, str]:
             small = min(len(grams[i]), len(grams[j]))
             if _owner(cards[i]["hit"].url) == _owner(cards[j]["hit"].url) and i not in lists:
                 continue  # one publisher repeating itself is not a fake second opinion
-            if small >= 20 and j not in out and len(grams[i] & grams[j]) / small > 0.3 and cards[i]["hit"].url != cards[j]["hit"].url:
+            alike = 0.12 if i in lists and j in lists else 0.3  # the same picks in the same order is copying, even if reworded
+            if small >= 20 and j not in out and len(grams[i] & grams[j]) / small > alike and cards[i]["hit"].url != cards[j]["hit"].url:
                 out[i] = host(cards[j]["hit"].url)
                 break
     return out
