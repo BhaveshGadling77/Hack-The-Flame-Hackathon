@@ -10,7 +10,7 @@ def test_a_citation_is_turned_into_an_address():
     def shelf(q):
         return [h.url.removeprefix("https://static.case.law/") for h in by_citation(q)]
     assert shelf("Alder v. Finch, 12 F.3d 34 (9th Cir. 1994)") == ["f3d/12/html/0034-01.html"]
-    assert shelf("Alder v. Finch, 585 U.S. 296 (2018)") == ["us/585/html/0296-01.html"]
+    assert shelf("Alder v. Finch, 585 U.S. 296 (2018)") == ["us/585/html/0296-01.html", "https://www.govinfo.gov/content/pkg/USREPORTS-585/pdf/USREPORTS-585-296.pdf"]
     assert shelf("see 44 F. Supp. 2d 1007") == ["f-supp-2d/44/html/1007-01.html"]
     assert shelf("which 3 F grade steels are best") == [] == shelf("Alder v. Finch")
 
