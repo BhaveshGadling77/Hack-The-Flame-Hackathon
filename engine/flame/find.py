@@ -17,7 +17,7 @@ from .jobs import BESIDE, has_facts, its_page, job, later_need, subject
 from .laureates import look_up as laureates
 from . import contents, registries, roles, timeline, versions
 from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
-from .page import FITS, RELATED, Page, _subject, answering_table, item_rows, states, WALL
+from .page import FITS, RELATED, Page, _subject, answering_table, holds_lines, item_rows, states, WALL
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .standards import look_up as standards
 from .text import address_date, age_days, amendment, bm25, clip, coverage, squash, words
@@ -639,6 +639,8 @@ class Finder:
                     covered |= has(best)
             cards = lead + [c for c in cards if c not in lead]
         settled = [c for c in cards if _certain(c["hit"], c["page"], query)]
+        if any(c["page"].filing for c in settled):  # one report on several pages: first the one where the lines asked for stand under that name
+            settled.sort(key=lambda c: -holds_lines(c["page"], query))
         if len(settled) > 1:  # the publisher's own pages for exactly this. Anything else is one more thing to read and to doubt.
             cards = settled
         elif settled and settled[0]["page"].filing:  # an annual report can keep its statements in an exhibit: the page that has the lines comes first

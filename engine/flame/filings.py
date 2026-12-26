@@ -39,6 +39,7 @@ CACHE = Path(__file__).parent.parent / "logs" / "sec-companies.json"
 
 
 def _plain(name: str) -> str:
+    name = re.sub(r"\s*[/\\]\s*(?:[a-z]{2,3}\s*[/\\]?)?\s*$", "", name.lower())  # the state it is registered in: "INC / MA", "CORP/OH/"
     name = squash(re.sub(r"[^\w&/ ]", " ", re.sub(r"[.'’]", "", name.lower())))
     while (short := TAIL.sub("", name).strip()) and short != name:
         name = short
@@ -118,17 +119,17 @@ class Filings:
                 self.tickers.setdefault(ticker, (number, title))
 
     def company(self, query: str) -> tuple[int, str] | None:
-        text = f" {_plain_words(query)} | {_plain_words(re.sub(r"['’]", "", query))} "  # Nike's is Nike, but McDonald's is McDonalds
+        text = f" {_plain_words(query)} | {_plain_words(re.sub(r"['’]", "", query))} | {_plain_words(re.sub(r"\bCorporation\b", "Corp", query))} "  # Nike's is Nike, but McDonald's is McDonalds
         found = [(len(name), name, who) for name, who in self.names.items() if len(name) > 1 and f" {name} " in text]
         rest = FORM.sub(" ", re.sub(r"\b(?:FY|SEC|Form)\b|\bFY(?=\d)", " ", query))
         cased = bool(re.search(r"[A-Z]", rest[1:]) or re.match(r"\W*[A-Z]", rest))
         # Names of several words first. Of the others the earliest: "Microsoft Intelligent Cloud" is about Microsoft, not Intelligent Group.
         for _, name, who in sorted(found, key=lambda f: (0, -f[0]) if " " in f[1] else (1, text.index(f" {f[1]} "), -f[0])):
             # "dividends paid" is not about PAID Inc: a name is written like a name, unless the whole question is in small letters.
-            if cased and not any(re.search(r"[A-Z0-9]", m[0]) for m in re.finditer(rf"\b{re.escape(name.split(' ')[0])}", re.sub(r"[.'’]", "", query), re.I)):
-                continue
+            if cased and not any(re.search(r"[A-Z0-9]", m[0]) for m in re.finditer(rf"\b{re.escape(name.split(' ')[0])}", re.sub(r"[.'’]", "", query), re.I)) and who[1][:1].isupper():
+                continue  # but "lululemon athletica" and "monday.com" write themselves small
             # A company called "Target" must be written like a name, and not be an ordinary word of the question.
-            if " " in name or (name not in COMMON and len(name) > 3) or re.search(rf"\b{re.escape(name)}(?:'s|’s|,? (?:Inc|Corp|Co)\b)", query, re.I) and re.search(rf"\b{re.escape(name.capitalize())}\b", query) \
+            if " " in name or (name not in COMMON and len(name) > 3) or re.search(rf"\b{re.escape(name)}(?:'s|’s|,? (?:Inc|Corp|Corporation|Co|Company|Companies|Incorporated)\b)", query, re.I) and re.search(rf"\b{re.escape(name.capitalize())}\b", query) \
                     or re.match(rf"\W*(?:what (?:was|were|is) |per )?(?:the )?{re.escape(name.capitalize())}\b", query) or re.search(rf"\b{re.escape(name.upper())}\b", query):
                 return who
         by_ticker = lambda w: w in self.tickers and not FORM.fullmatch(w) and w.lower() not in OF_REPORTS and (FORM.search(query) or w not in INSTITUTIONS)
@@ -243,7 +244,7 @@ class Filings:
             files = [f["name"] for f in (await self._json(f"{folder}/index.json", 5))["directory"]["item"]]
         except Exception:
             return None
-        return next((f for f in files if re.search(r"ex(?:hibit)?[-_]?(?:x)?13(?:[-_.]?[01])?(?:[-_.x][\w-]*)?\.htm$", f, re.I) and not re.search(r"ex(?:hibit)?[-_]?13[2-9a]", f, re.I)), None)
+        return next((f for f in files if re.search(r"ex(?:hibit)?[-_]?(?:x)?13(?:[-_.]?[01])?(?:[-_.a-z][\w-]*)?\.htm$", f, re.I) and not re.search(r"ex(?:hibit)?[-_]?13(?:[2-9]|a(?!nn))", f, re.I)), None)
 
     async def _statement(self, folder: str, query: str) -> tuple[str, str] | None:
         """Newer filings also publish each statement as a small page of its own."""

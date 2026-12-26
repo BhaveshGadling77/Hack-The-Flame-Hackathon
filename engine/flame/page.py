@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urldefrag, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction, Tag, XMLParsedAsHTMLWarning
 
-from . import charts, ledger, rows, grids
+from . import accounts, charts, ledger, rows, grids
 from .jobs import job
 from .people import BIRTH, BORN, born, ties, names_person
 from .cases import CASE, names_case, plain_law, trusted
@@ -449,8 +449,9 @@ class Walker:
             return self.walk(t, ugc)
         if not rows or (not t.find("th") and max(len(r.find_all("td", recursive=False)) for r in rows) < 2):
             return self.walk(t, ugc)
-        if not t.find("th"):
-            cells = [[(self.cell(c, ugc), _span(c, "colspan")) for c in r.find_all("td", recursive=False)] for r in rows]
+        filed = "sec.gov/Archives/" in self.page.url  # some printers of company reports mark the column names as such, and split up the figures all the same
+        if not t.find("th") or filed:
+            cells = [[(self.cell(c, ugc), _span(c, "colspan")) for c in r.find_all(["td", "th"], recursive=False)] for r in rows]
             if ledger.looks_split(cells):
                 if text := ledger.tidy(cells):
                     self.blocks.append(Block(text, kind="table", ugc=ugc, title=t.get("aria-label") or "", level=1, filing=True))
@@ -1230,8 +1231,17 @@ def item_rows(page: Page, query: str) -> Slice | None:
         fit, name = answering_table(page, query)
         return get_slice(page, name) if fit >= FITS else None
     tables = [s for s in page.slices if s.kind == "table"]
-    found = ledger.line_items([(s.title, s.content) for s in tables], query, "" if STATEMENT_PAGE.search(page.url) else page.title.split(" 10-")[0])
+    named, whose = [(s.title, s.content) for s in tables], page.title.split(" 10-")[0]
+    found = accounts.statement_rows(named, query, whose) or ledger.line_items(named, query, "" if STATEMENT_PAGE.search(page.url) else whose)
     return get_slice(page, "+".join(f"{tables[n].id.split('-')[0]}.rows.{','.join(map(str, rows))}" for n, rows in found)) if found else None
+
+
+def holds_lines(page: Page, query: str) -> int:
+    """How surely a company report has the lines a question names: 2 if all of them stand in the statement they belong to, 1 if some do."""
+    if not page.filing:
+        return 0
+    named, whose = [(s.title, s.content) for s in page.slices if s.kind == "table"], page.title.split(" 10-")[0]
+    return 2 if accounts.statement_rows(named, query, whose, strict=True) else int(bool(accounts.statement_rows(named, query, whose)))
 
 
 def _rows(lines, head, pick) -> str:
