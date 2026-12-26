@@ -62,7 +62,8 @@ def test_site_name_bar_is_not_a_slice(call, site):
 
 
 def test_courts_own_site_is_the_source_for_a_judgment():
-    from flame.find import COURT, about_case
+    from flame.cases import COURT
+    from flame.find import about_case
     assert all(COURT.search(h) for h in ("ecf.ca8.uscourts.gov", "www.supremecourt.gov", "www.supremecourt.uk", "courts.state.example"))
     assert not any(COURT.search(h) for h in ("www.courtlistener.com", "law.justia.com", "tenniscourts-direct.com"))
     q = "Alder v. Finch, 12 F.3d 34 right to an interpreter"
