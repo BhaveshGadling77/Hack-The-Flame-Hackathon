@@ -6,9 +6,9 @@ import time
 from urllib.parse import quote
 
 from .text import STOP, squash, words
-from .web import Hit
+from .web import Hit, article_address
 
-ENCYCLOPEDIA = re.compile(r"(?:^|\.)(?:wikipedia\.org|britannica\.com)$")
+ENCYCLOPEDIA = re.compile(r"(?:^|\.)(?:wikipedia\.org|britannica\.com|thecanadianencyclopedia\.ca|biographi\.ca|encyclopedia\.com|nobelprize\.org)$")
 CHATTER = re.compile(r"(?:^|\.)(?:facebook|instagram|tiktok|pinterest|quora|threads|twitter|x|answers|brainly|chegg|coursehero|studocu|scribd)\.(?:com|net|in)$")
 COPIES_WIKIPEDIA = re.compile(r"(?:^|\.)(?:wikimili|wikiwand|alchetron|infogalactic|everybodywiki|dbpedia|wiki2|wikizero|kiddle)\.\w+$")
 
@@ -66,10 +66,22 @@ def phrases(query: str) -> list[str]:
 
 
 def article(title: str) -> str:
-    return "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_"), safe="()',!:")
+    return article_address("en.wikipedia.org", title)
 
 
 THERE: dict[str, bool] = {}  # titles already asked about
+
+
+async def is_article(fetcher, title: str) -> bool:
+    if title not in THERE:
+        try:
+            status = (await fetcher.request("HEAD", article(title), None, timeout=3)).status
+        except Exception:
+            return False
+        if status not in (200, 404):  # busy is not the same as missing, so don't remember it
+            return False
+        THERE[title] = status == 200
+    return THERE[title]
 
 
 async def by_title(fetcher, query: str) -> list[Hit]:
@@ -77,18 +89,7 @@ async def by_title(fetcher, query: str) -> list[Hit]:
 
     Asks for each address itself. Wikipedia's API would take them all at once, but allows a client without a contact address 10 requests a minute."""
     asked = list(dict.fromkeys(phrases(query) + subjects(query)))[:30]
-
-    async def exists(title: str) -> bool:
-        if title not in THERE:
-            try:
-                status = (await fetcher.request("HEAD", article(title), None, timeout=3)).status
-            except Exception:
-                return False
-            if status not in (200, 404):  # busy is not the same as missing, so don't remember it
-                return False
-            THERE[title] = status == 200
-        return THERE[title]
-    there = await asyncio.gather(*map(exists, asked))
+    there = await asyncio.gather(*(is_article(fetcher, t) for t in asked))
     q = set(words(query))
     found = sorted((t for t, ok in zip(asked, there) if ok), key=lambda t: -len(set(words(t)) & q))
     found = [t for t in found if " " in t or not any(f" {t} " in f" {o} " for o in found if o != t)]  # "Eiffel Tower", and not also "Tower"

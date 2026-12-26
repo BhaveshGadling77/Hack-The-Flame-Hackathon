@@ -5,7 +5,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
@@ -23,6 +23,27 @@ class Hit:
     ad: bool = False
     who: str = ""  # the person a question describes without naming them
     sure: str = ""  # why this is the original source: it was looked up by name, not found by searching
+    then: str = ""  # what to search for next, now that the name is known
+
+
+def article_address(host: str, title: str) -> str:
+    return f"https://{host}/wiki/" + quote(title.replace(" ", "_"), safe="()',!:/")
+
+
+def one_address(url: str) -> str:
+    """An old copy, the raw text or a preview of an encyclopedia article is still that article, so give the article itself."""
+    url = url.split("#")[0]
+    parts = urlsplit(url)
+    if not (site := re.fullmatch(r"([a-z-]{2,12})(?:\.m)?\.wikipedia\.org", parts.netloc.lower())):
+        return url
+    if parts.path.startswith("/wiki/"):
+        title = unquote(parts.path[6:])
+    elif m := re.match(r"/(?:api/rest_v1/page/[\w-]+|w/rest\.php/v1/page)/([^/]+)", parts.path):
+        title = unquote(m[1])
+    else:
+        title = dict(parse_qsl(parts.query)).get("title", "") if parts.path.endswith("/index.php") else ""
+    title = title.removeprefix(f"{site[1]}:")
+    return article_address(f"{site[1]}.wikipedia.org", title) if title else url
 
 
 def fill_search_url(template: str, query: str, role: str | None) -> list[str]:
@@ -92,6 +113,7 @@ class WebSearch:
     def __init__(self, fetcher):
         self.http = fetcher.http
         self.memo: dict[tuple, list[Hit]] = {}
+        self.arrived: dict[str, list[Hit]] = {}  # what each search has brought so far, while slower services are still busy
         self.last_error = ""
         self.free_turn = asyncio.Lock()
         self.refused: dict[str, float] = {}  # provider -> when it said the key is used up or not valid
@@ -124,9 +146,13 @@ class WebSearch:
             except Exception as e:
                 self._failed(fn, e)
                 return []
-            return [Hit(u.split("#")[0], squash(t or ""), squash(s or "")[:600], past_date(d), i)
-                    for i, (u, t, s, d) in enumerate(raw) if str(u).startswith("http")]
+            found = [Hit(one_address(u), squash(t or ""), squash(s or "")[:600], past_date(d), i)
+                     for i, (u, t, s, d) in enumerate(raw) if str(u).startswith("http")]
+            self.arrived.setdefault(query, []).extend(found)
+            return found
 
+        if len(self.arrived) > 500:
+            self.arrived.clear()
         stand_in = main and os.environ.get("YDC_API_KEY") and not self._willing(self._you)
         lists = await asyncio.gather(*(ask(f, k, 4.5) for f, k in self.providers), *([ask(self._you_free, "", 7)] if stand_in else []))
         hits = [h for found in reversed(lists) for h in found] if stand_in else [h for found in lists for h in found]
@@ -140,19 +166,17 @@ class WebSearch:
         key = (site, query)
         if key in self.memo:
             return self.memo[key]
-        for name, ask in (("YDC_API_KEY", self._you), ("BRAVE_API_KEY", self._brave), ("SERPER_API_KEY", self._serper)):
-            if not os.environ.get(name):
+        for name, ask in (("SERPER_API_KEY", self._serper), ("YDC_API_KEY", self._you), ("BRAVE_API_KEY", self._brave), ("EXA_API_KEY", self._exa),
+                          ("TAVILY_API_KEY", self._tavily), ("YDC_API_KEY", self._you_free)):
+            if not os.environ.get(name) or not self._willing(ask):
                 continue
+            only = {"site": site} if ask in (self._exa, self._tavily) else {}
             try:
-                if not self._willing(ask):
-                    if ask != self._you:
-                        continue
-                    ask = self._you_free
-                raw = await asyncio.wait_for(ask(f"site:{site} {query[:330]}", None, os.environ[name]), 7 if ask == self._you_free else 4.5)
+                raw = await asyncio.wait_for(ask(query[:330] if only else f"site:{site} {query[:330]}", None, os.environ[name], **only), 5 if ask == self._you_free else 4)
             except Exception as e:
                 self._failed(ask, e)
                 continue
-            hits = [Hit(u.split("#")[0], squash(t or ""), squash(s or "")[:600], past_date(d), i) for i, (u, t, s, d) in enumerate(raw) if netloc(str(u)).endswith(site)]
+            hits = [Hit(one_address(u), squash(t or ""), squash(s or "")[:600], past_date(d), i) for i, (u, t, s, d) in enumerate(raw) if netloc(str(u)).endswith(site)]
             if hits:
                 self.memo[key] = hits
                 return hits
@@ -196,18 +220,18 @@ class WebSearch:
         return [(r["url"], r.get("title"), " ".join([r.get("description") or "", *(r.get("extra_snippets") or [])]), r.get("page_age"))
                 for r in (d.get("web") or {}).get("results", [])]
 
-    async def _tavily(self, q, days, key):
-        body = {"query": q, "max_results": 12} | ({"time_range": _bucket(days)} if days else {})
+    async def _tavily(self, q, days, key, site=None):
+        body = {"query": q, "max_results": 12} | ({"time_range": _bucket(days)} if days else {}) | ({"include_domains": [site]} if site else {})
         d = await self._json("POST", "https://api.tavily.com/search", json=body, headers={"Authorization": f"Bearer {key}"})
         return [(r["url"], r.get("title"), r.get("content"), r.get("published_date")) for r in d.get("results", [])]
 
-    async def _exa(self, q, days, key):
+    async def _exa(self, q, days, key, site=None):
         d = await self._json("POST", "https://api.exa.ai/search", headers={"x-api-key": key},
-                             json={"query": q, "numResults": 12, "contents": {"highlights": True}})
+                             json={"query": q, "numResults": 10, "contents": {"highlights": True}} | ({"includeDomains": [site]} if site else {}))
         return [(r["url"], r.get("title"), " ".join(r.get("highlights") or []), r.get("publishedDate")) for r in d.get("results", [])]
 
     async def _serper(self, q, days, key):
-        d = await self._json("POST", "https://google.serper.dev/search", headers={"X-API-KEY": key}, json={"q": q, "num": 12})
+        d = await self._json("POST", "https://google.serper.dev/search", headers={"X-API-KEY": key}, json={"q": q, "num": 10})
         return [(r["link"], r.get("title"), r.get("snippet"), r.get("date")) for r in d.get("organic", [])]
 
 
