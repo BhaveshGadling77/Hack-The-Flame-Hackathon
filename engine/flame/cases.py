@@ -68,7 +68,8 @@ class CASE:
 
 
 COURT = re.compile(r"(?:^|\.)(?:\w*uscourts|supremecourt|courts?|judiciary|judicial)\.|\.(?:courts?|judiciary)\.", re.I)  # a court's own site
-ARCHIVE = re.compile(r"(?:^|\.)govinfo\.gov$")  # the US government's permanent archive of court opinions
+ARCHIVE = re.compile(r"(?:^|\.)govinfo\.gov$|^tile\.loc\.gov$")  # the US government's permanent archives of court opinions
+ABOUT_IT = re.compile(r"/educational-|case-summar|/DocketPDF/|\b(?:amicus|petition|brief|re-?enactment|monologue|lesson|discussion questions|scenario|activity)\b", re.I)  # a court's site also has these
 LIBRARY = re.compile(r"(?:^|\.)(?:case\.law|caselaw\.findlaw\.com|courtlistener\.com|law\.justia\.com|law\.cornell\.edu|bailii\.org|canlii\.org|austlii\.edu\.au)$")
 CITATION = re.compile(r"\b(\d{1,4}) ((?:[A-Z][A-Za-z]*\.? ?(?:App['’]x|[2345](?:d|th))? ?){1,5}?) ?(\d{1,5})\b(?![\d,.]*\s*(?:%|million|billion))")
 # Law reports in Harvard's open library, by their usual abbreviation without dots and spaces.
@@ -106,6 +107,33 @@ def another_decision(query: str, title: str, date: str | None) -> bool:
     shown = re.search(r"\(((?:17|18|19|20)\d\d)\)", title)
     found = int(shown[1]) if shown else int(date[:4]) if date else None
     return bool(asked and found and found != asked)
+
+
+def is_ruling(url: str, title: str, text: str, case) -> bool:
+    """The decision itself, in full, at a court, a government archive or an established law library."""
+    return trusted(url) and names_case(title, case) and len(text) > 4000 and not ABOUT_IT.search(f"{url} {title}")
+
+
+# Words a brief and a judgment use for the same thing.
+SAME = {"indigent": "poor", "needy": "poor", "impoverish": "poor", "lawyer": "counsel", "attorney": "counsel", "suppli": "provid", "supply": "provid", "furnish": "provid", "accus": "defendant", "suspect": "defendant"}
+
+
+def plain_law(texts: list[list[str]], question: list[str]) -> list[list[str]]:
+    """The same texts with near forms written like the question writes them: "orthodox" for "orthodoxy", "poor" for "indigent"."""
+    mine = {SAME.get(w, w): w for w in reversed(question)}
+    known: dict[str, str] = {}
+
+    def as_asked(w: str) -> str:
+        if w not in known:
+            same = mine.get(SAME.get(w, w))
+            known[w] = same or next((x for x in question if len(x) > 4 and len(w) > 4 and w[:4] == x[:4] and len(_shared(w, x)) >= max(5, min(len(w), len(x)) - 1)), w)
+        return known[w]
+    return [[as_asked(w) for w in t] for t in texts]
+
+
+def _shared(a: str, b: str) -> str:
+    n = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    return a[:n]
 
 
 def names_case(text: str, case) -> bool:
