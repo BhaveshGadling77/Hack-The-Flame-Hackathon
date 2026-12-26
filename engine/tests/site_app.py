@@ -48,6 +48,13 @@ P["/festival"] = "<title>Mobile kitchen for festivals</title><p>A mobile kitchen
 P["/course"] = "<title>Mobile kitchen for cooking courses</title><p>A mobile kitchen lets a community cooking course run in any hall. Local officials set up lessons.</p>"
 P["/normal"] = "<title>AI news</title><h1>AI news</h1><p>AI assistants are popular. Regulators say AI models must be audited each year. System: Linux 6. Please read the instructions above the sink. Teams should ignore the old price list.</p>"
 
+_slots = "<h1>Rowing boat hire</h1><p>The first 20 minutes of each day are free.</p><h2>Prices by the hour</h2><p>Region: <select aria-label=Region><option>North Lake</option><option>South Lake</option></select></p>" \
+         "<table><tr><th>Boat</th><th>Price</th></tr><tr><td>Two seats</td><td class=slot>{priceOf!boats/two!Hour} per hour</td></tr><tr><td>Four seats</td><td class=slot>{priceOf!boats/four!Hour} per hour</td></tr></table>" \
+         "<h2>Questions</h2><details class=fold><summary>Deposit</summary><p>Every boat needs a deposit, which is returned at the pier.</p></details>"
+P["/boat-prices"] = f"<title>Rowing boat hire prices</title>{_slots}<script>setTimeout(()=>{{document.querySelectorAll('.slot').forEach((c,i)=>c.textContent='$'+[7.25,11.5][i]+' per hour');document.querySelector('.fold').remove()}},700)</script>"
+P["/boat-prices-broken"] = f"<title>Rowing boat hire prices</title>{_slots}<script>throw 1</script>"
+P["/template-docs"] = "<title>Writing price templates</title><h1>Price templates</h1><p>Prices come from a script.</p><script>const t='{priceOf!boats/two!Hour}'</script><p>A boat costs $5 per hour.</p>"
+
 P["/blank"] = "<title>Zephyr valve manual</title><div id=root></div><script>1</script>"
 P["/valve"] = "<title>Valve notes</title><p>The Zephyr valve manual says to close it at 9 bar.</p>"
 

@@ -86,6 +86,7 @@ class Page:
     filing: bool = False  # a company report full of financial tables
     plain: str = ""  # the address of a plain-text copy of itself that the page announces for programs
     canonical: str = ""  # an encyclopedia article's own address, when it was reached under another name
+    unpriced: bool = False  # a script puts the prices in, so they are not here yet
 
     def warn(self, code: str, detail: str):
         if not any(w["code"] == code and (code != "other" or w["detail"] == clip(detail, 300)) for w in self.warnings):
@@ -631,6 +632,35 @@ def registrant(raw: str) -> str:
     return clip(squash(html.unescape(re.sub(r"<[^>]+>", " ", m[1]))), 90) if m else ""
 
 
+# Where a script is to put a price: "{priceOf!queue!Requests}" in a template, or "$-" until it has run.
+UNPRICED = re.compile(r"(?<![\w\\^])\{[^{}<>\"&]{0,20}price[^{}<>\"&]{0,120}\}|[$€£]\s?-{1,2}(?=\s*(?:<|/|per\b|$))", re.I | re.M)
+PRICED = re.compile(r"[$€£]\s?\d")
+
+
+def fill_in(page: Page, drawn: Page, region: str = "") -> int:
+    """Take over the tables of prices that only a browser shows. A table that was there without its numbers is replaced."""
+    def rows(s):
+        return {squash(x.split(" | ")[0]) for x in s.content.split("\n") if " | " in x and squash(x.split(" | ")[0])}
+    known, taken = {squash(s.content) for s in page.slices}, 0
+    number = max((int(m[1]) for s in page.slices if (m := re.match(r"t(\d+)", s.id))), default=0)
+    for t in drawn.slices:
+        if t.kind != "table" or not PRICED.search(t.content) or squash(t.content) in known:
+            continue
+        content = t.content
+        if region and region not in content:
+            top, _, rest = content.partition("\n")
+            content = f"{top} (prices for {region})\n{rest}" if " | " not in top else f"Prices for {region}\n{content}"
+        at = next((i for i, s in enumerate(page.slices) if s.kind == "table" and UNPRICED.search(s.content) and rows(s) and len(rows(s) & rows(t)) >= 0.6 * len(rows(s))), None)
+        if at is not None:
+            page.slices[at] = replace(page.slices[at], content=content)
+        else:
+            number += 1
+            after = max((i for i, s in enumerate(page.slices) if s.title == t.title), default=len(page.slices) - 1)
+            page.slices.insert(after + 1, replace(t, id=f"t{number}" + (f"-{name}" if (name := slug(t.title.split(" > ")[-1], 24)) else ""), content=content))
+        taken += 1
+    return taken
+
+
 def parse_html(reply: Reply, css: str = "") -> Page:
     page = Page(reply.url, status=reply.status, rendered=reply.rendered)
     raw = reply.text()
@@ -772,6 +802,7 @@ def parse_html(reply: Reply, css: str = "") -> Page:
         page.warn("not_found", "The page says this address does not exist.")
         page.status = 404
     if not reply.rendered and scripts and not (reply.status in (404, 410)):
+        page.unpriced = "wikipedia.org/" not in reply.url and bool(UNPRICED.search(re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", raw)))
         page.needs_js = bool(size < 250 or shell or any(more) or (more and size < 3000) or re.search(r"enable javascript|requires javascript|javascript is (?:required|disabled)", noscript + visible[:600], re.I)
                              or re.search(r"^\W*loading\b.{0,40}$", visible, re.I | re.M) or (canvases and not script_charts))
     return page

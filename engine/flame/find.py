@@ -276,6 +276,7 @@ class Finder:
         promising = {t for i, (t, h) in enumerate(reading.items()) if i < 6 or h.sure or official_copy(h.url) or OFFICIAL.search(host(h.url))}
         room, followed, fresh = 8 if search_url else 4, False, {}
         steps = 0 if search_url or days_or_role else 5  # pages of the subject's own site
+        priced = 0
         looking = set(late)
         while (reading or looking) and (left := start + LAST_MOMENT - time.monotonic()) > 0:
             pause = left if followed else max(0.01, min(left, start + LINKS_BY - time.monotonic()))
@@ -296,6 +297,9 @@ class Finder:
                         self.shut.add(h.url)
                 elif not (page := t.result()).blank or page.locked or page.status in (404, 410):
                     pages[h.url] = page
+                    if page.unpriced and t in promising and priced < 2:  # that takes a browser several seconds, so start while the others are read
+                        priced += 1
+                        self._prepare(urldefrag(page.url)[0], account)
                     if t in promising or h in first or h.title == OWN_SITE:
                         fresh[h.url] = page
                 else:  # loaded but blank: not evidence of anything

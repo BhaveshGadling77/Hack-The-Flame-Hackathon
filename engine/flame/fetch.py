@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
 
@@ -15,6 +16,11 @@ from .names import Backend, Names
 UA = "Mozilla/5.0 (compatible; FlameEngine/0.1; search engine for agents)"
 MAX_BYTES = 30_000_000
 TEST_SITES = ".sites.hack.produck.dev"
+# Other companies' scripts that count visitors, show ads or ask for consent. They say nothing about what is on the page, and waiting for them often doubles the time.
+TRACKERS = re.compile(
+    r"analytics|doubleclick|googletagmanager|googlesyndication|googleadservices|adservice|adsystem|adobedtm|adobedc|omtrdc|demdex|everesttech|facebook|fbcdn|hotjar|clarity\.ms|segment\.(?:io|com)|mixpanel|amplitude|"
+    r"optimizely|newrelic|nr-data|sentry|datadoghq|bat\.bing|licdn|linkedin|ads-twitter|tiktok|quantserve|quantcount|scorecardresearch|criteo|taboola|outbrain|marketo|mktoresp|hs-(?:scripts|banner)|drift|intercom|onetrust|cookielaw|"
+    r"trustarc|cookiebot|usercentrics|didomi|privacy-mgmt|wcpstatic|shortbread|clientlogger|clrt\.ai|marketing\.aws\.dev|telemetry|pixel|beacon", re.I)
 
 
 class Blocked(Exception):
@@ -268,9 +274,12 @@ class Fetcher:
                 self._browser = await self._pw.chromium.launch(channel="chrome", headless=True)
             return self._browser
 
-    async def render(self, url: str, session: Session | None = None, budget: float = 9) -> Reply:
+    async def render(self, url: str, session: Session | None = None, budget: float = 9, until: str = "") -> Reply:
+        """The page as a browser shows it. `until` is JavaScript that says whether what we came for is there."""
         await self.check(url)
+        site = ".".join(host(url).split(".")[-2:])
         async with self._render_slots:
+            begun = time.monotonic()
             context = await (await self.browser()).new_context(
                 user_agent=UA, service_workers="block", accept_downloads=False, viewport={"width": 1280, "height": 1600})
             try:
@@ -282,7 +291,8 @@ class Fetcher:
 
                 async def gate(route):
                     try:
-                        if route.request.resource_type in ("image", "media", "font"):
+                        asked = host(route.request.url)
+                        if route.request.resource_type in ("image", "media", "font") or not asked.endswith(site) and TRACKERS.search(asked):
                             return await route.abort()
                         await self.check(route.request.url)
                         await route.continue_()
@@ -296,16 +306,22 @@ class Fetcher:
                 page = await context.new_page()
                 page.on("dialog", lambda d: asyncio.ensure_future(d.dismiss()))
                 response = await page.goto(url, wait_until="domcontentloaded", timeout=budget * 1000)
-                await self._settle(page, min(5, budget / 2))
-                for _ in range(6):
+                if until:
+                    try:
+                        await page.wait_for_function(until, timeout=max(1, min(budget / 2, begun + budget - 1.5 - time.monotonic())) * 1000)
+                    except Exception:
+                        pass  # then it is judged on what there is
+                await self._settle(page, 1 if until else min(5, budget / 2))
+                for _ in range(0 if until else 6):
                     if not await page.evaluate(CLICK_MORE):
                         break
                     await self._settle(page, 1.5)
+                region = await page.evaluate(REGION) if until else ""
                 charts = await page.evaluate(READ_CHARTS)
                 await page.evaluate(MARK_HIDDEN)
                 html = await page.content()
                 return Reply(page.url, response.status if response else 200,
-                             {"content-type": "text/html; charset=utf-8"}, html.encode(), True, charts)
+                             {"content-type": "text/html; charset=utf-8"}, html.encode(), True, charts, meta={"region": region})
             finally:
                 await context.close()
 
@@ -329,6 +345,17 @@ CLICK_MORE = r"""()=>{
     if(b.dataset.ffClicked==='3'||b.disabled||b.type==='submit'&&b.form) continue;
     if(re.test(b.innerText||'')&&b.offsetParent){b.dataset.ffClicked=String(+(b.dataset.ffClicked||0)+1);b.click();return true}
   } return false}"""
+
+# More prices in the page's tables than the page had without its scripts, and no place left where one is still to come.
+PRICES_IN = r"""()=>{const t=[...document.querySelectorAll('table,[role=table]')].map(x=>x.innerText).join('\n');
+  return (t.match(/[$€£]\s?\d/g)||[]).length>%d&&!/\{[^{}]*price|[$€£]\s?-{1,2}(?!\d)/i.test(t)}"""
+
+# Prices often differ by region. This is the one the page has chosen, as its menu shows it.
+REGION = r"""()=>{
+  const menus=[...document.querySelectorAll('select')].map(s=>[s.options[s.selectedIndex]?s.options[s.selectedIndex].text:'',(s.getAttribute('aria-label')||'')+s.id+s.name])
+    .concat([...document.querySelectorAll('[aria-haspopup=listbox],[role=combobox],button[aria-haspopup]')].map(b=>[b.innerText||b.value||'',b.getAttribute('aria-label')||'']));
+  const hit=menus.map(([v,n])=>[v.trim(),n]).find(([v,n])=>v&&v.length<40&&(/region/i.test(n)||/^(?:US|EU|UK|Asia|Europe|Canada|Africa|Middle East|South America|Central|East|West|North|South)\b/.test(v)));
+  return hit?hit[0]:''}"""
 
 READ_CHARTS = r"""()=>{
   const out=[];

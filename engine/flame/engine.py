@@ -11,10 +11,10 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from urllib.parse import urldefrag, urljoin
 
-from .fetch import Blocked, Fetcher, Reply, host, netloc
+from .fetch import PRICES_IN, Blocked, Fetcher, Reply, host, netloc
 from .guard import scrub
 from .large import LargePdf
-from .page import RELATED, Page, Slice, as_tables, best_passages, parse_plain_copy, focused_rows, item_rows, get_slice, is_pdf, moved_to, parse, rank_slices, thread_note
+from .page import PRICED, RELATED, Page, Slice, as_tables, best_passages, fill_in, parse_plain_copy, focused_rows, item_rows, get_slice, is_pdf, moved_to, parse, rank_slices, thread_note
 from .reference import ENCYCLOPEDIA
 from .jobs import subject
 from .text import clip, coverage, est_tokens, find_date, words
@@ -24,6 +24,7 @@ MAX_OUTLINE = 24  # without a question: what is on the page
 SMALL = 8  # a page with no more slices than this is listed in full
 NEXT_BEST = 2  # with one: this many slices after the answer. Everything an agent is sent costs it tokens, and the last entry leads to the rest.
 SAME_MOMENT = 1.5  # seconds
+FILL_BY = 15  # seconds a page may take altogether when a browser has to put its prices in. Callers wait 20
 # Official documents that never change once published. They are kept on disk, so a slow archive is only waited for once.
 PERMANENT = re.compile(r"^https://(?:www\.)?(?:sec\.gov/Archives/|govinfo\.gov/content/pkg/|static\.case\.law/|aclanthology\.org/[^?]+\.pdf$)")
 SHELF = Path(__file__).parent.parent / "logs" / "documents"
@@ -112,6 +113,7 @@ class Engine:
         return page
 
     async def _load(self, url, session, render, full, base=None, again=False) -> Page:
+        begun = time.monotonic()
         page = replace(base, slices=list(base.slices), warnings=list(base.warnings), links=list(base.links)) if base else await self._read(url, session, render, not full, again)
         if page.locked and session and session.allows(url) and await self.fetcher.login(session):
             page = await self._read(url, session, render, not full, again=True)
@@ -120,7 +122,21 @@ class Engine:
             if note := thread_note(page):
                 page.warn("other", note)
             self._note_changes((url, session.key if session else ""), page)
+            if page.unpriced and not page.rendered and (left := FILL_BY - (time.monotonic() - begun)) > 3:
+                await self._fill(page, session, left)
         return page
+
+    async def _fill(self, page: Page, session, left: float):
+        """A script puts the prices into this page, so take them from a browser. The text we have is kept: a browser hides the parts that are folded up."""
+        have = sum(len(PRICED.findall(s.content)) for s in page.slices if s.kind == "table")
+        try:
+            drawn = await asyncio.wait_for(self.fetcher.render(page.url, session, budget=left - 1, until=PRICES_IN % have), left)
+            if fill_in(page, await self._parse(drawn), drawn.meta.get("region") or ""):
+                return
+        except Exception:
+            pass
+        if not PRICED.search(page.text):
+            page.warn("partial", "A script puts the prices into this page and that failed, so they are missing here.")
 
     async def _get(self, url: str, session=None) -> Reply:
         """One download serves everyone who wants the document at that moment, and a large one is kept for a few minutes."""
