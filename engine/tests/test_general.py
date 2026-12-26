@@ -1,6 +1,7 @@
 """Rules that hold for any page, product or person. Every name and number here is made up."""
 from flame import jobs, laureates, versions
-from flame.find import _role
+from flame.find import Finder, Hit, _manuals, _names, _role
+from flame.text import words
 from flame.page import Page, Slice, _memo, _signpost, as_tables, best_passages, get_slice
 
 
@@ -200,3 +201,92 @@ def test_a_copy_on_another_site_is_not_taken_for_the_page():
     from flame.page import parse_html
     page = parse_html(Reply("https://docs.quack.com/docs/limits", 200, {"content-type": "text/html"}, EMPTY.replace(b'href="/docs/limits.md"', b'href="https://elsewhere.com/limits.md"')))
     assert page.plain == ""
+
+
+def test_why_someone_looks_is_not_what_it_is_about():
+    officer = _role("security")[0]
+    for asked in ("Quack Boats launch review", "Quack Boats production readiness assessment", "Quack Boats vendor due diligence checklist", "Quack Boats pre-launch check"):
+        assert jobs.subject(asked, officer) == "Quack Boats"
+    for asked in ("production readiness software", "vendor assessment template", "Quack Boats launch pads", "Quack Boats code review", "Quack Boats"):
+        assert jobs.subject(asked, officer) == asked
+    assert jobs.subject("Quack Boats launch review", []) == "Quack Boats launch review"  # without a job it may be the very thing asked about
+
+
+def _sea(url, title, *parts):
+    slices = [Slice(id=f"s{i}", kind="section", title=title, content=c) for i, c in enumerate(parts, 1)]
+    return Page(url=url, status=200, title=title, slices=slices)
+
+
+def test_a_page_on_one_kind_of_a_product_does_not_win_by_repeating_the_occasion():
+    general = _sea("https://docs.quack.com/boats/latest/security-encryption-at-rest.html", "Data encryption at rest for Quack Boats - Quack Boats",
+                   "Quack Boats always encrypts data at rest. You can optionally use a customer managed key.", "Keys are kept in the harbour. " * 20)
+    kind = _sea("https://docs.quack.com/boats/latest/ferry-boats-encryption.html", "Encryption at rest for Ferry Boats - Quack Boats",
+                "Quack Boats encrypts Ferry Boats at rest. You can use a customer managed key.", "The key policy is read when a boat launches. A launch without a key fails, and every launch is encrypted. " * 30)
+    pages = {p.url: p for p in (kind, general)}
+    hits = [Hit(p.url, title=p.title, snippet=p.slices[0].content, rank=n) for n, p in enumerate(pages.values())]
+    officer = _role("security")[0]
+    finder = Finder.__new__(Finder)
+    finder.shut = set()
+    asked = jobs.subject("Quack Boats launch review", officer)
+    assert [r["url"] for r in finder._rank(hits, pages, asked, "security", officer, None, 5)][0] == general.url
+
+
+def _first(asked, role, *pages):
+    role_words = _role(role)[0]
+    finder = Finder.__new__(Finder)
+    finder.shut = set()
+    hits = [Hit(p.url, title=p.title, snippet=p.slices[0].content, rank=n) for n, p in enumerate(pages)]
+    return [r["url"] for r in finder._rank(hits, {p.url: p for p in pages}, asked, role, role_words, None, 5)]
+
+
+def test_a_name_at_the_start_is_a_name():
+    assert _names("QuackCloud pricing") == ["QuackCloud"]
+    assert _names("Quackle") == ["Quackle"]
+    assert _names("Pricing of boats") == []
+
+
+def test_the_main_site_comes_before_its_regional_twin():
+    prices = "Quack Boats has 1 million free trips a month. After that a trip costs $0.20 per million. You pay only for what you use. " * 3
+    twin = _sea("https://www.quack.eu/boats/pricing/", "Quack Boats Pricing", prices.replace("$", "€"))
+    twin.date = "2024-01-01"
+    main = _sea("https://quack.com/boats/pricing", "Quack Boats Pricing", prices)
+    more = _sea("https://docs.quack.com/boats/start", "Start with Quack Boats", "Quack Boats float. " * 30)
+    assert _first("Quack Boats", "finance", twin, main, more)[0] == main.url
+
+
+def test_a_page_on_the_parent_product_is_not_the_page_on_the_product_named():
+    need, names = jobs.job(_role("engineering")[0]), words("Quack Boats Locker")
+    own = jobs.its_page(need, "https://docs.quack.com/locker/limits", "Limits - Quack Boats Locker", names)
+    parent = jobs.its_page(need, "https://docs.quack.com/boats/limits", "Limits - Quack Boats", names)
+    assert own == 1 and parent < 0.5
+
+
+def test_what_a_store_or_a_task_is_limited_to_are_facts_too():
+    store = jobs.has_facts(jobs.job(_role("engineering")[0]), "Key size | 512 bytes\nValue size | 25 MiB")
+    task = jobs.has_facts(jobs.job(_role("security")[0]), "Each workload runs on an isolated environment.")
+    assert store > 0 and task > 0
+
+
+def test_the_manual_of_the_product_named_is_opened_first():
+    ferry, boats = "https://docs.quack.com/ferry/guide/", "https://docs.quack.com/boats/guide/"
+    hits = [Hit(boats + "limits.html", title="Limits - Quack Boats", rank=0), Hit(ferry + "limits.html", title="Limits - Quack Ferry", rank=1),
+            Hit(boats + "old.html", title="Old - Quack Boats", rank=9)]
+    assert _manuals(hits, words("Quack Boats")) == [boats + "limits.html"]
+    assert _manuals(hits, []) == [boats + "limits.html", ferry + "limits.html"]  # found again further down, but still the first
+    assert _manuals([], ["quack"]) == []
+
+
+def test_the_part_of_a_title_that_names_the_product_says_which_product():
+    need, names = jobs.job(_role("engineering")[0]), words("Quack Boats")
+    page = lambda title: jobs.its_page(need, "https://docs.quack.com/a/quotas", title, names)
+    assert page("Quotas | Quack Boats | Quack Docs") == page("Quack Boats Quotas") == page("Quotas - Quack Boats Developer Guide") == 1
+    assert page("Quotas | Quack Boats Ferry | Quack Docs") == 0.5
+    assert page("Quotas · Quack Boats Locker docs") < 0.5
+
+
+def test_on_a_products_own_page_its_name_tells_no_passage_apart():
+    name = "Quack Cloud runs Quack Cloud on the Quack Cloud harbour, and Quack Cloud offers Quack Cloud in two kinds. "
+    wall = "Each customer is sandboxed from every other by a boundary enforced by a hypervisor."
+    page = _sea("https://docs.quack.com/cloud/security", "Security | Quack Cloud", "Quack Cloud security. " + name, "Kinds. " + name * 3, wall, "Harbour. " + name * 4, "Boats. " + name * 4)
+    page.slices = [Slice(id=f"s{i}", kind="section", title=t, content=s.content + (" The keeper sweeps the pier in the evening." * 12)) for i, (t, s) in enumerate(zip(("Security", "Kinds", "Walls", "Harbour", "Boats"), page.slices), 1)]
+    assert "enforced by a hypervisor" in best_passages(page, "Quack Cloud", _role("security")[0]).content
