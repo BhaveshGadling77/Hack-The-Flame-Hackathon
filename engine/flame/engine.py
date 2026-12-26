@@ -4,18 +4,19 @@ import os
 import re
 import threading
 import time
+from dataclasses import replace
 from concurrent.futures import ProcessPoolExecutor
 from urllib.parse import urldefrag, urljoin
 
-from bs4 import BeautifulSoup
-
 from .fetch import Blocked, Fetcher, host, netloc
 from .guard import scrub
-from .page import RELATED, Page, Slice, focused_rows, get_slice, is_pdf, parse, rank_slices
+from .page import RELATED, Page, Slice, best_passages, focused_rows, get_slice, is_pdf, parse, rank_slices
 from .text import clip, coverage, words
 
 CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|unusual traffic|captcha", re.I)
 MAX_OUTLINE = 24
+WORKERS = max(2, min(6, (os.cpu_count() or 4) // 2))
+SIGNED = re.compile(r"\b(?:signed|logged) in\b|\b(?:sign|log) ?(?:in|out)\b", re.I)
 
 
 def _follow_parent():
@@ -36,14 +37,21 @@ class Engine:
         self.loading: dict[tuple, asyncio.Task] = {}
         self.seen: dict[tuple, list[str]] = {}
         self.css: dict[str, str] = {}
-        self.workers = ProcessPoolExecutor(3, initializer=_follow_parent)  # PDF parsing is heavy and would otherwise stall every other request
+        self.asked: dict[tuple, list[str]] = {}  # (url, query) -> what the role that was given this result cares about
+        # Reading a page is pure computation. In other processes it can't stall the requests that arrive meanwhile.
+        self.workers = ProcessPoolExecutor(WORKERS, initializer=_follow_parent)
+
+    async def warm(self):
+        """Start the helper processes before the first request needs them."""
+        loop = asyncio.get_running_loop()
+        await asyncio.gather(*(loop.run_in_executor(self.workers, time.sleep, 0.2) for _ in range(WORKERS)))
 
     async def close(self):
         await self.fetcher.close()
         self.workers.shutdown(wait=False, cancel_futures=True)
 
     async def _parse(self, reply, css="", quick=False) -> Page:
-        if is_pdf(reply):
+        if is_pdf(reply) or len(reply.body) > 15_000:
             return await asyncio.get_running_loop().run_in_executor(self.workers, parse, reply, css, quick)
         return await asyncio.to_thread(parse, reply, css)
 
@@ -51,13 +59,17 @@ class Engine:
         url = urldefrag(url.strip())[0]
         session = self.fetcher.session(account, url)
         key = (url, session.key if session and session.allows(url) else "", render, full)
-        for k in (key, (*key[:2], True, True)):
+        for k in ((*key[:2], r, f) for f in ((True, False) if not full else (True,)) for r in (True, False)):
             hit = self.pages.get(k)
-            if hit and time.monotonic() - hit[0] <= max_age:
+            if hit and time.monotonic() - hit[0] <= max_age and (k[2] or not render or not hit[1].needs_js):
                 return hit[1]
         task = self.loading.get(key)
         if task is None:
-            task = self.loading[key] = asyncio.create_task(self._load(url, session, render, full))
+            base = None
+            if full:  # /find usually read this page a moment ago, so build on that
+                hits = [h for r in (True, False) if (h := self.pages.get((*key[:2], r, False))) and time.monotonic() - h[0] <= 60]
+                base = next((p for _, p in hits if not p.quick and not p.locked and (p.rendered or not p.needs_js)), None)
+            task = self.loading[key] = asyncio.create_task(self._load(url, session, render, full, base))
             task.add_done_callback(lambda t: (self.loading.pop(key, None), t.cancelled() or t.exception()))
         page = await asyncio.shield(task)  # a caller that gives up still leaves the page cached for its retry
         self.pages[key] = (time.monotonic(), page)
@@ -66,13 +78,13 @@ class Engine:
                 del self.pages[k]
         return page
 
-    async def _load(self, url, session, render, full) -> Page:
-        page = await self._read(url, session, render, not full)
+    async def _load(self, url, session, render, full, base=None) -> Page:
+        page = replace(base, slices=list(base.slices), warnings=list(base.warnings), links=list(base.links)) if base else await self._read(url, session, render, not full)
         if page.locked and session and session.allows(url) and await self.fetcher.login(session):
             page = await self._read(url, session, render, not full)
         if full:
             await self._append_next_pages(page, session)
-            self._note_changes(url, page)
+            self._note_changes((url, session.key if session else ""), page)
         return page
 
     async def _read(self, url, session, render, quick=False) -> Page:
@@ -105,8 +117,8 @@ class Engine:
 
     async def _styles(self, reply) -> str:
         """Same-host stylesheets can hide text, so read them. Usually one small request, cached."""
-        soup = BeautifulSoup(reply.text()[:60000], "lxml")
-        urls = [urljoin(reply.url, x["href"]) for x in soup.select("link[rel~=stylesheet][href]")]
+        tags = re.findall(r"<link\b[^>]*>", reply.text()[:60000], re.I)
+        urls = [urljoin(reply.url, m[1].replace("&amp;", "&")) for t in tags if re.search(r"rel\s*=\s*[\"']?[^\"'>]*stylesheet", t, re.I) and (m := re.search(r"href\s*=\s*[\"']?([^\"'\s>]+)", t, re.I))]
         urls = [u for u in urls if netloc(u) == netloc(reply.url)][:3]
 
         async def one(u):
@@ -141,7 +153,7 @@ class Engine:
             page.warn("partial", f"This continues over more pages. The next one is {nxt}")
 
     def _note_changes(self, url, page: Page):
-        lines = [x for x in page.text.split("\n") if x.strip()]
+        lines = [x for x in page.text.split("\n") if x.strip() and not SIGNED.search(x)]
         before = self.seen.get(url)
         self.seen[url] = lines
         if before and before != lines:
@@ -156,13 +168,17 @@ class Engine:
         page = await self.load(url, account, full=True)
         if page.status in (404, 410) and not any(w["code"] == "not_found" for w in page.warnings):
             page.warn("not_found", "The page says this address does not exist.")
-        ranked = [s for _, s in rank_slices(page, query)]
+        also = self.asked.get((page.url, query)) or self.asked.get((urldefrag(url.strip())[0], query)) or []
+        ranked = [s for _, s in rank_slices(page, query, also)]
+        best = best_passages(page, query, also)
         chosen = ranked[:MAX_OUTLINE]
         outline = []
         for s in chosen:
             if focus := focused_rows(s, query):
                 outline.append(focus)
             outline.append(s)
+        if best:  # after an exact table match, before everything else
+            outline.insert(1 if ".rows." in outline[0].id and not also else 0, best)
         if links := related_links(page, query):
             outline.append(links)
         warnings = list(page.warnings)
