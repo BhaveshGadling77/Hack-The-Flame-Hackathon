@@ -26,23 +26,24 @@ def subjects(query: str) -> list[str]:
     runs.append(run)
     names = [" ".join(m) for r in runs for m in [[w for w in r if w[:1].isupper()]] if m]
     phrases = [" ".join(r) for r in runs if 0 < len(r) <= 4]
-    return list(dict.fromkeys(_names(query) + names + phrases))[:16]
+    return list(dict.fromkeys(_names(query) + names + phrases))[:20]
 
 
-INSIDE = r"(?:of|the|and|for|in|on|at|de|del|della|di|da|la|le|les|du|des|van|von|der|den|el|al|y)"
+INSIDE = r"(?:of|the|and|for|in|on|at|with|a|an|to|from|as|de|del|della|di|da|la|le|les|du|des|van|von|der|den|el|al|y)"
 
 
 def _names(query: str) -> list[str]:
     """Names of more than one word, longest first: "Eiffel Tower Paris", "Eiffel Tower", "Statue of Liberty", "Musée d'Orsay"."""
     out = []
     cap = r"(?:[dl]['’])?[A-ZÀ-Þ][\w'’.-]*"
-    for span in re.findall(rf"{cap}(?:\s+(?:{INSIDE}\s+){{0,2}}{cap})+", re.sub(r"['’]s\b", "", query)):
+    said = re.sub(r"['’]s\b", "", query)
+    for span in [x for text in dict.fromkeys((query, said)) for x in re.findall(rf"{cap}(?:\s+(?:{INSIDE}\s+){{0,2}}{cap})+", text)]:  # "St Paul's Cathedral", but also "Brooklyn Bridge's"
         w = span.split()
         for n in range(min(len(w), 7), 1, -1):
             for i in range(len(w) - n + 1):
                 if not re.fullmatch(INSIDE, w[i]) and not re.fullmatch(INSIDE, w[i + n - 1]):
                     out.append(" ".join(w[i:i + n]).replace("’", "'"))
-    return list(dict.fromkeys(out))[:10]
+    return list(dict.fromkeys(out))[:14]
 
 
 FILLER = {"overall", "final", "full", "complete", "entire", "official", "all"}

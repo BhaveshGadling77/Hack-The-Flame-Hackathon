@@ -55,7 +55,7 @@ FILLER = "".join(f"<h2>Part {n}</h2><p>{'The span carries traffic over the river
 def test_who_it_was_named_after_can_be_said_in_many_ways(sentence):
     p = page("https://en.wikipedia.org/wiki/Yarrow_College", "Yarrow College - Wikipedia", f"<p>{sentence}</p>")
     [tie] = ties("Yarrow College namesake")
-    assert [a for a, _ in _named_in(p, tie)] == ["https://en.wikipedia.org/wiki/Yarrow_family"]
+    assert [a for _, a, _ in _named_in(p, tie)] == ["https://en.wikipedia.org/wiki/Yarrow_family"]
 
 
 def test_the_sentence_that_names_the_designer_beats_the_one_about_his_son():
