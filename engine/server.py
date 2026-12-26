@@ -20,7 +20,7 @@ from flame.find import Finder
 
 HERE = Path(__file__).parent
 LIMITS = {"/find": 64 * 1024, "/inspect": 64 * 1024, "/open": 256 * 1024}
-BUDGET = {"/find": 18.5, "/inspect": 57, "/open": 57}  # large sources are allowed 60 seconds
+BUDGET = {"/find": 19, "/inspect": 57, "/open": 57}  # large sources are allowed 60 seconds
 
 
 def load_env():
@@ -73,7 +73,13 @@ def make_app() -> Starlette:
             if fresh is not None and not (isinstance(fresh, dict) and isinstance(fresh.get("max_age_days"), int) and fresh["max_age_days"] > 0):
                 raise BadRequest("'freshness' must be null or {max_age_days: positive integer}.")
             source = body.get("source") if isinstance(body.get("source"), dict) else None
-            return await state["finder"].find(text(body, "query"), text(body, "role", True), fresh, source, account)
+            so_far = []
+            try:
+                return await asyncio.wait_for(state["finder"].find(text(body, "query"), text(body, "role", True), fresh, source, account, so_far), BUDGET[path] - 0.5)
+            except asyncio.TimeoutError:
+                if not so_far:
+                    raise
+                return {"results": so_far}
         if path == "/inspect":
             return await state["engine"].inspect(text(body, "url"), text(body, "query", True) or "", account)
         return await state["engine"].open(text(body, "url"), text(body, "slice_id"), account)

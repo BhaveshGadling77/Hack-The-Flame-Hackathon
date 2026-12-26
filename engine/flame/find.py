@@ -4,11 +4,14 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .cases import CASE, archived, by_citation, names_case, official_copy, readable, trusted, worth_reading_first
+from .cases import CASE, another_decision, archived, by_citation, names_case, official_copy, readable, trusted, worth_reading_first
+from .editions import Editions, by_year, gather_quietly, newest_year
 from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
+from .filings import Filings
 from .guard import is_attack, scrub
 from .page import RELATED, Page
+from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, look_up as encyclopedia
 from .text import age_days, bm25, clip, coverage, words
 from .web import Hit, WebSearch, fill_search_url, read_results
 
@@ -38,13 +41,21 @@ FIRSTHAND = re.compile(
 OFFICIAL = re.compile(r"\.(?:gov|mil|edu|int)(?:\.[a-z]{2})?$|\.(?:gov|ac|gouv|gob)\.[a-z]{2}$")
 
 
+# One call may take 20 seconds. Every page that was started is waited for until LAST_MOMENT, counted from the start of the
+# call. That leaves time to rank and answer. LINKS_BY is when links are followed even if a promising page is still loading.
+LINKS_BY, LAST_MOMENT = 8.0, 16.0
+
+
 class Finder:
     def __init__(self, engine: Engine):
         self.engine = engine
         self.web = WebSearch(engine.fetcher)
+        self.filings = Filings(engine.fetcher)
+        self.editions = Editions(engine.fetcher)
         self.shut: set[str] = set()  # addresses that refused us
+        self.preparing: set[asyncio.Task] = set()
 
-    async def find(self, query: str, role=None, freshness=None, source=None, account=None) -> dict:
+    async def find(self, query: str, role=None, freshness=None, source=None, account=None, so_far: list | None = None) -> dict:
         start = time.monotonic()
         days = (freshness or {}).get("max_age_days")
         role_words, role_hint = _role(role)
@@ -62,11 +73,10 @@ class Finder:
             return {"results": []}
 
         order = _prerank(hits, query, role_words)
-        pages = await self._read(order[:24 if search_url else 16], account, max(start + 9.5, time.monotonic() + 5), CASE.search(query))
-        extra = self._follow(pages, hits, query, search_url)
-        if extra and time.monotonic() - start < 11:
-            pages |= await self._read(extra, account, max(start + 14, time.monotonic() + 2.5))
-            hits += extra
+        if so_far is not None:  # if the call runs out of time, this is still an answer
+            so_far[:] = [{"url": h.url, "title": clip(scrub(h.title)[0] or "Untitled", 160), "date": h.date, "trust": 0.5,
+                          "why": clip(h.sure or "Found by search, but there was no time to read it.", 300)} for h in order[:6]]
+        pages = await self._read(order[:24 if search_url else 16], hits, query, search_url, account, start)
         results = self._rank(hits, pages, query, role, role_words, days)
         if role_words:  # /inspect is not told the role, so remember whose answer each page is
             for r in results[:3]:
@@ -75,7 +85,14 @@ class Finder:
                 self.engine.asked[(results[0]["url"], query)] = role_words
             while len(self.engine.asked) > 2000:
                 del self.engine.asked[next(iter(self.engine.asked))]
+        for r in results[:3]:  # these are opened next, so have them ready
+            self._prepare(r["url"], account)
         return {"results": results}
+
+    def _prepare(self, url: str, account=None):
+        task = asyncio.create_task(self.engine.load(url, account, full=True))
+        self.preparing.add(task)
+        task.add_done_callback(lambda t: (self.preparing.discard(t), t.cancelled() or t.exception()))
 
     # -------------------------------------------------------- candidates
 
@@ -97,7 +114,7 @@ class Finder:
         async def one(v):
             for u in fill_search_url(search_url, v, role):
                 try:
-                    reply = await self.engine.fetcher.get(u, session, timeout=6)
+                    reply = await self.engine.fetcher.get(u, session, timeout=9)
                     hits = read_results(reply)
                     if not hits and "html" in reply.ctype and b"<script" in reply.body:
                         hits = read_results(await self.engine.fetcher.render(u, session, 6))
@@ -121,7 +138,12 @@ class Finder:
         elif len(query) > 70:
             asks.append(" ".join(w for w in re.findall(r"[\w'.-]+", query) if words(w))[:200])
         if case := CASE.search(query):  # a named case: look for the ruling, not just papers citing it
-            asks.append(f"{case[1]} v. {case[2]} court opinion")
+            asks.append(f"{case[0]} court opinion")
+        asks += by_year(query)
+        lookups = [self.filings.look_up(query), self.editions.look_up(query)]
+        if not role and not case:
+            lookups.append(encyclopedia(self.engine.fetcher, query))
+        originals = asyncio.create_task(gather_quietly(*lookups, patience=8))
         tasks = [asyncio.create_task(self.web.search(q, days)) for q in asks]
         for patience in (5, 4.5):  # don't let one slow search use up the time needed to read pages
             await asyncio.wait(tasks, timeout=patience)
@@ -130,47 +152,48 @@ class Finder:
                 break
         for t in tasks:
             t.cancel()
-        hits = [h for hits in got for h in hits]
+        hits = [h for hits in [*(x or [] for x in await originals), *got] for h in hits]
         for h in hits:
             h.url = readable(h.url)
         return by_citation(query) + hits
 
-    async def _read(self, hits, account, deadline, case=None) -> dict[str, Page]:
-        async def one(h, render):
-            return h.url, await self.engine.load(h.url, account, render=render)
-        tasks = [asyncio.create_task(one(h, i < 5)) for i, h in enumerate(hits)]
-        if not tasks:
-            return {}
-        self.shut -= {h.url for h in hits}
-        done, late = set(), set(tasks)
-        best, grace = set(tasks[:6]), None
-        # The court's own copy of the case asked about is the answer itself, so it is worth waiting for.
-        own = {t for h, t in zip(hits[:6], tasks) if case and worth_reading_first(h.url) and case[1].lower() in f"{h.title} {h.snippet}".lower()}
-        while late and (left := deadline - time.monotonic()) > 0:
-            # Once most pages are in, give the stragglers a moment, not the whole time limit.
-            # The most promising pages get a longer moment: losing one of those can cost the answer.
-            if grace is None and len(done) >= len(tasks) * 0.7:
-                grace = time.monotonic()
-            if grace is not None:
-                left = min(left, grace + (6 if own & late else 3.5 if best & late else 1.2) - time.monotonic())
-                if left <= 0:
-                    break
-            fresh, late = await asyncio.wait(late, timeout=left, return_when=asyncio.FIRST_COMPLETED)
-            done |= fresh
-        for t in late:
-            t.cancel()
-        out = {}
-        for h, t in zip(hits, tasks):
-            if t in done and not t.cancelled():
-                if t.exception() is None:
-                    page = t.result()[1]
-                    if not page.blank or page.locked or page.status in (404, 410):
-                        out[h.url] = page
-                    else:  # loaded but blank: not evidence of anything
+    async def _read(self, first, hits, query, search_url, account, start) -> dict[str, Page]:
+        """Read all of these at once, and what they link to. A slow page is never given up on while the call still has time."""
+        pages: dict[str, Page] = {}
+        reading: dict[asyncio.Task, Hit] = {}
+
+        def begin(batch):
+            self.shut -= {h.url for h in batch}
+            for i, h in enumerate(batch):
+                reading[asyncio.create_task(self.engine.load(h.url, account, render=i < 5))] = h
+        begin(first)
+        promising = {t for i, (t, h) in enumerate(reading.items()) if i < 6 or h.sure or official_copy(h.url) or OFFICIAL.search(host(h.url))}
+        room, followed, fresh = 8 if search_url else 4, False, {}
+        while reading and (left := start + LAST_MOMENT - time.monotonic()) > 0:
+            pause = left if followed else max(0.01, min(left, start + LINKS_BY - time.monotonic()))
+            done, _ = await asyncio.wait(reading, timeout=pause, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                h = reading.pop(t)
+                if t.cancelled() or t.exception():
+                    if not t.cancelled() and isinstance(t.exception(), Blocked):
                         self.shut.add(h.url)
-                elif isinstance(t.exception(), Blocked):
+                elif not (page := t.result()).blank or page.locked or page.status in (404, 410):
+                    pages[h.url] = page
+                    if t in promising or h in first:
+                        fresh[h.url] = page
+                else:  # loaded but blank: not evidence of anything
                     self.shut.add(h.url)
-        return out
+            # Links are followed as soon as the promising pages are in, while the slower ones keep loading.
+            if fresh and room and (followed or not promising & set(reading) or time.monotonic() >= start + LINKS_BY):
+                extra = self._follow(fresh, hits, query, search_url)[:room]
+                room, followed, fresh = room - len(extra), True, {}
+                hits += extra
+                begin(extra)
+            elif time.monotonic() >= start + LINKS_BY:
+                followed = True
+        for t in reading:  # the download itself goes on, so opening the page later is quick
+            t.cancel()
+        return pages
 
     def _follow(self, pages: dict[str, Page], hits, query, search_url) -> list[Hit]:
         """One hop: newer versions, amendments, notices and original sources that search did not return."""
@@ -211,6 +234,9 @@ class Finder:
         names = words(" ".join(_names(query)))
         case = CASE.search(query)
         copies = {i: j for i, j in _copies(cards, case).items() if official_copy(cards[i]["hit"].url) or not trusted(cards[i]["hit"].url)}
+        copies = {i: j for i, j in copies.items() if not cards[i]["hit"].sure}
+        originals = any(c["hit"].sure for c in cards)
+        order_found = {id(h): n for n, h in enumerate(h for h in hits if h.sure)}
         dates = sorted(c["date"] for c in cards if c["date"])
 
         for i, c in enumerate(cards):
@@ -221,11 +247,14 @@ class Finder:
             tested = bool(FIRSTHAND.search(c["body"])) and len(re.findall(r"\d", c["body"])) >= 10 and not (paid and listicle)
             court = official_copy(h.url) and about_case(query, text)
             owner = (_owns(name, query) or court) and not listicle
-            official = bool(OFFICIAL.search(name)) or owner
+            official = bool(OFFICIAL.search(name)) and not (case and name.endswith(".edu")) or owner  # a university's article on a case is not the case
             library = bool(case) and not official and trusted(h.url) and names_case(text[:1500], case)
             primary = not official and bool(PRIMARY.search(name.replace("-", " ")))  # where a rule itself is published, not talk about it
 
-            trust = 0.5 + 0.25 * official + 0.15 * (primary or library) + 0.2 * tested + 0.05 * bool(c["date"]) - 0.25 * listicle - 0.25 * paid - 0.15 * (i in copies)
+            general = not (role_words or case or h.sure)
+            known = general and bool(ENCYCLOPEDIA.search(name))
+            chatter = general and bool(CHATTER.search(name) or COPIES_WIKIPEDIA.search(name))
+            trust = 0.5 + 0.25 * official + 0.15 * (primary or library or known) - 0.2 * chatter + 0.2 * tested + 0.05 * bool(c["date"]) - 0.25 * listicle - 0.25 * paid - 0.15 * (i in copies)
             if page is None:
                 trust -= 0.15
             shut = h.url in self.shut
@@ -236,24 +265,39 @@ class Finder:
                 score += 0.15 * coverage(names, words(c["title"]))
             if names_case(c["title"], case):
                 score += 0.3
+                if trusted(h.url) and another_decision(query, c["title"], c["date"]):
+                    score -= 0.6
+                    why.append("a different decision in the same case")
+                elif trusted(h.url) and page and len(page.text) > 4000:
+                    score += 0.7  # the ruling itself, not a page discussing it
             elif case and (titled := CASE.search(c["title"])):
                 score -= 0.35
                 why.append(f"about another case, {clip(titled[0], 60)}")
             if role_words:
                 score += 0.65 * for_role[i] / role_top * min(1, 0.5 + 0.6 * rel[i] / top)
+            if known and page and (about == 1 or not names and cov >= 0.7):
+                score += 0.3
+            score -= 0.35 * chatter + 0.3 * (originals and not official and not h.sure)
             score += (0.25 if WANTS_TEST.search(query) else 0.05) * tested - 0.25 * (listicle or paid)
 
-            if names and about == 1 and page:
+            if h.sure:  # looked up by name in the publisher's own index, so there is nothing to guess
+                score, trust = score + 1.5 - 0.1 * order_found[id(h)], trust + 0.35
+                why.append(h.sure)
+            if names and about == 1 and page and not h.sure:
                 why.append("is about the subject named, not just a mention")
             why.append(f"Covers {round(cov * 100)}% of the query terms" if page else
-                       "The page could not be read, so this is not checked" if shut else "Not opened; judged on its search snippet")
-            score *= 0.4 if shut else 0.8 if page is None else 1  # only pages we read can earn full marks
+                       "The page could not be read, so this is not checked" if shut else "Large document, still loading" if h.sure else "Not opened; judged on its search snippet")
+            score *= 1 if h.sure and not shut else 0.4 if shut else 0.8 if page is None else 1  # only pages we read can earn full marks
             if role_words and for_role[i] > 0.5 * role_top:
                 why.append(f"fits the role: {clip(role, 60)}")
             if official:
                 why.append("official source")
             elif library:
                 why.append("full ruling in an established law library" if page and len(page.text) > 5000 else "established law library")
+            elif known:
+                why.append("established encyclopedia")
+            elif chatter:
+                why.append("reposted or user-written answers, not a source to cite")
             elif primary:
                 why.append("appears to publish the rule itself")
             if tested:
@@ -298,6 +342,12 @@ class Finder:
             # Someone really tested this, which is what was asked for. Paid lists and copies of them don't meet the request.
             cards = [c for c in cards if c["tested"] or not c["spam"]]
             cards = [c for c in cards if c["tested"] or coverage(q, c["doc"]) >= 0.35]
+        if not role_words and not case and len(cards) > 3 and not cards[2]["hit"].sure and len({_owner(c["hit"].url) for c in cards[:3]}) == 1 and not host(cards[0]["hit"].url).endswith(TEST_SITES):
+            # Three pages of one publisher are one source. If another publisher answers nearly as well, show it too.
+            other = next((c for c in cards[3:8] if c["page"] and not c["spam"] and _owner(c["hit"].url) != _owner(cards[0]["hit"].url) and c["score"] > cards[2]["score"] - 0.6), None)
+            if other:
+                cards.remove(other)
+                cards.insert(2, other)
         cards = cards[:5] + [c for c in cards[5:] if coverage(q, c["doc"]) >= 0.35]  # padding costs the agent tokens
         if days and any(c["date"] and age_days(c["date"]) <= days for c in cards):
             cards = [c for c in cards if not c["date"] or age_days(c["date"]) <= days]
@@ -340,6 +390,7 @@ def _dedupe(hits: list[Hit]) -> list[Hit]:
             best[key].rank = min(best[key].rank, h.rank)
             best[key].snippet = best[key].snippet or h.snippet
             best[key].date = best[key].date or h.date
+            best[key].sure = best[key].sure or h.sure
     return list(best.values())
 
 
@@ -350,7 +401,7 @@ def _prerank(hits, query, role_words) -> list[Hit]:
     names = words(" ".join(_names(query)))
     named = {id(h): coverage(names, words(f"{h.title} {h.snippet[:300]} {h.url}")) for h in hits}
     case = bool(CASE.search(query))
-    score = {id(h): 1.5 * (case and worth_reading_first(h.url)) * named[id(h)] + x / ta + 0.7 * y / tb + 0.9 / (1 + h.rank / 3) + 0.8 * named[id(h)] - 0.4 * h.ad for h, x, y in zip(hits, a, b)}
+    score = {id(h): 9 * bool(h.sure) + 1.5 * (case and worth_reading_first(h.url)) * named[id(h)] + x / ta + 0.7 * y / tb + 0.9 / (1 + h.rank / 3) + 0.8 * named[id(h)] - 0.4 * h.ad for h, x, y in zip(hits, a, b)}
     return sorted(hits, key=lambda h: -score[id(h)])
 
 
@@ -390,7 +441,8 @@ def _copies(cards, case=None) -> dict[int, str]:
     # A court's own copy of the case asked about is the original, whatever date a copy shows.
     # Otherwise the earliest is, and on the same day whoever publishes officially.
     own = [official_copy(c["hit"].url) and names_case(c["title"], case) for c in cards]
-    order = sorted(range(len(cards)), key=lambda i: (not own[i], own[i] and not archived(cards[i]["hit"].url), cards[i]["date"] or "9999", not OFFICIAL.search(host(cards[i]["hit"].url)), i))
+    wiki = [bool(ENCYCLOPEDIA.search(host(c["hit"].url))) for c in cards]  # always freshly edited, and what others copy from
+    order = sorted(range(len(cards)), key=lambda i: (not own[i], not wiki[i], own[i] and not archived(cards[i]["hit"].url), cards[i]["date"] or "9999", not OFFICIAL.search(host(cards[i]["hit"].url)), i))
     picks = [_picks(c["body"]) for c in cards]
     lists = {i for i, c in enumerate(cards) if LISTICLE.search(c["title"])}
     out = {}

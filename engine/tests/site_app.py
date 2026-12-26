@@ -1,9 +1,11 @@
 """A small website that recreates every blocker. All names and numbers are invented."""
+import asyncio
 import io
+import re
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 FILLER = "".join(f"<h2>Topic {i}</h2><p>{'General background about handling archives and storage policies. ' * 30}</p>" for i in range(40))
@@ -71,11 +73,29 @@ for i in range(14):
 P["/van-school"] = "<title>Vans and lessons</title><p>A library van can visit a school so that each teacher gets reading lessons for pupils.</p>"
 P["/van-crisis"] = "<title>Vans in need</title><p>A library van can serve crisis teams with maps and a radio desk.</p>"
 
+# an official register that is slow to answer, next to quick pages that only talk about it
+P["/quay/register"] = "<title>Quay berth register</title><h1>Quay berth register</h1><table><tr><th>Order<th>Takes effect<th>Berth fee</tr><tr><td>4/Q<td>2026-01-01<td>Quay berth fee: 31 coins</tr><tr><td>9/Q<td>2026-10-01<td>Suspends order 7/Q; the berth fee before it applies again</tr></table>"
+P["/quay/news"] = "<title>Quay berth fee now 48 coins</title><p>1 September 2026</p><p>From today the quay berth fee is 48 coins.</p>"
+for i in range(9):
+    P[f"/quay/talk{i}"] = f"<title>Harbour chat {i}</title><p>Somebody asked about a berth at the quay on day {i}.</p>"
+
+# slow in different ways: the page with the answer is the search's last pick and takes 11 seconds, and another never answers
+for i in range(8):
+    P[f"/heron/{i}"] = f"<title>Heron wharf toll chat {i}</title><p>Visitor {i} wonders about the heron wharf toll and the heron wharf ferry.</p>"
+P["/heron/notice"] = "<title>Wharf notice</title><h1>Wharf notice</h1><p>Since March the heron toll is 14 coins for each crossing.</p>"
+P["/heron/never"] = "<title>Heron wharf toll archive</title><p>The heron wharf toll archive.</p>"
+for i in range(9):
+    P[f"/gull/{i}"] = f"<title>Gull island ferry times {i}</title>{FILLER}<p>Sailing {i} to gull island leaves at {i + 6} in the morning.</p>"
+P["/gull/never"] = "<title>Gull island ferry times archive</title><p>Never sent.</p>"
+LONG_TEXT = "".join(f"Entry {i}. The lamp room log was checked and nothing unusual was written down that night.\n\n" for i in range(9000)) + "Final entry. The lantern fuel reserve is 730 litres.\n"
+
 INDEX = [k for k in P if k not in ("/amend", "/new", "/js", "/more")]
 
 
 async def page(request: Request):
     path = request.url.path
+    if delay := {"/quay/register": 4.5, "/heron/notice": 11, "/heron/never": 90, "/gull/never": 90}.get(path):
+        await asyncio.sleep(delay)
     if path == "/thread" and request.query_params.get("page") == "2":
         return HTMLResponse("<title>Pump thread</title><h1>Pump stops after a while</h1><div class=reply><p>Fixed: the thermal cut-out was set to 40, raise it to 65.</p></div>")
     if path == "/numbered" and request.query_params.get("page") == "2":
@@ -141,6 +161,20 @@ async def paper(request: Request):
     return Response(buf.getvalue(), media_type="application/pdf")
 
 
+async def crawl(request: Request):
+    """A large file from a server that slows each connection to a crawl, but answers requests for parts of it."""
+    data, part = LONG_TEXT.encode(), re.match(r"bytes=(\d+)-(\d+)", request.headers.get("range", ""))
+    if part:
+        a, b = int(part[1]), int(part[2])
+        return Response(data[a:b + 1], 206, {"content-range": f"bytes {a}-{b}/{len(data)}", "accept-ranges": "bytes"}, "text/plain")
+
+    async def drip():
+        for i in range(0, len(data), 12_000):
+            yield data[i:i + 12_000]
+            await asyncio.sleep(0.5)
+    return StreamingResponse(drip(), media_type="text/plain", headers={"accept-ranges": "bytes", "content-length": str(len(data))})
+
+
 counter = {"n": 0}
 
 
@@ -151,7 +185,7 @@ async def changing(request: Request):
 
 app = Starlette(routes=[
     Route("/search", search), Route("/search.json", search), Route("/forum", forum), Route("/club", club), Route("/login", login, methods=["GET", "POST"]),
-    Route("/leak", leak), Route("/paper.pdf", paper), Route("/changing", changing),
+    Route("/lamp-log.txt", crawl), Route("/leak", leak), Route("/paper.pdf", paper), Route("/changing", changing),
     Route("/hide.css", lambda r: PlainTextResponse(".zz{display:none}", media_type="text/css")),
     Route("/refused", lambda r: HTMLResponse("<h1>Forbidden</h1>", 403)),
     Route("/{rest:path}", page),
