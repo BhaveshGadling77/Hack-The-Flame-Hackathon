@@ -28,8 +28,8 @@ from .web import Hit, WebSearch, fill_search_url, plain, read_results
 ROLES = [
     (r"financ|account|procure|purchas|budget|buyer|cfo", "pricing cost price billing fee charge monthly minimum additional included overage invoice free"),
     (r"sales|commercial", "pricing price per seat plan quote discount"),
-    (r"secur|ciso|infosec|risk", "security isolation isolate tenant vulnerability bug patch fix sandbox encryption key compliance threat"),
-    (r"legal|lawyer|counsel|complian|privacy", "terms policy regulation law compliance liability agreement"),
+    (r"secur|ciso|infosec|risk", "security encryption incident audit sso compliance vulnerability key isolation isolate tenant bug patch fix sandbox threat"),
+    (r"legal|lawyer|counsel|complian|privacy", "terms privacy agreement contract liability retention processing policy regulation law compliance"),
     (r"engineer|develop|program|devops|architect|sre|technical", "limits documentation api reference configuration memory cpu runtime timeout"),  # after "security engineer"
     (r"market|brand", "campaign audience positioning brand"),
     (r"support|customer success|helpdesk", "troubleshooting help guide fix"),
@@ -42,13 +42,14 @@ ROLES = [
 ]
 VAGUE = set(words("local large small plan planner setting set up team manager person someone lead head senior junior new open"))
 PRIMARY = re.compile(r"\b(?:statutes?|legislation|legislature|gazette|courts?|ordinances)\b", re.I)
+RULE_TITLE = re.compile(r"\b(?:act|law|ordinance|regulations?|code|order|by-?law|directive|statute)\b.{0,24}(?:\b(?:section|article|chapter|part|rule|clause)|§) ?\d+", re.I)
 HOW_TO = re.compile(r"\b(?:add|install|set(?:ting)? ?up|configur\w+|use|using|enabl\w+|upgrad\w+|migrat\w+|deploy\w*|connect|integrat\w+|get(?:ting)? started|quick ?start|how (?:do|to|can))\b", re.I)
 GUIDE = re.compile(r"\b(?:docs?|documentation|guide|install\w*|get(?:ting)?[- ]started|quick ?start|reference|manual|tutorial|setup|upgrad\w+|migrat\w+)\b", re.I)
 WANTS_TEST = re.compile(r"\b(?:stud(?:y|ies)|trials?|experiments?|evidence)\b|\b(?:real|actual|hands-on|independent|first-?hand)\b.{0,20}\b(?:tests?|data|results?|experience|numbers?)\b|\b(?:tested|measured|benchmark\w*|in practice)\b", re.I)
 LISTICLE = re.compile(r"\b(?:top|best)\s+\d+\b|\b\d+\s+(?:best|top)\b|\bultimate (?:guide|list)\b|\bbest\b.{0,40}\b(?:20\d\d|ranked|reviewed)\b", re.I)
 AFFILIATE = re.compile(r"affiliate|earn(?:s)? (?:a |us )?(?:small )?commission|sponsored (?:post|content|by)|paid partnership|we may (?:earn|receive|be compensated)", re.I)
 FIRSTHAND = re.compile(
-    r"\b(?:we|i)(?:'ve| have)? (?:ran|run|measured|tested|benchmarked|timed|compared|recorded|deployed|used|assigned|surveyed|sampled|randomi[sz]ed|recruited|enrolled|interviewed|observed|counted|weighed)\b|\bassigned (?:at random|randomly)\b|\b(?:our|my) (?:tests?|benchmarks?|measurements?|results?|setup|methodology)\b|\braw (?:data|results)\b|\btest (?:setup|rig)\b", re.I)
+    r"\b(?:we|i)(?:'ve| have)? (?:froze|put|left|logged|drained|wore|carried|filled|kept|ran|run|measured|tested|benchmarked|timed|compared|recorded|deployed|used|assigned|surveyed|sampled|randomi[sz]ed|recruited|enrolled|interviewed|observed|counted|weighed)\b|\bassigned (?:at random|randomly)\b|\b(?:our|my) (?:tests?|benchmarks?|measurements?|results?|setup|methodology)\b|\braw (?:data|results)\b|\btest (?:setup|rig)\b", re.I)
 # A site's forum, mailing list or user pages are its visitors speaking, not its owner.
 VISITORS = re.compile(r"/(?:message-id|pipermail|mailman\d?|mailing-?lists?|list-archives?|forums?|community|discuss(?:ions?)?|questions?|threads?|issues|users?|t)/|//(?:forums?|community|discuss|lists?|groups|answers|users?)\.", re.I)
 OWN_SITE = "Official website"
@@ -181,7 +182,7 @@ class Finder:
             core = " ".join(w for w in raw if words(w))
             mine = [w for w in re.findall(r"[\w-]+", role) if set(words(w)) - VAGUE]
             hint = [w for w in _role(role)[1].split() if w not in role.lower()]
-            variants += [f"{core} {role}", *(f"{core} {w}" for w in mine[:5] + hint[:4])]
+            variants += [f"{core} {role}", *(f"{core} {w}" for w in mine[:5] + hint[:8])]
         variants = [v for v in dict.fromkeys(variants) if v.strip()]
         session = self.engine.fetcher.session(account, search_url)
 
@@ -460,6 +461,10 @@ class Finder:
         copies = {i: j for i, j in _copies(cards, case, makers).items() if official_copy(cards[i]["hit"].url) or not trusted(cards[i]["hit"].url)}
         copies = {i: j for i, j in copies.items() if not cards[i]["hit"].sure}
         originals = any(c["hit"].sure for c in cards)
+        spread = [host(cards[i]["hit"].url) for i in copies]
+        farmed = {j for j, c in enumerate(cards) if sum(copies[i] == host(c["hit"].url) for i in copies) >= 2} if spread else set()
+        matter = _matter(query)
+        on_matter = [coverage(matter, words(f"{c['title']}\n{c['body'][:3000]}")) if matter else 1 for c in cards]
         found, life = next((h for h in hits if h.who), None), bool(BIRTH.search(query))
         who, thing = (found.who, words(found.title.split(" - ")[0])) if found else ("", [])
         own_sites = {_owner(h.url) for h in hits if h.title == OWN_SITE}
@@ -510,7 +515,7 @@ class Finder:
                 score -= 0.5
                 why.append("a job advert")
             if role_words and owner:  # someone at work needs how it is now, which is in the manual, not in what was once announced
-                score += 0.15 * bool(MANUAL.search(h.url)) - 0.2 * bool(ANNOUNCED.search(h.url)) - 0.6 * bool(PRINTED.search(h.url))  # nor in a printed copy of it
+                score += 0.15 * bool(MANUAL.search(h.url)) - 0.45 * bool(ANNOUNCED.search(h.url)) - 0.6 * bool(PRINTED.search(h.url))  # nor in a printed copy of it
             if need and owner:  # the maker's own page on what this job is about
                 on_it = its_page(need, h.url, c["title"], names)
                 score += 1.1 * on_it - 0.4 * bool(BESIDE.search(h.url)) + 1.0 * (on_it > 0.4 and page is not None) * has_facts(need, page.text if page else "")
@@ -538,7 +543,13 @@ class Finder:
                 score += 0.5 + 0.3 * min(fit - FITS, 3)
                 why.append("has a table with the rows and columns asked about")
             score -= 0.35 * chatter + 0.3 * (originals and not official and not h.sure)
-            score += (0.6 if WANTS_TEST.search(query) else 0.05) * tested - 0.25 * (listicle or paid)
+            beside_it = general and not names and bool(matter) and on_matter[i] < 0.5 and max(on_matter) == 1  # a careful test of something else
+            score += (0.6 if WANTS_TEST.search(query) else 0.05) * (tested and not beside_it) - 0.25 * (listicle or paid) - 0.5 * beside_it
+            if names and not case and (primary and about >= 0.8 or about >= 0.5 and its_section(query, c["title"], c["body"])):  # the rule itself goes before those who explain it
+                score += 0.5
+            if general and i in farmed and not (official or known or primary or h.sure):  # the same text on several other sites: written to be spread, not a source
+                score, trust = score - 0.45, trust - 0.15
+                why.append("the same text is on several other sites")
             if owner and names and about < 0.8 and COMPARES.search(query):  # one maker's page, when two things are to be compared
                 score -= 0.35
 
@@ -849,6 +860,22 @@ def _role(role) -> tuple[list[str], str]:
     return own * 2 + words(hint), hint
 
 
+def its_section(query: str, title: str, body: str) -> bool:
+    """The very section asked about, set out in numbered paragraphs as laws are. It rarely repeats the name of its country."""
+    part = RULE_TITLE.search(title)
+    number = part and re.search(r"\d+$", part[0])[0]
+    return bool(number and re.search(rf"(?:\b(?:section|article|chapter|part|rule|clause|s\.)|§) ?{number}\b", query, re.I) and re.search(r"\(1\).*\(2\)", body[:4000], re.S))
+
+
+def _matter(query: str) -> list[str]:
+    """What an unnamed thing is called: "head torch" in "head torch that lasts longest in the cold"."""
+    for part in re.split(r"[,;:?]|\b(?:that|which|who|what|whose|with|without|for|at|in|on|of|and|or|to|from|by|when|where|how|is|are|does|do|has|based|under|about)\b", query, flags=re.I):
+        found = [w for w in words(re.sub(r"\b(?:best|top|longest|highest|lowest|cheapest|fastest|most|least|newest|latest|maximum|minimum|current|official|real|average|recent)\b", " ", part, flags=re.I)) if w not in VAGUE and not w.isdigit()]
+        if found:
+            return found[:3]
+    return []
+
+
 def _core(query: str, hint: str) -> str:
     """The subject alone. An engineer or a security officer asking about "the paid plan" does not need its price."""
     core = squash(PLAN.sub(" ", query))
@@ -1027,7 +1054,7 @@ def _copies(cards, case=None, makers=()) -> dict[int, str]:
                 continue  # one publisher repeating itself is not a fake second opinion
             alike = 0.8 if twice else 0.12 if i in lists and j in lists else 0.3  # the same picks in the same order is copying, even if reworded
             same_list = min(len(picks[i]), len(picks[j])) >= 4 and picks[i][:4] == picks[j][:4]
-            if j not in out and (same_list or small >= 20 and len(grams[i] & grams[j]) / small > alike) and cards[i]["hit"].url != cards[j]["hit"].url:
+            if j not in out and (same_list or small >= 20 and len(grams[i] & grams[j]) / small > alike or 5 <= small < 20 and len(grams[i] & grams[j]) / small >= 0.5) and cards[i]["hit"].url != cards[j]["hit"].url:
                 out[i] = host(cards[j]["hit"].url)
                 break
     return out
