@@ -39,6 +39,7 @@ Practice tasks can be learned by heart, so we also score the engine on questions
 ## Read on
 
 - [WRITEUP.md](WRITEUP.md): what it does, how we tested it, and how we used Produck
+- [presentation/PRESENTATION.md](presentation/PRESENTATION.md): the demo script, what makes it different, and how it works
 - [engine/README.md](engine/README.md): how to run it, and how each blocker is handled
 
 ## Run it
@@ -48,6 +49,13 @@ Needs [uv](https://docs.astral.sh/uv/) and Google Chrome.
     cd engine
     cp .env.example .env          # add at least one search key
     uv run server.py --port 8787
+
+## Put it on AWS
+
+    python3 deploy/deploy.py up      # needs Docker and a signed-in AWS CLI
+    python3 deploy/deploy.py down    # deletes it all again, so that it costs nothing
+
+It runs as one container on ECS Express Mode, behind an HTTPS address. Visitors need the password in `deploy/.password`, because every question uses search credit.
 
 ## See it work
 
