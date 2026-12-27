@@ -37,7 +37,7 @@ def site():
 @pytest.fixture(scope="session")
 def call():
     port = free_port()
-    env = os.environ | {"FLAME_ALLOW_LOCAL": "1", "FLAME_TRACE": "0"}
+    env = os.environ | {"FLAME_ALLOW_LOCAL": "1", "FLAME_TRACE": "0", "FLAME_KEEP": "0"}
     proc = subprocess.Popen([sys.executable, "server.py", "--port", str(port)], cwd=ROOT, env=env)
     for _ in range(100):
         try:

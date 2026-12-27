@@ -17,6 +17,7 @@ from starlette.routing import Route
 from flame.engine import Engine
 from flame.fetch import Blocked
 from flame.find import Finder
+from flame.kept import Kept
 
 HERE = Path(__file__).parent
 LIMITS = {"/find": 64 * 1024, "/inspect": 64 * 1024, "/open": 256 * 1024}
@@ -73,6 +74,8 @@ def make_app() -> Starlette:
         load_env()
         state["engine"] = Engine()
         state["finder"] = Finder(state["engine"])
+        if os.environ.get("FLAME_KEEP", "1") == "1":
+            state["finder"].web.kept = Kept(HERE / "logs" / "searches.jsonl")
         for start in (state["engine"].fetcher.browser(), state["engine"].warm(), state["finder"].releases.warm()):  # so the first request isn't slow
             asyncio.create_task(start).add_done_callback(lambda t: t.cancelled() or t.exception())
         yield
