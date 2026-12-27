@@ -40,14 +40,16 @@ def ruling(text, url, title="DUCK v. DRAKE, 77 U.S. 311 (1931)"):
     return page(f"<title>{title}</title><h1>{title}</h1><p>Argued March 3, 1931. Decided June 1, 1931.</p>{PAD}<h2>Opinion</h2><p>{text}</p>{PAD}", url)
 
 
-def test_the_copy_that_answers_best_comes_first_and_alone():
+def test_the_reporter_the_citation_names_comes_first_and_alone():
     query = "Duck v. Drake 77 U.S. 311 (1931) majority opinion nesting rights on public ponds"
-    poor = ruling("The clerk noted the time of day and the weather.", "https://www.govinfo.gov/content/pkg/a.pdf")
-    good = ruling("We hold that nesting rights on public ponds belong to every duck alike, and no drake may sell them.", "https://static.case.law/us/77/html/0311-01.html")
-    cards = [card(p, Hit(p.url, p.title)) for p in (poor, good)]
-    found, most = _best_copy(cards, query, CASE.search(query), 3)
-    assert found[0]["page"] is good and most == 1
-    assert _best_copy(cards[:1], query, CASE.search(query), 3)[1] == 3  # nothing sure, so nothing is left out
+    says = "We hold that nesting rights on public ponds belong to every duck alike, and no drake may sell them."
+    scan, cited, poor = ruling(says, "https://www.govinfo.gov/content/pkg/a.pdf"), ruling(says, "https://static.case.law/us/77/html/0311-01.html"), ruling("The clerk noted the time of day.", "https://static.case.law/us/77/html/0311-01.html")
+    cards = lambda *pages: [card(p, Hit(p.url, p.title)) for p in pages]
+    found, most = _best_copy(cards(scan, cited), query, CASE.search(query), 3)
+    assert found[0]["page"] is cited and most == 1
+    found, most = _best_copy(cards(scan, scan, poor), query, CASE.search(query), 3)
+    assert [c["page"] for c in found] == [scan, poor, scan] and most == 3  # it lacks the sentence, so the better copy leads and both are given
+    assert _best_copy(cards(scan), query, CASE.search(query), 3)[1] == 3  # another library alone is not enough
 
 
 def test_what_is_asked_about_a_ruling():

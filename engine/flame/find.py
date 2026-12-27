@@ -775,16 +775,19 @@ def _beside(title: str, asked) -> tuple[int, int]:
 
 
 def _best_copy(cards: list[dict], query: str, case, most: int) -> tuple[list[dict], int]:
-    """One ruling lies in several libraries, and a scan can lack the very sentence. First the copy whose passages answer best, and alone if they leave nothing open."""
+    """One ruling lies in several libraries, and a scan can lack the very sentence. First the copy whose passages answer best.
+    The volume and page of the reporter that the citation names is the copy to cite: alone if its passages leave nothing open, and always among those given."""
     said = {}
-    for i, c in enumerate(cards[:most]):
+    for i, c in enumerate(cards[:5]):
         if c["page"] and c["page"].status == 200 and trusted(c["hit"].url) and names_case(c["title"], case) and not c["spam"] and not c["page"].warnings:
             said[i] = says_of_ruling(c["page"], query)
     if not said:
         return cards, most
     points = {i: (covers >= 0.8) + 0.5 * holds + 0.3 * covers - 0.0005 * size - 0.01 * i for i, (covers, holds, size) in said.items()}
-    first = max(points, key=points.__getitem__)
-    return [cards[first], *cards[:first], *cards[first + 1:]], 1 if said[first][0] >= (0.6 if said[first][1] else 0.75) else most
+    cited = next((i for i in said if host(cards[i]["hit"].url) == "static.case.law"), None)
+    alone = cited is not None and said[cited][0] >= (0.6 if said[cited][1] else 0.75)
+    order = list(dict.fromkeys(([cited] if alone else []) + [max(points, key=points.__getitem__)] + ([cited] if cited is not None else []) + list(range(len(cards)))))
+    return [cards[i] for i in order], 1 if alone else most
 
 
 def _proven(card: dict, query: str, case) -> bool:
