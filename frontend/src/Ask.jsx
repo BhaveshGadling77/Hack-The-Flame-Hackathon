@@ -10,9 +10,14 @@ export default function Ask({ run, recorded, setRecorded, sample, examples }) {
   const [role, setRole] = useState(run.role || '')
   const [shown, setShown] = useState(null)
   const box = useRef(null)
-  useEffect(() => { // the box grows with the question
-    box.current.style.height = 'auto'
-    box.current.style.height = `${box.current.scrollHeight}px`
+  useEffect(() => { // the box grows with the question, and again when the window changes
+    const fit = () => {
+      box.current.style.height = 'auto'
+      box.current.style.height = `${box.current.scrollHeight}px`
+    }
+    fit()
+    addEventListener('resize', fit)
+    return () => removeEventListener('resize', fit)
   }, [query, run.state])
 
   const same = (q, r) => examples.find(x => x.query === q.trim() && (x.role || '') === r)

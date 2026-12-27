@@ -54,8 +54,8 @@ form button:hover, .pane > button:hover { background: var(--ink); }
 .note.calm { border-color: var(--soft); background: none; padding: 0 .7rem; margin: .5rem 0 0; font-size: .9rem; color: var(--soft); }
 
 .calls { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; margin: .9rem 0; flex: none; }
-.calls button { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: 0 .5rem; text-align: left; border: 0; background: #d5deed; padding: .5rem .8rem; color: var(--soft); position: relative; white-space: nowrap; overflow: hidden; font-size: .92rem; line-height: 1.35; }
-.calls b { font-size: 1.1rem; color: var(--ink); grid-column: 1 / 3; }
+.calls button { width: 100%; height: 100%; display: flex; flex-wrap: wrap; align-content: flex-start; justify-content: space-between; gap: 0 .5rem; text-align: left; border: 0; background: #d5deed; padding: .5rem .8rem; color: var(--soft); position: relative; white-space: nowrap; overflow: hidden; font-size: .92rem; line-height: 1.35; }
+.calls b { font-size: 1.1rem; color: var(--ink); flex: 0 0 100%; }
 .calls .did { background: var(--sheet); }
 .calls .did:hover b { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 3px; }
 .calls [aria-expanded=true], .calls [aria-expanded=true] b { background: var(--ink); color: #fff; }
@@ -148,7 +148,8 @@ caption { text-align: left; font-weight: 700; font-size: 1.15rem; padding-bottom
   .answer, .starts { overflow: visible; } .trio, .duo, .proof { grid-template-columns: minmax(0, 1fr); }
   .stream ol { grid-template-columns: 1fr; gap: 1.4rem; } .stream svg, .spans { display: none; }
 }
+@media (max-width: 1200px) { header { gap: 1rem; } nav { gap: .9rem; } .on-ask header { flex-wrap: wrap; gap: .2rem 1rem; } }
 @media (max-width: 1000px) { :root { font-size: 16px; } }
-@media (max-width: 600px) { .calls button { grid-template-columns: 1fr; padding: .5rem .6rem; } header, main, .near, .web { padding-left: 1.1rem; padding-right: 1.1rem; } header { flex-wrap: wrap; gap: .3rem 1.2rem; } nav { gap: 1rem; } .squares { grid-template-columns: repeat(11, 1fr) !important; } .field strong { font-size: 2.6rem; } }
+@media (max-width: 600px) { .calls button { padding: .5rem .6rem; } header, main, .near, .web { padding-left: 1.1rem; padding-right: 1.1rem; } header { flex-wrap: wrap; gap: .3rem 1.2rem; } nav { gap: 1rem; } .squares { grid-template-columns: repeat(11, 1fr) !important; } .field strong { font-size: 2.6rem; } }
 @media (prefers-reduced-motion: reduce) { .calls .busy::after { animation: none; width: 100%; } }
 form textarea:focus-visible, form input:focus-visible { outline: 0; } /* the whole form shows the focus */

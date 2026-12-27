@@ -2,7 +2,7 @@
 export function Words({ text }) {
   const blocks = []
   for (const line of text.split('\n')) {
-    if (!line.trim()) continue
+    if (!line.trim() || line.trim() === '```' || /^[|+]?[-=+| ]{3,}[|+]?$/.test(line.trim())) continue // lines that only draw a frame
     const row = line.trim().startsWith('|') && line.trim().endsWith('|')
     const last = blocks.at(-1)
     if (row) {
