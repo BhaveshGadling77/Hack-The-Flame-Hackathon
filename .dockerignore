@@ -1,0 +1,9 @@
+# only what the engine needs; above all no .env and no logs
+*
+!engine
+engine/.env
+engine/.env.*
+engine/.venv
+engine/logs
+engine/tests
+**/__pycache__
