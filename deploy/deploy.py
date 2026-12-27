@@ -93,6 +93,7 @@ def up():
     wanted = {"primaryContainer": {"image": image, "containerPort": PORT, "environment": [{"name": "GUI_OPEN", "value": "1"}], "secrets": [{"name": n, "valueFrom": f"{parameters}/{n}"} for n in names]},
               "executionRoleArn": f"arn:aws:iam::{me}:role/{RUNS}", "healthCheckPath": "/health", "cpu": "2048", "memory": "4096",
               "scalingTarget": {"minTaskCount": 1, "maxTaskCount": 1}}
+    begun = time.time() - 5
     if arn := service():
         aws("ecs", "update-express-gateway-service", given={"serviceArn": arn, **wanted})
     else:
@@ -104,7 +105,22 @@ def up():
                 break
             time.sleep(wait)
         arn = made["service"]["serviceArn"]
-    print("Started. A first start takes some minutes.\nAddress:", address(arn) or "not known yet; run this again", "\nThe page is open to everybody. The engine's own calls need the password in deploy/.password.")
+    settled(begun)
+    print("It is up.\nAddress:", address(arn) or "not known yet; run this again", "\nThe page is open to everybody. The engine's own calls need the password in deploy/.password.")
+
+
+def settled(begun: float):
+    """Wait for AWS to finish. It takes the new version back if more than 1% of the replies are errors, and a wrong
+    password is one too. So leave the page alone until this is done."""
+    print("Starting it. This takes five to ten minutes.", flush=True)
+    while time.time() < begun + 1500:
+        time.sleep(15)
+        done = aws("ecs", "list-service-deployments", "--cluster", "default", "--service", NAME, "--created-at", f"after={int(begun)}")["serviceDeployments"]
+        if done and done[0]["status"] == "SUCCESSFUL":
+            return
+        if done and done[0]["status"] in ("STOPPED", "ROLLBACK_SUCCESSFUL", "ROLLBACK_FAILED"):
+            sys.exit(f"AWS did not keep this version: {done[0].get('statusReason', done[0]['status'])}")
+    sys.exit("AWS is still busy after 25 minutes. Look at the service in the ECS console.")
 
 
 def down():
