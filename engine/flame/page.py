@@ -1551,6 +1551,8 @@ def _signpost(text: str, headings: set[str]) -> bool:
     lines = [x.strip() for x in text.split("\n") if x.strip()]
     items = [x[2:].strip() for x in lines if x.startswith("- ")]
     known = sum(squash(x).lower() in headings for x in items)
+    if any(len(x.split()) >= 10 and re.search(r"\d", x) for x in lines if not x.startswith("- ")):
+        return False  # "Released on 3 November 2025, with news in these areas:" says something of its own
     return len(items) >= 2 and (known >= 0.6 * len(items) and len(items) >= 0.5 * len(lines) and known > 2 or sum(x.endswith(("»", "›", ">")) for x in items) >= len(items) / 2)
 
 

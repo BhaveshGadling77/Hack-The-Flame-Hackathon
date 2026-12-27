@@ -72,7 +72,10 @@ ENGLISH = (
     (re.compile(r"^(https?://docs\.aws\.amazon\.com/)[a-z]{2}_[a-z]{2}/", re.I), r"\1"),
     (re.compile(r"^(https?://aws\.amazon\.com/)(?:ar|cn|de|es|fr|id|it|jp|ko|pt|ru|th|tr|tw|vi)/", re.I), r"\1"),
     (re.compile(r"^(https?://developer\.mozilla\.org/)(?!en-US/)[a-z]{2}(?:-[a-z]{2})?(?=/docs/)", re.I), r"\1en-US"),
-    (re.compile(r"^(https?://(?:[\w-]+\.)*google\.com/[^?#]*)\?hl=(?!en)[\w-]+$", re.I), r"\1"),
+    (re.compile(r"([?&])hl=(?!en)[\w-]+(?:&|(?=#|$))", re.I), r"\1"),
+    (re.compile(r"^(https?://[^/]+/)(?:ar|cs|de|es|fa|fr|id|it|ja|ko|nl|pl|pt|pt-br|ru|tr|uk|vi|zh|zh-cn|zh-tw)(?=/(?:stable|latest|dev|main|v?\d+(?:\.(?:\d+|x))*)/)", re.I), r"\1en"),  # as Read the Docs has it: language, version, page
+    (re.compile(r"^(https?://www\.apple\.com)/[a-z]{2}(?:-[a-z]{2})?(?=/newsroom/)", re.I), r"\1"),
+    (re.compile(r"^(https?://support\.apple\.com/|https?://(?:www|azure|support)\.microsoft\.com/)(?!en-us/)[a-z]{2}-[a-z]{2}(?=/)", re.I), r"\1en-us"),
     (re.compile(r"^(https?://(?:[\w-]+\.)*(?:postgresql|python|djangoproject|php|kubernetes|cloudflare|stripe|github|mongodb|redis|docker)\.(?:org|com|net|io)/)(?:de|es|fr|it|ja|ko|pl|pt|pt-br|ru|tr|uk|zh|zh-cn|zh-tw|zh-hans|id)(?=/)", re.I), r"\1"),
 )
 
@@ -82,6 +85,6 @@ def in_english(url: str, query: str) -> str:
     if not query.isascii():
         return url
     for copy, original in ENGLISH:
-        if copy.match(url):
-            url = re.sub(r"(?<=[^:/])//", "/", copy.sub(original, url))
+        if copy.search(url):
+            url = re.sub(r"(?<=[^:/])//", "/", copy.sub(original, url)).rstrip("?&")
     return url

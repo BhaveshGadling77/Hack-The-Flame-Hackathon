@@ -22,7 +22,7 @@ from .publishers import kept_by
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .standards import look_up as standards
 from .text import address_date, age_days, amendment, as_of, bm25, clip, coverage, squash, steady, undated, words
-from .web import Hit, WebSearch, fill_search_url, read_results
+from .web import Hit, WebSearch, fill_search_url, plain, read_results
 
 # What each kind of job usually needs from a page. The role's own words are always used too.
 ROLES = [
@@ -58,7 +58,6 @@ JOBS = re.compile(r"//(?:[\w-]+\.)*(?:indeed|glassdoor|ziprecruiter|monster|nauk
 JOB_TERMS = re.compile(r"\b(?:job (?:description|summary|title|type)|position (?:title|summary|overview)|reports to|essential (?:duties|functions)|(?:minimum|preferred|required) qualifications|equal opportunity employer|salary range|how to apply|the job for you)\b", re.I)
 MANUAL = re.compile(r"//(?:[\w-]+\.)*(?:docs?|developers?|help|support|learn|reference)\.|/(?:docs?|documentation|reference|manual|help|support)/", re.I)
 ANNOUNCED = re.compile(r"//(?:[\w-]+\.)*(?:blogs?|news)\.|/(?:blogs?|news|newsroom|press)/", re.I)
-TRACKING = re.compile(r"([?&])(?:(?:utm_\w+|fbclid|gclid|msclkid|srsltid|mc_[ce]id|hs_amp|_hs(?:enc|mi)|refer|ref_src)=[^&#]*(?:&|(?=#|$)))+")  # who sent the visitor, not which page
 PLAN = re.compile(r"\b(?:(?:paid|pro|free|business|enterprise|teams?|premium|plus|basic|starter|standard)\s+)?(?:plans?|pricing|prices?|tiers?|subscriptions?)\b", re.I)
 SEARCH_PAGE = re.compile(r"[?&]redirect=no\b|\(disambiguation\)|[?&](?:s|search|keyword|search_query|srsearch)=[^&]+|/search(?:/|\?|$)|/api\.php\b", re.I)
 BACKSTAGE = re.compile(r"\bwikipedia\.org/wiki/(?:Talk|User|User_talk|Wikipedia|Wikipedia_talk|File|Category|Template|Template_talk|Portal|Help|Special|Draft|Module):", re.I)  # editors talking about an article
@@ -751,7 +750,7 @@ def _address(card) -> str:
     """Where the page is, which is what to cite. "aws.com/lambda/pricing" only forwards to it, and so does the address without its last "/"."""
     page, url = card["page"], urldefrag(card["hit"].url)[0]
     if page and page.canonical:
-        return urldefrag(page.canonical)[0]
+        return plain(urldefrag(page.canonical)[0])
     at = urldefrag(page.url)[0] if page and page.status == 200 and not page.locked else ""
     return at if at.startswith("http") and not GATE.search(at) else url
 
@@ -814,7 +813,7 @@ def _core(query: str, hint: str) -> str:
 def _tidy(hits: list[Hit], query: str) -> list[Hit]:
     """The same pages under their plain addresses: "https://anything@site.org/" is just site.org."""
     for h in hits:
-        h.url = contents.in_english(readable(TRACKING.sub(r"\1", re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url)).rstrip("?&")), query)
+        h.url = contents.in_english(readable(plain(re.sub(r"^(https?://)[^/@?#]*@", r"\1", h.url))), query)
     return hits
 
 

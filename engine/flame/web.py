@@ -28,6 +28,16 @@ class Hit:
     dated: tuple = ()  # (version, day it came out) of the releases asked about, now that they are known
 
 
+TRACKING = re.compile(r"([?&])(?:(?:(?:utm_\w+|fbclid|gclid|msclkid|srsltid|mc_[ce]id|hs_amp|_hs(?:enc|mi)|refer|ref_src|mkt_tok|trk|spm|igshid|_g[al]|ncid|plcmt)=[^&#]*|ref=[^&#]*\.[^&#]*|pg=(?!\d)[^&#]*|source=(?:post_page|rss|twitter|linkedin|newsletter|email|social)[^&#]*"
+                      r"|action=(?:edit|save|raw|history|info|print|show))(?:&|(?=#|$)))+", re.I)  # who sent the visitor and to do what, but not which page
+
+
+def plain(url: str) -> str:
+    """The address without what does not matter: "/blog/react%2D19?ref=news.site" is /blog/react-19."""
+    url = re.sub(r"%(?:2[DE]|3\d|4[1-9A-F]|5[0-9AF]|6[1-9A-F]|7[0-9AE])", lambda m: chr(int(m[0][1:], 16)), url, flags=re.I)
+    return re.sub(r"(?<=[^:/])//+", "/", TRACKING.sub(r"\1", url).rstrip("?&"))
+
+
 def article_address(host: str, title: str) -> str:
     return f"https://{host}/wiki/" + quote(title.replace(" ", "_"), safe="()',!:/")
 
