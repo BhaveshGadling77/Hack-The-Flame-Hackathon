@@ -3,10 +3,8 @@ import { ORDINARY, count, oursTokens, site, usualTokens } from './useRun.js'
 
 const COLUMN = 26, GAP = 6 // in row heights: the width of a column of text, and the space beside it
 
-/** Every page as its real lines of text, all at one scale. Yellow is what the agent was sent. */
-export default function Field({ run: live, sample, hidden }) {
-  const showing = live.state === 'idle' && sample
-  const run = showing ? sample : live
+/** Every page as its real lines of text, all at one scale. Amber is what the agent was sent. */
+export default function Field({ run }) {
   const canvas = useRef(null)
   const swept = useRef(null) // the run whose scan has been shown
   const [size, setSize] = useState([0, 0])
@@ -50,11 +48,11 @@ export default function Field({ run: live, sample, hidden }) {
         start += p.rows.length + 6
       }
       const tall = Math.max(4, pitch * 0.9)
-      g.fillStyle = '#ffe600'
+      g.fillStyle = '#ffbc54'
       for (const [x, y, len] of lit) g.fillRect(x - 1, y - (tall - pitch * 0.55) / 2, Math.max(6, (wide * len) / 100) + 2, tall)
       return sheet
     }
-    const before = layer('#8592d6', false), after = layer('#46539a', true)
+    const before = layer('#aad2c8', false), after = layer('#679791', true)
     // before the scan, and after it
     const over = c.getContext('2d')
     const done = run.state === 'done'
@@ -63,7 +61,7 @@ export default function Field({ run: live, sample, hidden }) {
       over.clearRect(0, 0, c.width, c.height)
       if (x > 0) over.drawImage(after, 0, 0, x, c.height, 0, 0, x, c.height)
       if (x < c.width) over.drawImage(before, x, 0, c.width - x, c.height, x, 0, c.width - x, c.height)
-      if (part > 0 && part < 1) { over.fillStyle = '#ffe600'; over.fillRect(x, 0, 2 * dpr, c.height) }
+      if (part > 0 && part < 1) { over.fillStyle = '#ffbc54'; over.fillRect(x, 0, 2 * dpr, c.height) }
     }
     if (!done || swept.current === run.source || matchMedia('(prefers-reduced-motion: reduce)').matches) return show(done ? 1 : 0)
     let frame, began
@@ -78,17 +76,16 @@ export default function Field({ run: live, sample, hidden }) {
     return () => cancelAnimationFrame(frame)
   }, [size, run.source, run.usual, run.state])
 
-  return <figure className="field" hidden={hidden}>
+  return <figure className="field">
     <figcaption>
-      <p className="old">{old > 0 && <><strong>{count(old)}</strong> tokens to read {readable === ORDINARY ? `the first ${ORDINARY} search results` : `${readable} of the first ${ORDINARY} search results`} in full{run.state === 'running' && ', still counting'}</>}</p>
-      <p className="new">{ours > 0 && <><strong>{count(ours)}</strong> tokens from Horsepower, {run.state === 'running' && !run.calls['/open'] ? 'so far' : 'all three replies'}</>}</p>
+      <p className="old"><strong>{old ? count(old) : '…'}</strong>tokens in {readable === ORDINARY ? ORDINARY + ' full pages' : readable + ' of ' + ORDINARY + ' pages'}</p>
+      <p className="new"><strong>{count(ours)}</strong>tokens in {Object.keys(run.calls).length} replies</p>
     </figcaption>
     <canvas ref={canvas} role="img" aria-label={old ? `Search results drawn as lines of text, ${count(old)} tokens in all. The few lines Horsepower sent are lit.` : 'Nothing drawn yet'} />
     {drawn.length > 0 && <ul>
       {source && !within && <li className="lit">{site(source.url)}, {count(source.tokens)} tokens, the page Horsepower quotes from (not counted above)</li>}
       {pages.map(p => <li key={p.place} className={p.lit.length ? 'lit' : ''}>{site(p.url)}{p.failed ? ', could not be read' : `, ${count(p.tokens)} tokens`}</li>)}
     </ul>}
-    {showing && <p className="hint">From a recorded run: “{sample.query}” Every line is a line of a real page. The lit ones are what the agent was sent.</p>}
-    {run.recordedOn && <p className="hint">Recorded on {run.recordedOn}, played at its real speed.</p>}
+    <p className="hint">Estimated tokens.{source?.lit.length > 0 && ' Amber marks the lines the agent received.'}{run.state === 'running' && ' Still counting…'}</p>
   </figure>
 }

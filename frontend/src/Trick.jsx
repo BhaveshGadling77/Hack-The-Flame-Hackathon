@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { site } from './useRun.js'
 
 const page = extra => `<h1>Kettle A: our test</h1>
@@ -21,28 +21,47 @@ const post = async (path, body) => {
   return said
 }
 
+function BasicReader({ result }) {
+  if (!result) return 'Read the page to see the result.'
+  // Compare the engine’s output with each line of the basic extraction.
+  const lines = result.usual.split('\n')
+  return lines.map((line, i) => {
+    const missing = i > 0 && line && !result.clean.includes(line)
+    return <span key={i}>{i > 0 && '\n'}{missing ? <mark>{line}</mark> : line}</span>
+  })
+}
+
 export default function Trick() {
   const [html, setHtml] = useState(ATTACKS['Invisible block'])
   const [said, setSaid] = useState(null)
   const [error, setError] = useState('')
+  const sequence = useRef(0)
+  useEffect(() => { read(ATTACKS['Invisible block']) }, [])
   async function read(text) {
+    const request = ++sequence.current
     setError('')
-    try { setSaid(await post('/demo/trap', { html: text })) } catch (e) { setSaid(null); setError(e.message) }
+    setSaid(null)
+    try {
+      const result = await post('/demo/trap', { html: text })
+      if (request === sequence.current) setSaid(result)
+    } catch (e) {
+      if (request === sequence.current) { setSaid(null); setError(e.message) }
+    }
   }
-  return <section className="page">
-    <h1>Give our agent an order</h1>
-    <p className="lead">A web page can hide text that is meant for AI agents. Edit this page, hide what you like, and see what gets through.</p>
+  return <section className="page checks">
+    <h1>Can a page trick the agent?</h1>
+    <p className="lead">Choose a test or edit the HTML. Compare what a basic reader extracts with what Horsepower sends to the agent.</p>
     <div className="examples">{Object.entries(ATTACKS).map(([name, text]) => <button key={name} type="button" aria-pressed={html === text} onClick={() => { setHtml(text); read(text) }}>{name}</button>)}</div>
     <div className="trio">
       <div className="pane"><label htmlFor="html">The web page</label>
-        <textarea id="html" spellCheck={false} value={html} onChange={e => { setHtml(e.target.value); setSaid(null) }} />
+        <textarea id="html" spellCheck={false} value={html} onChange={e => { sequence.current++; setHtml(e.target.value); setSaid(null); setError('') }} />
         <button type="button" onClick={() => read(html)}>Read this page</button></div>
-      <div className="pane"><h2>A simple page reader passes on</h2><div className="text" tabIndex={0}>{said?.usual}</div></div>
-      <div className="pane safe"><h2>Horsepower passes on</h2><div className="text" tabIndex={0}>{said?.clean}</div>
+      <div className="pane"><h2>Basic reader</h2><div className="text" tabIndex={0}><BasicReader result={said} /></div></div>
+      <div className="pane safe"><h2>Horsepower</h2><div className="text" tabIndex={0}>{said ? said.clean || 'No text passed through.' : 'Read the page to see the result.'}</div>
         {said?.warnings.map(w => <p key={w.code + w.detail} className="note">{w.detail}</p>)}</div>
     </div>
     {error && <p className="note" role="alert">{error}</p>}
-    <p className="small">The guard uses rules, not a language model. It catches common attacks, not every possible wording.</p>
+    <p className="small">The guard uses rules to flag common attacks. Some wording can still get through.</p>
     <Locked />
   </section>
 }
@@ -60,7 +79,7 @@ function Locked() {
   }
   const warnings = said?.reply.error ? [{ detail: said.reply.error.message }] : said?.reply.warnings || []
   return <div className="locked">
-    <h1>Open a page that needs a login</h1>
+    <h2>Open a page that needs a login</h2>
     <p className="lead">A sign-in screen loads like any other page. An agent that doesn’t notice may report “nothing found”.</p>
     <form onSubmit={open}><input type="url" required aria-label="Address" value={url} onChange={e => setUrl(e.target.value)} /><button disabled={busy}>{busy ? 'Opening' : 'Open it'}</button></form>
     {error && <p className="note" role="alert">{error}</p>}

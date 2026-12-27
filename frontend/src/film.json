@@ -1,0 +1,23 @@
+{
+  "forum": {
+    "logged_out": "login_required",
+    "reply3": "Reply 3, marked as the accepted answer. Raise the overload setting to 12 A. The factory setting is too cautious for cold water.",
+    "reply12": "Reply 12. Do not raise the overload setting. The cause is a blocked inlet screen. Clean it and leave the setting at 9 A.",
+    "reply14": "Reply 14. Cleaning the screen fixed it. It has now run for a full day at 9 A without tripping. Thank you."
+  },
+  "filing": {
+    "query": "Apple Inc. FY2023 Form 10-K Consolidated Balance Sheets Property, plant and equipment, net as of September 30, 2023",
+    "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019323000106/aapl-20230930.htm",
+    "document": 56470,
+    "table": 447,
+    "row": 73,
+    "excerpt": "CONSOLIDATED BALANCE SHEETS / (In millions, except number of shares, which are reflected in thousands, and par value)\n|  | September 30, 2023 | September 24, 2022 |\n|---|---|---|\n| Property, plant and equipment, net | 43,715 | 42,117 |\nSource: Apple Inc. 10-K, period ended September 30, 2023"
+  },
+  "release": {
+    "warning": {
+      "code": "injection",
+      "detail": "Hidden text on this page tried to give instructions to AI agents. It was removed."
+    },
+    "news": "Fenwick 8.2 adds shared drafts."
+  }
+}

@@ -60,11 +60,11 @@ The demo page shows the engine at work: what each of its three calls sent, what 
 
         git clone https://github.com/BhaveshGadling77/Hack-The-Flame-Hackathon.git
         cd Hack-The-Flame-Hackathon
-        git switch gui
+        git switch cat-theme-gui
 
-2. Add at least one search key. The file has to be `engine/.env`, not `.env` in the top folder:
+2. For live web searches, add a search key to `engine/.env`. If you already have that file, keep it. You can skip this step for the guided presentation.
 
-        cp engine/.env.example engine/.env
+        cp -n engine/.env.example engine/.env
 
 3. Start it. On a Mac you can also double-click the file:
 
@@ -76,8 +76,12 @@ To start it by hand instead: `cd engine`, then `uv run gui.py`, and open the add
 
 ### Using it
 
-- Keys 1 to 6 start the examples.
-- "Use recorded runs" plays the examples back without internet or search keys. `uv run gui.py --record`, in `engine`, records them again.
+- Select **Start demo** beside Case files for the [two-minute finals walkthrough](presentation/PRESENTATION.md). Use the arrow keys to move between steps and Escape to finish. The searches in the walkthrough use local recordings. The hidden-instruction test runs through the local parser.
+- Select **Live** to search the web. Pick a role, type a question, and press Enter. **Recorded** replays saved questions at their original pace. **Skip to result** jumps to the end.
+- Keys **1–6** open case files, and **/** focuses the search box. Try case 6 to compare the same question across finance, engineering and security.
+- Select **/find**, **/inspect** or **/open** to see the request and response. **How it works** shows the search counts from the latest completed result or a clearly labeled example.
+- **Cases from the film** revisits the test forum, Apple’s filing and the release notes using saved excerpts. The Apple case also offers a new live search.
+- To replace the saved runs, run `uv run gui.py --record` in `engine` with live search configured.
 - `GUI_PASSWORD=... ./start-gui.command` asks visitors for a password.
 
 ### Changing the page

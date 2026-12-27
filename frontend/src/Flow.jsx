@@ -1,44 +1,83 @@
-import { count, oursTokens, seconds } from './useRun.js'
+import Icon from './Icon.jsx'
+import { count, oursTokens, site } from './useRun.js'
+import './flow.css'
 
-const W = 1300, TALL = 190, STEP = W / 5
+const hasPassage = run => run?.calls['/find']?.reply.results?.length &&
+  run.calls['/inspect']?.reply.outline?.length && run.calls['/open']?.reply.content
+const duration = ms => ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : ms ? ms + ' ms' : '< 1 ms'
 
-/** The question's way through the engine. The stream is as thick as the number of pages still in it. */
-export default function Flow({ run: live, sample }) {
-  const run = live.calls['/open']?.reply.content ? live : sample
-  if (!run) return <section className="page"><h1>How a question is answered</h1><p className="lead">Ask a question first, and its way through the engine appears here.</p></section>
-  const find = run.calls['/find'], ranked = run.progress.findLast(e => e.what === 'rank') || { found: 1, read: 1 }
-  const services = [...new Set(run.progress.filter(e => e.what === 'search').map(e => e.name))]
-  const counts = [ranked.found, ranked.read, ranked.read, find.reply.results.length, 1]
-  const thick = n => Math.max(5, (n / Math.max(...counts)) * TALL)
-  const middle = TALL / 2 + 4
-  const edge = side => counts.map((n, i) => {
-    const y = middle + (side * thick(n)) / 2, x = i * STEP, last = i ? middle + (side * thick(counts[i - 1])) / 2 : y
-    return i ? `C ${x - 5} ${last} ${x + 5} ${y} ${x + 45} ${y} L ${x + STEP - 55} ${y}` : `M 0 ${y} L ${STEP - 55} ${y}`
-  }).join(' ')
-  const back = [...counts].map((n, i) => [i, middle + thick(n) / 2]).reverse()
-  const shape = `${edge(-1)} L ${W} ${middle - thick(1) / 2} L ${W} ${middle + thick(1) / 2} ` + back.map(([i, y]) => {
-    const before = i ? middle + thick(counts[i - 1]) / 2 : y
-    return i ? `L ${i * STEP + 45} ${y} C ${i * STEP + 5} ${y} ${i * STEP - 5} ${before} ${i * STEP - 55} ${before}` : `L 0 ${y}`
-  }).join(' ') + ' Z'
-  const pages = n => `${n} ${n === 1 ? 'page' : 'pages'}`
-  const steps = [
-    [`${pages(ranked.found)} found`, 'Look in two places at once', <>Straight at the publisher: company reports at the SEC, court volumes, standards, laws, release lists. And on the web{services.length > 0 && <>, here with {new Intl.ListFormat('en').format(services)}</>}.</>],
-    [`${ranked.read} read`, 'Read them properly', 'A plain download first, Chrome only for pages that need it, and huge PDFs in parts.'],
-    ['Cleaned', 'Take out the traps', 'Hidden text and orders to AI agents come out. Login screens are marked. The rest becomes small pieces, and tables keep their headers.'],
-    [`${find.reply.results.length} offered`, 'Rank the sources', 'The original before copies, the right date before the newest, and what this reader needs.'],
-    [`${count(oursTokens(run))} tokens sent`, 'Quote the passage', 'The few sentences or rows that answer, word for word, with source, date and warnings.'],
+/** Each bundle shows how many items left the previous step. */
+function Strands({ total }) {
+  const strands = Math.min(total, 80)
+  return <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+    {Array.from({ length: strands }, (_, i) => {
+      const y = 50 + (i - (strands - 1) / 2) * Math.min(6, 82 / strands)
+      return <path key={i} d={`M0 50 C28 50 24 ${y} 50 ${y} S72 50 100 50`} vectorEffect="non-scaling-stroke" />
+    })}
+    <path className="flow-signal" d="M0 50H100" pathLength="100" vectorEffect="non-scaling-stroke" />
+  </svg>
+}
+
+function Pipeline({ run }) {
+  const rank = run.progress.findLast(e => e.what === 'rank')
+  const stages = [
+    ...(rank ? [[rank.found, 'page', 'found'], [rank.read, 'page', 'read']] : []),
+    [run.calls['/find'].reply.results.length, 'source', 'offered'],
+    [run.calls['/inspect'].reply.outline.length, 'section', 'listed'],
+    [1, 'passage', 'opened'],
   ]
-  return <section className="page flow">
-    <h1>How a question is answered</h1>
-    <p className="lead">The stream is as thick as the number of pages still in it. These are the real counts for “{run.query}”{run.role && `, asked for ${run.role}`}{run === sample && ', from a recorded run'}.</p>
-    <div className="stream">
-      <svg viewBox={`0 0 ${W} ${TALL + 8}`} preserveAspectRatio="none" aria-hidden="true">
-        <defs><linearGradient id="g"><stop offset=".77" stopColor="#17204d" /><stop offset=".83" stopColor="#ffe600" /></linearGradient></defs>
-        <path d={shape} fill="url(#g)" />
-      </svg>
-      <ol>{steps.map(([number, title, text]) => <li key={title}><strong>{number}</strong><h2>{title}</h2><p>{text}</p></li>)}</ol>
-      <div className="spans"><p><b>find</b> {seconds(find.ms)}</p><p><b>inspect, open</b> {seconds(run.calls['/inspect'].ms + run.calls['/open'].ms)}</p></div>
-    </div>
-    <p className="lead">Every step is plain code. No language model runs inside, so there is no model to pay for.</p>
-  </section>
+  return <ol className="flow-pipeline" aria-label="Search stages">
+    {stages.map(([n, item, verb], i) => <li key={verb}>
+      {i < stages.length - 1 && <Strands total={n} />}
+      <strong>{count(n)}</strong> {item}{n === 1 ? '' : 's'} {verb}
+    </li>)}
+  </ol>
+}
+
+function Exchange({ run }) {
+  const source = run.calls['/find'].reply.results[0]
+  const services = [...new Set(run.progress.filter(e => e.what === 'search').map(e => e.name))]
+  const steps = [
+    ['/find', 'Rank the sources', <>Horsepower checks publishers and searches the web{services.length > 0 &&
+      <> via {new Intl.ListFormat('en').format(services)}</>}. It ranks pages by authority, date and role.</>],
+    ['/inspect', 'Locate the passage', <>The engine checks <b>{site(source.url)}</b> for hidden instructions. It lists matching sections, tables and charts in order of relevance.</>],
+    ['/open', 'Read the evidence', <>The agent picks a section by ID and gets the publisher’s exact words. Tables keep their headers and units.</>],
+  ]
+  return <ol className="flow-calls" aria-label="Agent API calls">
+    {steps.map(([path, title, description]) => {
+      const call = run.calls[path]
+      return <li key={path}>
+        <div><code>{path}</code><span>{duration(call.ms)} · {count(call.tokens)} tokens</span></div>
+        <h2>{title}</h2>
+        <p>{description}</p>
+      </li>
+    })}
+  </ol>
+}
+
+export default function Flow({ run: current, sample }) {
+  const run = hasPassage(current) ? current : hasPassage(sample) ? sample : null
+  return <div className="blueprint">
+    <section className="page flow">
+      <div className="flow-title">
+        <h1>From question to evidence</h1>
+        {run && <div className="flow-cost"><strong>{count(oursTokens(run))} tokens</strong> across three replies</div>}
+      </div>
+      {run ? <>
+        <div className="flow-context">
+          <span><Icon name={run.recording ? 'play' : 'globe'} size={17} />
+            {run === sample ? 'Recorded example' : run.recording ? 'Recorded search' : 'Live search'}
+            {run.recordedOn && <> · {run.recordedOn}</>}{run.role && <> · {run.role}</>}
+          </span>
+          <p>“{run.query}”</p>
+        </div>
+        <Pipeline run={run} />
+        <Exchange run={run} />
+      </> : <p className="lead">Run a search to see which pages the engine checked and what each call returned.</p>}
+      <div className="flow-foot">
+        <p>Rules written in code rank pages and select passages. <b>No language model runs inside Horsepower.</b></p>
+        <a href="#ask">Back to search <Icon name="arrow" /></a>
+      </div>
+    </section>
+  </div>
 }

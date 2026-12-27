@@ -1,121 +1,204 @@
-import { useEffect, useRef, useState } from 'react'
-import Field from './Field.jsx'
-import { Words } from './Words.jsx'
-import { count, seconds, site } from './useRun.js'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import CaseArt from './CaseArt.jsx'
+import Icon from './Icon.jsx'
+import Evidence from './Evidence.jsx'
+import Film from './Film.jsx'
 
-const CALLS = [['/find', 'find', 'which page?'], ['/inspect', 'inspect', 'which part?'], ['/open', 'open', 'send it']]
+const FILES = {
+  ibm: ['Annual report', 'What were IBM’s inventory and current assets at the end of 2023?'],
+  go: ['Release history', 'Which Go release was newest on March 1, 2025?'],
+  brown: ['Court ruling', 'What did the Court decide in Brown v. Board of Education?'],
+  rfc: ['Internet standard', 'What time step does RFC 6238 recommend for TOTP?'],
+  fed: ['Federal Reserve', 'What is the current federal funds target range?'],
+  'workers-finance': ['One search, three roles', 'Compare Cloudflare Workers for finance, engineering and security.'],
+}
+const ROLES = { '': 'General', finance: 'Finance', engineering: 'Engineering', security: 'Security' }
+const base = import.meta.env.BASE_URL
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)')
 
-export default function Ask({ run, recorded, setRecorded, sample, examples }) {
-  const [query, setQuery] = useState(run.query)
-  const [role, setRole] = useState(run.role || '')
-  const [shown, setShown] = useState(null)
+function Office({ active }) {
+  const movie = useRef(null)
+  const [motion, setMotion] = useState(!reduceMotion.matches)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    const onChange = () => setMotion(!reduceMotion.matches)
+    reduceMotion.addEventListener('change', onChange)
+    return () => reduceMotion.removeEventListener('change', onChange)
+  }, [])
+  useEffect(() => {
+    const video = movie.current
+    if (!video || failed) return
+    if (motion && active) video.play().catch(e => { if (e.name !== 'AbortError') setMotion(false) })
+    else video.pause()
+  }, [motion, active, failed])
+  return <>
+    <div className="office" aria-hidden="true">
+      {!failed && <video ref={movie} muted loop playsInline preload="none" onError={() => setFailed(true)}
+        poster={base + 'office.webp'} src={base + 'office.mp4'} />}
+    </div>
+    {!failed && <button className="motion" aria-label={motion ? 'Pause animation' : 'Play animation'}
+      onClick={() => setMotion(!motion)}><Icon size={15} name={motion ? 'pause' : 'play'} /></button>}
+  </>
+}
+
+function Files({ examples, pick, recorded, startDemo }) {
+  const files = examples?.filter(x => x.name)
+  return <section className="files wrap" aria-labelledby="case-heading">
+    <div className="files-title">
+      <Icon name="folder" size={28} /><h2 id="case-heading">Case files</h2>
+      <span className="rule" />
+      <span className="keys"><Icon name="keyboard" size={19} />Press 1–6 to {recorded ? 'replay' : 'search'}</span>
+      {startDemo && <button type="button" className="start-demo" onClick={startDemo} title="Present five steps with recorded searches"><Icon name="play" size={15} />Start demo</button>}
+    </div>
+    {!files ? <p role="status">Loading case files…</p> : !files.length ?
+      <p role="alert">Couldn’t load the examples. Check the engine connection and <button className="link" onClick={() => location.reload()}>reload</button>.</p> :
+      <ol className="folders">{files.map((x, i) => {
+        const [name, prompt] = FILES[x.id] || [x.name, x.query]
+        return <li key={x.id}><button className="folder" title={x.query} type="button" onClick={() => pick(x)}
+          aria-keyshortcuts={String(i + 1)} disabled={recorded && !x.recorded}>
+          <span className="folder-tab">Case {String(i + 1).padStart(2, '0')}</span>
+          <span className="folder-face">
+            <span className="folder-copy"><strong>{name}</strong><span>{prompt}</span></span>
+            <CaseArt id={x.id} />
+          </span>
+        </button></li>
+      })}</ol>}
+  </section>
+}
+
+function Recents({ items, choose, clear }) {
+  const panel = useRef(null)
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    if (!open) return
+    const outside = e => { if (!panel.current.contains(e.target)) setOpen(false) }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('focusin', outside)
+    return () => {
+      document.removeEventListener('pointerdown', outside)
+      document.removeEventListener('focusin', outside)
+    }
+  }, [open])
+  return <div className="recents" ref={panel} onKeyDown={e => {
+    if (e.key === 'Escape') { setOpen(false); panel.current.querySelector('button').focus() }
+  }}>
+    <button type="button" className="picker" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <Icon name="history" size={17} />Recent searches<Icon name="down" size={14} />
+    </button>
+    {open && <div className="recent-menu">
+      {!items.length ? <p>No searches yet in this tab.</p> :
+        <><p>Choose a question to edit</p>{items.map(x =>
+          <button type="button" key={x.role + ':' + x.query} onClick={() => { choose(x); setOpen(false) }}>
+            <small>{ROLES[x.role]}</small>{x.query}
+          </button>)}
+          <button type="button" className="clear-history" onClick={() => { clear(); setOpen(false) }}>Clear history</button></>}
+    </div>}
+  </div>
+}
+
+export default function Ask({ run, recorded, setRecorded, examples, active, guided, startDemo }) {
+  const [query, setQuery] = useState('')
+  const [role, setRole] = useState('')
+  const [recents, setRecents] = useState([])
+  const [note, setNote] = useState('')
   const box = useRef(null)
-  useEffect(() => { // the box grows with the question, and again when the window changes
+  const idle = run.state === 'idle'
+  const running = run.state === 'running'
+  useLayoutEffect(() => {
+    if (!active || guided) return
     const fit = () => {
       box.current.style.height = 'auto'
-      box.current.style.height = `${box.current.scrollHeight}px`
+      box.current.style.height = box.current.scrollHeight + 'px'
     }
     fit()
     addEventListener('resize', fit)
     return () => removeEventListener('resize', fit)
-  }, [query, run.state])
+  }, [query, active, guided, idle])
+  useEffect(() => { setNote('') }, [recorded])
+  useEffect(() => {
+    if (idle) { setQuery(''); setRole(''); setNote('') }
+  }, [idle])
 
-  const same = (q, r) => examples.find(x => x.query === q.trim() && (x.role || '') === r)
-  const [note, setNote] = useState('')
-  function ask(q, r) {
-    if (!q.trim()) return box.current.focus()
-    const known = same(q, r)
-    if (recorded && !known?.recorded) return setNote('There is no recorded run of this question. Pick an example, or untick “Use recorded runs”.')
+  function ask(q, r, replay = recorded) {
+    q = q.trim()
+    if (!q) return box.current.focus()
+    const known = examples?.find(x => x.query === q && (x.role || '') === r)
+    if (replay && !known?.recorded) {
+      setNote('This question and role have no recording. Choose a case file or switch to live search.')
+      return
+    }
     setNote('')
-    setShown(null)
-    run.start(q.trim(), r || null, recorded ? known.id : null)
+    setRecents(list => [{ query: q, role: r }, ...list.filter(x => x.query !== q || x.role !== r)].slice(0, 8))
+    run.start(q, r || null, replay ? known.id : null)
+    scrollTo(0, 0)
   }
-  function pick(x) {
+  function pick(x, replay = recorded) {
+    if (guided) {
+      run.start(x.query, x.role, x.id)
+      run.skip()
+      scrollTo(0, 0)
+      return
+    }
     setQuery(x.query)
     setRole(x.role || '')
-    ask(x.query, x.role || '')
+    ask(x.query, x.role || '', replay)
   }
-  useEffect(() => { // 1 to 6 start an example, so the presenter needn't aim
-    const key = e => {
-      if (e.target.matches('input, textarea, select') || e.metaKey || e.ctrlKey || e.altKey) return
-      const x = examples.filter(x => x.name)[Number(e.key) - 1]
+  useEffect(() => {
+    if (!active || guided) return
+    function key(e) {
+      if (e.target.matches('input, textarea, select') || e.metaKey || e.ctrlKey || e.altKey || e.repeat) return
+      const x = examples?.filter(x => x.name)[Number(e.key) - 1]
       if (x) pick(x)
+      if (e.key === '/') { e.preventDefault(); box.current.focus(); box.current.select() }
     }
     addEventListener('keydown', key)
     return () => removeEventListener('keydown', key)
   })
-  const readers = examples.filter(x => x.role && x.query === run.query)
-  const wire = shown && run.calls[shown]
-  const searching = run.state === 'running' && !run.source
-  const idle = run.state === 'idle'
-  return <section className="ask">
-    <div className="near">
-      <form onSubmit={e => { e.preventDefault(); ask(query, role) }}>
-        <textarea ref={box} rows={1} maxLength={1000} aria-label="Question" placeholder="What does your agent need to know?" value={query}
-          onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask(query, role) } }} />
-        <div className="send">
-          <label>Asked for <select value={role} onChange={e => setRole(e.target.value)}>
-            <option value="">anyone</option><option>finance</option><option>engineering</option><option>security</option>
-          </select></label>
-          <label className="switch"><input type="checkbox" checked={recorded} onChange={e => setRecorded(e.target.checked)} />Use recorded runs</label>
-          <button>Ask</button>
-        </div>
-      </form>
-      {(note || run.error) && <p className="note" role="alert">{note || run.error}</p>}
-      {idle ? <ul className="starts">{examples.filter(x => x.name).map(x => <li key={x.id}><button type="button" onClick={() => pick(x)}>
-          <b>{x.name}</b><span>{x.role ? `“${x.query}”, asked for finance, engineering and security` : x.query}</span></button></li>)}</ul>
-        : <>
-          <div className="examples">
-            {examples.filter(x => x.name).map(x => <button key={x.id} type="button" aria-pressed={run.query === x.query} onClick={() => pick(x)}>{x.name}</button>)}
-            {readers.length > 1 && <span className="readers">for {readers.map(x => <button key={x.id} type="button" aria-pressed={(run.role || '') === x.role} onClick={() => pick(x)}>{x.role}</button>)}</span>}
+
+  const readers = examples?.filter(x => x.role && x.query === run.query) || []
+  if (guided) return <div className="guided">
+    <h1 className="question wrap">{run.query}</h1>
+    <Evidence key={run.startedAt} run={run} readers={readers} pick={pick} guided />
+  </div>
+  return <div className={idle ? 'desk' : 'investigation'}>
+    <section className="hero">
+      {idle && <Office active={active} />}
+      <div className="wrap hero-contents">
+        {idle ? <h1>
+          <img className="logotype" alt="Horsepower" src={base + 'horsepower.png'} />
+          <span>Search engine for AI agents</span>
+        </h1> : <button className="back" type="button" onClick={run.reset}><Icon name="back" />All case files</button>}
+        <form role="search" onSubmit={e => { e.preventDefault(); ask(query, role) }}>
+          <div className="search-box">
+            <Icon size={24} name="search" />
+            <textarea ref={box} rows={1} maxLength={1000} aria-label="Question" value={query} enterKeyHint="search"
+              placeholder={recorded ? 'Choose a recorded case below…' : 'What do you want to find?'}
+              onChange={e => { setNote(''); setQuery(e.target.value) }} onKeyDown={e => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  ask(query, role)
+                }
+              }} />
+            {query && <button type="button" className="clear" aria-label="Clear question" onClick={() => { setNote(''); setQuery(''); box.current.focus() }}><Icon name="close" /></button>}
+            <button className="action" type="submit">{recorded ? 'Replay' : 'Search'}<Icon name={recorded ? 'play' : 'arrow'} size={19} /></button>
           </div>
-          <ol className="calls">{CALLS.map(([path, name, what]) => {
-            const call = run.calls[path]
-            return <li key={path}><button type="button" disabled={!call} aria-expanded={shown === path} className={run.asking === path ? 'busy' : call ? 'did' : ''}
-              onClick={() => setShown(shown === path ? null : path)}>
-              <b>{name}</b><span>{call ? `${count(call.tokens)} tokens` : what}</span><span>{call ? seconds(call.ms) : run.asking === path ? 'working' : ''}</span>
-            </button></li>
-          })}</ol>
-          <Answer run={run} />
-        </>}
-    </div>
-    <div className="web">
-      {wire && <div className="wire">
-        <button type="button" className="back" onClick={() => setShown(null)}>Back to the pages</button>
-        <h2>The agent sends</h2><pre tabIndex={0}>POST {shown}{'\n'}{JSON.stringify(wire.request, null, 2)}</pre>
-        <h2>Horsepower replies</h2><pre tabIndex={0}>{JSON.stringify(wire.reply, null, 2)}</pre>
-      </div>}
-      {searching && !wire && <Progress run={run} />}
-      <Field run={run} sample={sample} hidden={Boolean(wire) || searching} />
-    </div>
-  </section>
-}
-
-function Answer({ run }) {
-  const found = run.calls['/find']?.reply, piece = run.calls['/open']?.reply, first = found?.results?.[0]
-  const wrong = [found, run.calls['/inspect']?.reply, piece].find(r => r?.error)?.error
-  if (wrong) return <article className="answer"><h2>Horsepower says it could not read this</h2><p>{wrong.message}</p></article>
-  if (found && !first) return <article className="answer"><h2>No source found</h2><p>It says so instead of guessing. Try naming the document, company or product.</p></article>
-  if (!piece) return <article className="answer" />
-  return <article className="answer" aria-live="polite">
-    <a className="source" href={first.url} target="_blank" rel="noreferrer">{first.title}</a>
-    <p className="facts"><span>{site(first.url)}</span><span>{first.date ? `dated ${first.date}` : 'no date given'}</span><span>trust {Math.round(first.trust * 100)} of 100</span></p>
-    <p className="why">Why this page: {first.why}</p>
-    <blockquote tabIndex={0}><Words text={piece.content} /></blockquote>
-    {piece.warnings?.map(w => <p key={w.code + w.detail} className="note">{w.detail}</p>)}
-    {found.results.length > 1 && <div className="also"><h3>Also offered</h3><ul>{found.results.slice(1).map(r => <li key={r.url}><a href={r.url} target="_blank" rel="noreferrer">{r.title}</a> {site(r.url)}</li>)}</ul></div>}
-  </article>
-}
-
-function Progress({ run }) {
-  const searches = {}
-  run.progress.filter(e => e.what === 'search').forEach(e => { searches[e.name] = (searches[e.name] || 0) + e.count })
-  const read = [...new Map(run.progress.filter(e => e.what === 'read').map(e => [e.url, e])).values()]
-  const ranked = run.progress.findLast(e => e.what === 'rank')
-  return <div className="progress" aria-live="off">
-    <h2>{ranked ? 'Choosing the best source' : read.length ? 'Reading pages' : 'Looking for sources'}</h2>
-    {Object.keys(searches).length > 0 && <p>{Object.entries(searches).map(([n, c]) => `${n}: ${c} results`).join(', ')}</p>}
-    <ul>{read.slice(-12).map(e => <li key={e.url}><b>{site(e.url)}</b> {e.title}</li>)}</ul>
-    {read.length > 0 && <p>{read.length} {read.length === 1 ? 'page' : 'pages'} read so far. The agent pays for none of this.</p>}
+          <div className="options">
+            <label className="picker">
+              <Icon name="reader" size={17} /><span>Search as</span><b>{ROLES[role]}</b><Icon name="down" size={14} />
+              <select aria-label="Search as" value={role} onChange={e => { setNote(''); setRole(e.target.value) }}>
+                {Object.entries(ROLES).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              </select>
+            </label>
+            <Recents items={recents} choose={x => { setNote(''); setQuery(x.query); setRole(x.role); box.current.focus() }} clear={() => setRecents([])} />
+            {running && <button className="picker cancel" type="button" onClick={run.cancel}><Icon name="stop" size={15} />Cancel</button>}
+          </div>
+          {note && <p className="note" role="alert">{note} <button type="button" className="link" onClick={() => setRecorded(false)}>Use live search</button></p>}
+        </form>
+      </div>
+    </section>
+    {!idle && query.trim() !== run.query && <p className="wrap prior">Showing results for “{run.query}”</p>}
+    {!idle && <Evidence key={run.startedAt} run={run} readers={readers} pick={pick} />}
+    <Files examples={examples} pick={pick} recorded={recorded} startDemo={startDemo} />
+    {idle && <Film search={q => { setRecorded(false); pick({ query: q }, false) }} />}
   </div>
 }
