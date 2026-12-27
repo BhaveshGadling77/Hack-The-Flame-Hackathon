@@ -32,9 +32,9 @@ def _key(cells: list[str]) -> str:
 
 def called(lines: list[str], query: str) -> dict[int, str]:
     """Row number -> its name, for the rows with a cell that is written out in the question: "x25519", "Domain Server". A word that many rows share ("tcp") names none of them."""
-    asked, cells = _plain(query), []
+    asked, cells, every = _plain(query), [], set(words(query))
     for line in lines:
-        cells.append({p for c in line.split(" | ")[:4] if 1 < len(p := _plain(MARKS.sub(" ", c)).strip()) <= 60 and re.search(r"[a-z]", p) and f" {p} " in asked and not set(words(p)) <= RANKS and p not in STOP})
+        cells.append({p for c in line.split(" | ")[:4] if 1 < len(p := _plain(MARKS.sub(" ", c)).strip()) <= 60 and re.search(r"[a-z]", p) and (f" {p} " in asked or len(w := set(words(p))) >= 3 and w <= every) and not set(words(p)) <= RANKS and p not in STOP})
     count = {p: sum(p in c for c in cells) for c in cells for p in c}
     found = {i: max(own, key=len) for i, c in enumerate(cells) if (own := [p for p in c if count[p] <= 3])}
     longer = {p for p in found.values() if any(f" {p} " in f" {o} " and o != p for o in found.values()) and asked.count(f" {p} ") < 2}  # "Subnet Mask" is asked for, and not also "Mask"

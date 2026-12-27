@@ -7,7 +7,7 @@ from dataclasses import replace
 from urllib.parse import urldefrag, urlsplit
 
 from .cases import ABOUT_IT, CASE, another_decision, archived, by_citation, cited_report, is_ruling, names_case, official_copy, readable, trusted, worth_reading_first
-from .editions import BEFORE, Editions, by_year, gather_quietly, last_day, looks_back, newer, newest_year, same_series, series, stages, years_asked
+from .editions import BEFORE, Editions, by_year, edition_of, gather_quietly, last_day, looks_back, newer, newest_year, same_series, series, stages, years_asked
 from .releases import Releases
 from .engine import Engine
 from .fetch import TEST_SITES, Blocked, host, netloc
@@ -17,7 +17,8 @@ from .jobs import BESIDE, has_facts, its_page, job, later_need, subject
 from .laureates import look_up as laureates
 from . import contents, decisions, registries, roles, timeline, versions
 from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
-from .page import FITS, RELATED, Page, _subject, answering_table, holds_lines, item_rows, states, WALL
+from .page import FITS, RELATED, Page, _subject, answering_table, gives_amount, holds_lines, item_rows, states, WALL
+from .publishers import kept_by
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .standards import look_up as standards
 from .text import address_date, age_days, amendment, as_of, bm25, clip, coverage, squash, steady, undated, words
@@ -240,7 +241,7 @@ class Finder:
 
         if not role and not case:
             lookups += [encyclopedia(self.engine.fetcher, undated(query), self.web), by_title(self.engine.fetcher, undated(query)), described(), standards(self.engine.fetcher, load, query, seen), registries.look_up(self.engine.fetcher, query), decisions.look_up(self.engine.fetcher, query)]
-            lookups += [self.web.within(site, query) for site in _kept_by(query)] + [founding(query)]
+            lookups += [self.web.within(site, query) for site in kept_by(query)] + [founding(query)]
 
         more: list[asyncio.Task] = []
 
@@ -618,6 +619,20 @@ class Finder:
                     c["score"] += 0.45 if x else -0.45
                     c["score"] -= 0.4 * bool(_beside(c["title"], whole)[0] and ENCYCLOPEDIA.search(host(c["hit"].url)))  # "Suicides at the Golden Gate Bridge" is not its history
                     c["why"][:0] = ["states what is asked"] if x else []
+        if not role_words and not case and not who and kept_by(query):  # a limit or a fee: the page of whoever sets it, if it says how much
+            says = [c["page"] and gives_amount(c["page"], query) for c in cards]
+            if any(x and c["owner"] for x, c in zip(says, cards)):
+                for c, x in zip(cards, says):
+                    if x and c["owner"] and not c["hit"].sure:
+                        c["score"] += 0.45
+                        c["why"].insert(0, "says how much, on the site of whoever sets it")
+        if not role_words and not case and (asked := years_asked(query)):  # "2025 poverty guideline" is not the page on 2012
+            about = [set(map(int, re.findall(r"(?<![\d.])(?:19|20)\d\d(?![\d.])", c["title"].split(" | ")[0]))) or {edition_of("", c["hit"].url)} - {0} for c in cards]
+            found = any(set(asked) & a and c["page"] and coverage(q, c["doc"]) >= 0.6 for a, c in zip(about, cards))
+            for c, a in zip(cards, about):
+                if a and not set(asked) & a and not c["hit"].sure and not (min(a) < min(asked) < max(a)):
+                    c["score"] -= 0.5 if found else 0.25
+                    c["why"].insert(0, f"about {max(a)}, not {asked[0]}")
         if not case:  # what applies now goes before what it replaced and what is still to come
             on_it = [c for c in cards if c["page"] and not c["hit"].sure and not ENCYCLOPEDIA.search(host(c["hit"].url)) and c["page"].status == 200 and not c["page"].locked]
             for i, (j, note) in timeline.replaced(query, [(c["hit"].url, c["title"], c["date"], c["body"]) for c in on_it]).items():
@@ -884,52 +899,6 @@ MAKERS = {name: sites.split() for names, sites in {
     "whatsapp instagram": "meta.com facebook.com", "k8s": "kubernetes.io", "r2": "cloudflare.com", "firefox": "mozilla.org",
 }.items() for name in names.split()}
 
-# Who publishes a standard or a law, whatever others write about it. Their own words settle a question about it.
-KEEPERS = [(re.compile(rf"\b(?:{names})\b"), site) for names, site in (
-    ("W3C|WCAG|ARIA|SVG|XPath|XSLT|XQuery|RDF|SPARQL|SHACL|WebAuthn|WebRTC|CSS", "w3.org"),
-    ("ECMAScript|JavaScript|HTML5?|DOM|WebAssembly", "developer.mozilla.org"),
-    ("NIST|FIPS", "nist.gov"), ("Unicode|UTF-(?:8|16|32)", "unicode.org"), ("GDPR|(?:Digital (?:Services|Markets)|EU AI) Act", "europa.eu"),
-    (r"U\.?S\.? Constitution|(?:First|Second|Third|(?:[A-Z]\w+-)?(?:first|second|third|fifth|ninth)|[A-Z]\w+(?:-\w+)?th) Amendment|\d+(?:st|nd|rd|th) Amendment", "constitution.congress.gov archives.gov"),  # the first of them often refuses to answer
-    (r"(?:Linux|POSIX)\b.*\b(?:system calls?|syscalls?|man(?:ual)? pages?)|O_[A-Z]{4,}|(?:open|fork|clone|mmap|epoll_\w+|ioctl|socket)\([23]\)", "man7.org"),
-    (r"Universal Declaration of Human Rights|(?:UN|United Nations) Charter|Charter of the United Nations", "un.org"), ("Paris Agreement|Kyoto Protocol|UNFCCC", "unfccc.int"),
-    (r"\d+ (?:CFR|C\.F\.R)|Code of Federal Regulations", "ecfr.gov law.cornell.edu"), (r"\d+ (?:USC|U\.S\.C)|United States Code", "law.cornell.edu uscode.house.gov"),
-    (r"(?:UK|United Kingdom|British)\b.*\bAct (?:1[89]|20)\d\d|Act (?:1[89]|20)\d\d\b.*\b(?:UK|United Kingdom)", "legislation.gov.uk"))]
-
-
-# Who brings out the figures, reports and prizes that people ask the newest of. What others wrote about them is soon out of date.
-PUBLISHERS = [(re.compile(rf"\b(?:{names})\b"), site) for names, site in (
-    (r"FOMC|Federal Reserve|[Ff]ederal funds", "federalreserve.gov"), ("ECB|European Central Bank", "ecb.europa.eu"), ("Bank of England|Bank Rate", "bankofengland.co.uk"),
-    ("RBI|Reserve Bank of India", "rbi.org.in"), ("BLS|Employment Situation|Consumer Price Index Summary", "bls.gov"), (r"IRS|401\(k\)", "irs.gov"), ("SSA|Social Security", "ssa.gov"),
-    ("FBI|IC3|Internet Crime Report", "ic3.gov fbi.gov"), ("World Happiness Report", "worldhappiness.report"), ("IPCC", "ipcc.ch"), ("WHO|World Health Organization", "who.int"),
-    ("UNHCR", "unhcr.org"), ("UNESCO", "unesco.org"), ("UNICEF", "unicef.org"), ("IMF|World Economic Outlook", "imf.org"), ("World Bank", "worldbank.org"), ("WTO", "wto.org"), ("OECD", "oecd.org"),
-    ("FAO|State of Food Security", "fao.org"), ("IEA|World Energy Outlook", "iea.org"), ("SIPRI", "sipri.org"), ("Freedom House|Freedom in the World", "freedomhouse.org"),
-    ("Transparency International|Corruption Perceptions Index", "transparency.org"), ("UNDP|Human Development (?:Report|Index)", "undp.org"), ("WMO|State of the Global Climate", "wmo.int"),
-    ("Global Carbon (?:Budget|Project)", "globalcarbonbudget.org"), ("CDC", "cdc.gov"), ("FDA", "fda.gov"), ("CBO", "cbo.gov"), ("EIA", "eia.gov"), ("ONS|Office for National Statistics", "ons.gov.uk"),
-    ("Eurostat", "ec.europa.eu"), ("ACM|Turing Award", "acm.org"), ("Abel Prize", "abelprize.no"), ("Pulitzer", "pulitzer.org"), ("Booker Prize", "thebookerprizes.com"), ("Fields Medal", "mathunion.org"),
-    ("Nobel", "nobelprize.org"), ("NeurIPS|NIPS", "neurips.cc"), ("ICML", "icml.cc"), ("ICLR", "iclr.cc"), ("CVPR|ICCV", "thecvf.com"), ("AAAI", "aaai.org"), ("KDD", "kdd.org"),
-    ("Stack Overflow Developer Survey", "survey.stackoverflow.co"), ("OWASP", "owasp.org"), ("CWE", "cwe.mitre.org"), ("CISA", "cisa.gov"), ("TOP500", "top500.org"), ("TIOBE", "tiobe.com"),
-    ("DORA|State of DevOps", "dora.dev"), ("Octoverse", "github.blog"), ("IUCN|Red List", "iucnredlist.org"),
-    # standards
-    ("CVSS|EPSS|Common Vulnerability Scoring System", "first.org"), ("PCI DSS|PCI Data Security Standard", "pcisecuritystandards.org"), ("ECMAScript|ECMA-262", "ecma-international.org tc39.es"),
-    (r"C\+\+ [Ss]tandard|ISO/IEC 14882", "isocpp.org iso.org"), (r"ISO(?:/IEC|/IEEE)*(?:/IEEE)? ?\d+", "iso.org"), ("OpenAPI", "openapis.org"), ("GraphQL", "graphql.org"), ("JSON Schema", "json-schema.org"),
-    ("Bluetooth", "bluetooth.com"), (r"USB(?:4| ?\d\.\d| Type-C)?(?= .*(?:[Ss]pec|[Vv]ersion|[Ss]tandard))", "usb.org"), (r"Wi-Fi \d|WPA\d", "wi-fi.org"), ("PCI Express|PCIe", "pcisig.com"), ("HDMI", "hdmi.org"), ("DisplayPort", "vesa.org"),
-    ("OpenGL|Vulkan|OpenCL|glTF|OpenXR|SYCL", "khronos.org"), ("OpenMP", "openmp.org"), ("MPI(?= .*[Ss]tandard)|Message Passing Interface", "mpi-forum.org"), ("UEFI|ACPI", "uefi.org"), ("RISC-V", "riscv.org"), ("MQTT|SAML|STIX|OpenDocument", "oasis-open.org"),
-    ("OpenTelemetry", "opentelemetry.io"), ("SOC 2|AICPA", "aicpa-cima.com"), ("CIS Controls|CIS Benchmarks?", "cisecurity.org"), ("COBIT", "isaca.org"), ("MITRE ATT&CK", "attack.mitre.org"), ("Basel (?:III|IV)|BIS", "bis.org"),
-    # manuals and guidelines
-    (r"DSM(?:-\S+)?|Diagnostic and Statistical Manual", "psychiatry.org"), (r"ICD-1\d|International Classification of Diseases", "who.int"), ("APA [Ss]tyle|Publication Manual of the American Psychological Association", "apa.org"),
-    ("MLA", "mla.org"), ("Chicago Manual of Style", "chicagomanualofstyle.org uchicago.edu"), ("Dietary Guidelines for Americans", "dietaryguidelines.gov"), ("Incoterms", "iccwbo.org"), ("PMBOK", "pmi.org"), ("Scrum Guide", "scrumguides.org"),
-    ("GOLD [Rr]eport", "goldcopd.org"), ("GINA", "ginasthma.org"), ("KDIGO", "kdigo.org"), ("NCCN", "nccn.org"), ("Declaration of Helsinki|World Medical Association", "wma.net"), ("Beers Criteria", "americangeriatrics.org"),
-    ("FIFA", "fifa.com"), ("Laws of the Game", "theifab.com"), ("FIDE", "fide.com"), ("NFPA|National Electrical Code|NEC", "nfpa.org"), ("International Building Code|IBC", "iccsafe.org"), ("ASHRAE", "ashrae.org"),
-    # reports and statistics
-    ("BEA|Bureau of Economic Analysis|(?:GDP|gross domestic product)\\b.*\\b(?:estimate|quarter)", "bea.gov"), ("Consumer Price Index|Producer Price Index|Bureau of Labor Statistics|unemployment rate", "bls.gov"), ("Census Bureau|American Community Survey", "census.gov"),
-    ("World Population Prospects|World Urbanization Prospects", "population.un.org un.org"), ("Sustainable Development Goals Report|SDG Report", "un.org"), ("World Drug Report|UNODC", "unodc.org"), ("UNEP|Emissions Gap Report", "unep.org"),
-    ("World Economic Forum|Global Risks Report|Global Gender Gap|Future of Jobs", "weforum.org"), ("Press Freedom Index|Reporters Without Borders", "rsf.org"), ("Global Innovation Index|WIPO", "wipo.int"), ("Global Peace Index", "visionofhumanity.org"),
-    ("Global Hunger Index", "globalhungerindex.org"), ("Living Planet", "worldwildlife.org panda.org"), ("PISA", "oecd.org"), ("TIMSS|PIRLS", "iea.nl"), ("NOAA|State of the Climate", "noaa.gov"), ("NAEP|NCES", "ed.gov"),
-    ("Academic Ranking of World Universities|Shanghai Ranking", "shanghairanking.com"), ("QS World University Rankings?", "topuniversities.com"), ("Verizon|DBIR|Data Breach Investigations Report", "verizon.com"), ("AI Index", "hai.stanford.edu"),
-    ("State of JS|State of JavaScript", "stateofjs.com"), ("Academy Awards?|Oscars?", "oscars.org"), ("Grammys?", "grammy.com"), ("MLPerf|MLCommons", "mlcommons.org"), ("Berkshire Hathaway", "berkshirehathaway.com"))]
-IN_A_SERIES = re.compile(r"\b(?:editions?|versions?|revisions?|reports?|releases?|estimates?|statements?|index|survey|outlook|prospects|guidelines?|handbook|manual|specifications?|20\d\d)\b", re.I)
-
-
 def _shared_name(url: str, title: str, body: str) -> bool:
     """Only a list of things that share a name."""
     return "wikipedia.org/" in url and ("(disambiguation)" in title or bool(re.search(r"\bmay (?:also )?refer to\b[^.\n]{0,30}:", body[:500])))
@@ -940,14 +909,9 @@ def _certain(h: Hit, page, query: str) -> bool:
     return bool(h.sure and page and not h.who and page.status not in (404, 410) and not _shared_name(h.url, page.title, page.text) and (not page.filing or item_rows(page, query)))
 
 
-def _kept_by(query: str) -> list[str]:
-    tables = [PUBLISHERS, KEEPERS] if newest_year(query) or looks_back(query) or IN_A_SERIES.search(query) else [KEEPERS]
-    return next((sites.split() for table in tables for names, sites in table if names.search(query)), [])
-
-
 async def founding(query: str) -> list[Hit]:
     """The National Archives' own transcript of the US Constitution, or of the amendment that is asked about."""
-    if "archives.gov" not in _kept_by(query):
+    if "archives.gov" not in kept_by(query):
         return []
     nth = amendment(query)
     page, title = ("constitution-transcript", "The Constitution of the United States: A Transcription") if not nth else \
@@ -956,12 +920,13 @@ async def founding(query: str) -> list[Hit]:
 
 
 OF_ANY_SITE = set("docs doc documentation help support blog status app web site online developers developer dev learn shop store official forum community news inc hq team".split())
+PAPERS_OF_OTHERS = re.compile(r"(?:^|\.)ncbi\.nlm\.nih\.gov$")  # a library's address says nothing about who wrote what is in it
 COMPARES = re.compile(r"\b(?:vs\.?|versus|or|compared? (?:to|with)|than|between|differences?)\b", re.I)
 
 
 def _owns(name: str, query: str) -> bool:
     """The site carries the very name being asked about: cloudflare.com for Cloudflare, not mobilekitchens.com for a mobile kitchen."""
-    if any(name == site or name.endswith(f".{site}") for site in _kept_by(query)):
+    if any(name == site or name.endswith(f".{site}") for site in kept_by(query)) and not PAPERS_OF_OTHERS.search(name):
         return True
     if any(name == site or name.endswith(f".{site}") for w in re.findall(r"[a-z0-9]+", query.lower()) for site in MAKERS.get(w, ())):
         return True

@@ -1111,7 +1111,7 @@ def _columns(p):
     parts = [(x0, top, x, p.bbox[3]), (x, top, x1, p.bbox[3])]
     if top > p.bbox[1]:
         parts.insert(0, (x0, p.bbox[1], x1, top))
-    return [p.crop(b) for b in parts if b[3] - b[1] > 1]
+    return [p.crop(b, strict=False) for b in parts if b[3] - b[1] > 1]  # some files give a page an edge that lies outside of it
 
 
 def parse_plain_copy(reply: Reply, page: Page) -> Page:
@@ -1347,10 +1347,44 @@ def _menu(page: Page, s: Slice) -> bool:
     return short >= 5 and short + skip >= 0.7 * len(lines) or len(lines) >= 10 and said <= 0.15 * len(lines) and sum(len(x.split()) <= 5 for x in lines) >= 0.8 * len(lines)
 
 
-def _tells_rate(text: str, q: set[str]) -> bool:
+NUMBER_NAMES = dict(zip(map(str, range(1, 13)), "one two three four five six seven eight nine ten eleven twelve".split()))
+
+
+def _tells_rate(text: str, q: set[str], number: re.Pattern | None = None) -> bool:
     """A sentence with a percentage that is about what was asked: "the deposit facility will be decreased to 2%", not "inflation is around 2%"."""
     q = {w for w in q if not w.isdigit()}
-    return any(PERCENT.search(x) and len(q & set(words(x))) >= max(2, 0.4 * len(q)) for x in re.split(r"(?<=[a-z%)][.;])\s|\n", text))
+    return any(len(_one_or_many(q) & said) >= max(min(2, len(q)), 0.4 * len(q)) for said in _numbered(text, number or PERCENT))
+
+
+def _one_or_many(ws) -> set[str]:
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in ws}
+
+
+def _numbered(text: str, number: re.Pattern):
+    """The words of each sentence or row that has such a number. An item of a list goes with the line above the list: "There are limits: - for personal accounts, 25 MB"."""
+    lead = ""
+    for line in text.split("\n"):
+        for x in re.split(r"(?<=[a-z%)][.;])\s", line):
+            if len(x) < 900 and number.search(x):
+                spelled = re.sub(r"(?<![\d.,$])(\d{1,2})(?![\d.,%])", lambda m: f"{m[0]} {NUMBER_NAMES.get(m[1], '')}", x)  # "4 | $30,000" is a family of four
+                yield _one_or_many(words(f"{lead} {spelled}"))
+        lead = line[-300:] if line.rstrip().endswith(":") else lead if re.match(r"\s*(?:[-*•]|\d+[.)])\s", line) else ""
+
+
+def gives_amount(page: Page, query: str) -> bool | None:
+    """Is there a number with a unit, in a sentence or a row on just what is asked? None if the question does not ask for a limit, a fee or a deadline."""
+    if page.filing or not (WANTS_AMOUNT.search(query) or WANTS_RATE.search(query)):
+        return None
+    q = {w for w in words(undated(query)) if not w.isdigit()} - SAID_OTHERWISE
+    left = _one_or_many(q - set(words(page.title)) or q)  # the page is about the rest
+    for s in page.slices[:400]:
+        if not AMOUNT.search(s.content):
+            continue
+        columns = next((x for x in s.content[:900].split("\n") if " | " in x), "") if s.kind == "table" else ""  # a row means what its columns say
+        near = _one_or_many(words(f"{s.title.split(' > ')[-1]} {columns}"))
+        if any(len((said | near) & left) >= max(1, 0.4 * len(left)) for said in _numbered(s.content, AMOUNT)):
+            return True
+    return False
 
 
 def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[float, Slice]]:
@@ -1364,15 +1398,18 @@ def rank_slices(page: Page, query: str, also: list[str] = ()) -> list[tuple[floa
     thin = [_menu(page, s) or len(words(re.sub(r"\[image: [^\]]*\]", "", s.content.replace(s.title, "")))) < 6 for s in page.slices]
     lead = next((i for i, s in enumerate(page.slices) if not s.ugc and not thin[i] and s.tokens > 20), None)
     rate = {i for i, s in enumerate(page.slices) if _tells_rate(s.content, set(q))} if WANTS_RATE.search(query) else set()
+    amount = {i for i, s in enumerate(page.slices) if _tells_rate(s.content, set(q) - SAID_OTHERWISE, AMOUNT)} if WANTS_AMOUNT.search(query) and not also else set()
     for i, s in enumerate(page.slices):
         if MINOR.search(s.title) or (thin[i] and s.kind == "section"):  # logos, breadcrumbs, link lists
             scores[i] *= 0.35
-        elif i == lead and not rate:
+        elif i == lead and not rate and not amount:
             scores[i] *= 1.25  # the opening usually says what the page is about
         if ONCE.search(s.title.split(" > ")[-1]) and not ONCE.search(f"{query} {page.title}"):
             scores[i] *= 0.6
         if i in rate:
             scores[i] *= 2.5
+        elif i in amount:
+            scores[i] *= 1.8
     for i, s in enumerate(page.slices):  # a table already shown inside its section should not come before it
         if s.kind == "table" and _repeated(page, s):
             for j, t in enumerate(page.slices):
@@ -1426,6 +1463,9 @@ EXAMPLE = re.compile(r"\bexamples?\b", re.I)
 SUM_DONE = re.compile(r"\d[^\n=]{0,80}= ?[$€£]?\d|\d\S*(?: [\w-]+)? ?[*×] ?[$€£]?\d")  # "3 million requests – 1 million free requests = 2 million": a sum done for one case, not the rule
 NEWS = set(words("newest latest most recent current last previous before edition version revision date year publication published release released official"))
 WANTS_RATE = re.compile(r"\b(?:rates?|yields?|percent(?:age)?|target range|inflation)\b", re.I)
+WANTS_AMOUNT = re.compile(r"\b(?:limits?|maximum|minimum|max|min|thresholds?|fees?|amounts?|allowance|deadline|premium|deduction|penalt(?:y|ies)|fines?|quota|cap|how (?:much|long|large|big|high)|size|exposure|retention|default value|levels?|guidelines?|(?:business |calendar |working )?days|weeks|hours|intake|speeds?|notice period|weight|height)\b", re.I)
+SAID_OTHERWISE = set(words("limit maximum minimum max min threshold amount size cap how much many value default rfc pep section rule"))  # "is restricted to 512 bytes" is the limit
+AMOUNT = re.compile(r"[$€£₹¥]\s?\d|(?<![\d:.])\d[\d.]*:1\b|\b(?:first|second|third|fourth|fifth|tenth|\d+(?:st|nd|rd|th)) (?:(?:business|calendar|working) )?(?:day|week|month|year)\b|\b(?:\d[\d,.]*|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty|thirty|forty|sixty|ninety|(?:one |a )?hundred)(?: (?:by|x|×) \d+)?[\s-]?(?:(?:business|calendar|working|consecutive|full|square|cubic|CSS|physical) )?(?:%|percent|per cent|cents?|dollars|euros?|hours?|days?|weeks?|months?|minutes?|seconds?|ms|[KMGT]i?B|bytes?|octets?|bits?|characters?|kg|g|mg|km|miles?|feet|ft|met(?:er|re)s?|knots|dBA?|ppm|ppt|[µμ]g|tonnes?|million|billion|columns?|rows?|pods?|nodes?|requests?|connections?|items?|times|years?|work ?weeks|ounces|oz|pounds|lbs?|inch(?:es)?|yards|acres|IU|mcg|mL|litres?|liters?|gallons?|[KMG]bps|[km]?W|volts?|amps?|persons?|people|employees|votes?|points?|credits?|users?|messages?|files?|jobs?|pixels?|px|pt|dp|r?em|dpi|[km]?Hz|GHz|dB|degrees|°C|°F|kcal|calories|mmol/L|mg/dL|mmHg|bar|psi|[kM]Pa|tokens?|members?|states|judges|justices|seats)(?!\w)", re.I)
 PERCENT = re.compile(r"\d\s?(?:%|per ?cent\b|percentage point)", re.I)
 MONEY = re.compile(r"[$€£₹¥]\s?\d|\b\d[\d,.]*\s?(?:USD|EUR|GBP|INR|dollars|euros)\b")
 
@@ -1700,7 +1740,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
     if versions and not also:
         budget = max(budget, 300)  # a change has more than one of them: when it came, and since when it can be tried
     titled = set(words(re.split(r" \| ", page.title)[0]))
-    rate = not also and not case and bool(WANTS_RATE.search(asked))
+    rate, amount = (not also and not case and bool(x.search(asked)) for x in (WANTS_RATE, WANTS_AMOUNT))
     counting, dating = bool(WANTS_COUNT.search(asked)), looks_back or bool(WANTS_DATE.search(asked))
     birth = bool(BIRTH.search(asked)) and any(BORN.search(p[3]) for p in pool if p[0] < 8)
     year = str(born(page) or "") if birth else ""  # their own, not their father's
@@ -1727,8 +1767,10 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         x = 0.65 * own + 0.35 * section[si] + 0.3 * len(names[si] & want) / (len(names[si]) or 1) + 0.4 * just_that[si]
         x += 0.45 * (argued and own > 0.35 and bool(FINDING.search(text))) + 0.4 * (money and own > 0 and bool(MONEY.search(text)))
         x += (0.25 + 0.25 * bool(CONCLUDES.search(text))) * (own > 0.25 and bool(QUANTITY.search(text)))  # figures and conclusions are what people ask for
-        if rate and own > 0.2 and _tells_rate(text, set(q)):
+        if rate and own > 0.2 and _tells_rate(text, set(q)) or amount and own > 0.1 and _tells_rate(text, set(q) - SAID_OTHERWISE, AMOUNT):
             x += 0.45
+        if amount and " | " in text and any(len(words(name)) >= 3 for name in called(text.split("\n"), asked).values()):  # the row "Maximum size for a document"
+            x += 1.2
         if versions and VERSION.search(text) and (own > 0.1 or len(titled & set(words(text))) > 1):  # "paper boats need version 3.9" on the page about paper boats
             x += 0.5 + 0.35 * bool(CHANGED.search(text))  # "starting with Python 3.9, ..." says when it came, "requires Python 3.9" only what it needs
         if versions and VERSION_LINE.search(text):  # "Python-Version: 3.12", in the header of a proposal
@@ -1828,10 +1870,10 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         most_named = max(named, default=0) or 1
         worked = [bool(EXAMPLE.search(page.slices[p[0]].title) or SUM_DONE.search(p[3])) for p in pool]
         code = [_sample(p[3]) for p in pool]
-        called = [bool(w) and w <= set(q) for w in (set(words(x)) - set(also) for x in leaves)]  # the section called what the product is called, not one on its companions
+        by_name = [bool(w) and w <= set(q) for w in (set(words(x)) - set(also) for x in leaves)]  # the section called what the product is called, not one on its companions
         clear = lambda i: not page.slices[pool[i][0]].ugc and not code[i]
         def points(i, fact, head):
-            return (score[i] + 0.25 * len(fact.findall(flat[i])[:4])) * (0.4 if worked[i] else 1) - 0.45 * named[i] / most_named + 0.8 * bool(head.search(leaves[pool[i][0]])) + 0.4 * called[pool[i][0]]
+            return (score[i] + 0.25 * len(fact.findall(flat[i])[:4])) * (0.4 if worked[i] else 1) - 0.45 * named[i] / most_named + 0.8 * bool(head.search(leaves[pool[i][0]])) + 0.4 * by_name[pool[i][0]]
 
         def take(units):
             nonlocal spent, seen
@@ -1852,7 +1894,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
             for fact, head in zip(need.facts, need.heads):
                 told = [i for i in picked if fact.search(flat[i])]
                 has = [i for i in left if fact.search(flat[i]) and clear(i) and not (again and (worked[i] or pool[i][0] in {pool[j][0] for j in told}))]
-                own = [i for i in has if called[pool[i][0]]] if again and not any(called[pool[j][0]] for j in told) else []
+                own = [i for i in has if by_name[pool[i][0]]] if again and not any(by_name[pool[j][0]] for j in told) else []
                 if has := own or (has if len(told) <= again else []):
                     i = max(has, key=lambda i: points(i, fact, head))
                     if spent + pool[i][4] <= (brief or (700 if again else budget)):
@@ -1861,7 +1903,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
                             about.append(pool[i][0])
             for si in dict.fromkeys(about):  # a short section that is just about such a fact goes out whole: its other sentences say what it means and when it holds
                 rest = [i for i in left if pool[i][0] == si and clear(i) and not worked[i]]
-                if rest and not brief and (called[si] or not again) and page.slices[si].kind == "section" and page.slices[si].tokens <= 400 and spent + sum(pool[i][4] for i in rest) <= (700 if again else budget):
+                if rest and not brief and (by_name[si] or not again) and page.slices[si].kind == "section" and page.slices[si].tokens <= 400 and spent + sum(pool[i][4] for i in rest) <= (700 if again else budget):
                     take(rest)
         if picked:
             left = set()  # anything else only sounds related
@@ -1877,6 +1919,17 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         picked.append(i)
         seen |= want & set(docs[i])
         spent += pool[i][4]
+    for i in picked[:] if amount and not ruling else []:  # one limit for this and another for that: the one alone would be taken for the other
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(pool) and j not in picked and pool[j][0] == pool[i][0] and " | " not in pool[j][3] and spent + pool[j][4] <= budget + 100 and AMOUNT.search(pool[j][3]) and coverage(q, words(pool[j][3])) >= 0.5:
+                must.add(j)
+                picked.append(j)
+                spent += pool[j][4]
+    for i in picked[:] if not ruling else []:  # "The rates are as follows:" is nothing without them
+        if pool[i][3].rstrip().endswith(":") and i + 1 < len(pool) and i + 1 not in picked and pool[i + 1][0] == pool[i][0] and spent + pool[i + 1][4] <= budget + 100:
+            must.add(i + 1)
+            picked.append(i + 1)
+            spent += pool[i + 1][4]
     if versions and not ruling and not any(VERSION.search(pool[i][3]) for i in picked):  # asked for a version, so say one
         stated = [i for i in left if VERSION.search(pool[i][3]) and score[i] > 0.4]
         if stated:

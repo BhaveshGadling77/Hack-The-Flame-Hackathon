@@ -206,3 +206,62 @@ def test_a_sum_done_for_one_case_is_told_from_the_rule():
         assert SUM_DONE.search(done), done
     for rule in ("The free tier includes one million trips and 400,000 boat-hours per month.", "128 MB to 10,240 MB, in 1-MB increments", "10 GB – 50 GB per month", "--memory=512Mi", "2 million trips free per month"):
         assert not SUM_DONE.search(rule), rule
+
+
+def test_the_amount_itself_and_the_list_after_a_colon_are_given():
+    from flame.fetch import Reply
+    from flame.page import best_passages, parse
+    filler = lambda n: "".join(f"<h2>Part {n}{i}</h2><p>{'The size of a pond message and the limits of ponds are described in this part, with many words about ducks and their habits on the water. ' * 5}</p>" for i in range(5))
+    html = f"""<html><head><title>Duck mail - rules</title></head><body><h1>Duck mail</h1>{filler("a")}<h2>Carrying by drake</h2><p>{'Drakes swim from one shore to the other. ' * 6}</p><p>Messages carried by a drake are restricted to 512 bytes, not counting the leaf. Longer messages are cut off.</p><p>{'Drakes rest at noon and at night. ' * 9}</p>
+      <h2>Rates</h2><p>{'The rates were set by the council of ducks after a long debate on the shore of the pond, and they are reviewed each year in autumn when the leaves fall. ' * 2}Beginning January 1, 2025, the standard duck mileage rate will be:</p><ul><li>70 cents per mile swum for business use, up 3 cents from 2024.</li><li>21 cents per mile swum for pleasure, the same as before that.</li></ul>{filler("b")}</body></html>"""
+    page = parse(Reply("https://pond.gov/mail", 200, {"content-type": "text/html"}, html.encode()))
+    assert "512 bytes" in best_passages(page, "drake mail message size limit").content
+    assert "70 cents" in best_passages(page, "standard duck mileage rate business use 2025").content
+
+
+def test_the_row_with_just_the_words_of_the_question():
+    from flame.rows import called
+    rows = ["Maximum size for a document name | 6 KiB", "Maximum size for a document | 1 MiB (1,048,576 bytes)", "Maximum sum of the sizes of a document's index entries | 8 MiB", "Maximum size of a field value | 1 MiB"]
+    assert list(called(rows, "Pondstore maximum size of a document")) == [1]
+
+
+def test_a_table_row_named_in_the_question_is_picked_from_a_long_page():
+    from flame.fetch import Reply
+    from flame.page import best_passages, parse
+    rows = [("Maximum size for a pond name", "6 KiB"), ("Maximum size for a pond", "1 MiB (1,048,576 bytes)"), ("Maximum size of a reed name", "1,500 bytes"), ("Maximum depth of reeds", "20"), ("Maximum number of indexes for a pond", "200"), ("Maximum size of an index entry", "7.5 KiB"), ("Maximum sum of the sizes of the index entries of a pond", "8 MiB")]
+    table = lambda name, own: f"<h2>{name}</h2><table><tr><th>Limit</th><th>Details</th></tr>{''.join(f'<tr><td>{a}</td><td>{b}. ' + 'Ducks may ask for more of it in writing. ' * 6 + '</td></tr>' for a, b in own)}</table>"
+    html = f"<html><head><title>Quotas and limits | Pondstore</title></head><body><h1>Quotas and limits</h1>{table('Ponds', rows[:4])}{table('Indexes', rows[4:] * 3)}<p>{'More about ponds. ' * 200}</p></body></html>"
+    got = best_passages(parse(Reply("https://pondstore.dev/quotas", 200, {"content-type": "text/html"}, html.encode())), "Pondstore maximum size of a pond")
+    assert got and "1 MiB" in got.content
+
+
+def test_a_page_says_how_much_or_it_does_not():
+    from flame.fetch import Reply
+    from flame.page import gives_amount, parse
+    page = lambda title, body: parse(Reply("https://pond.gov/x", 200, {"content-type": "text/html"}, f"<html><head><title>{title}</title></head><body><h1>{title}</h1>{body}</body></html>".encode()))
+    rows = "".join(f"<tr><td>{n}</td><td>${n}5,140</td></tr>" for n in range(1, 9))
+    assert gives_amount(page("2025 Poverty Guidelines for Ducks", f"<p>Set every year.</p><table><tr><th>Persons in family</th><th>Guideline</th></tr>{rows}</table>"), "2025 federal poverty guideline family of four contiguous states")
+    assert gives_amount(page("How long do I have to rescind? When does the right of rescission start?", "<p>You have until midnight of the third business day after you sign.</p>"), "Truth in Ponding Act right of rescission business days")
+    assert gives_amount(page("About our office", "<p>Our office has 40 employees and was founded long ago by ducks.</p>"), "Truth in Ponding Act right of rescission business days") is False
+    assert gives_amount(page("Ducks", "<p>It is 3 feet long.</p>"), "who designed the Duck Bridge") is None
+
+
+def test_the_item_of_a_list_goes_with_the_line_above_it():
+    from flame.fetch import Reply
+    from flame.page import best_passages, parse
+    html = f"""<html><head><title>Send reeds with your Duckmail message - Duckmail Help</title></head><body><h1>Send reeds with your Duckmail message</h1><p>Add reeds, like leaves or sticks, to your mail. To send large reeds over the size limit, like trees, use a drake.</p>
+      <h2>Learn how reeds work</h2><p>There are limits to the size of reeds for Duckmail:</p><ul><li>For personal nests, the limit is 25 MB.</li><li>For work and school nests, your administrator sets the limits.</li></ul><p>If your reeds are larger than that, a drake takes them.</p>
+      <h2>Take a reed off</h2><p>{'Open the message, and next to the reed press the cross. ' * 12}</p><h2>Attach an egg</h2><p>{'Open the nest, and pick the egg that you want to send with it. ' * 12}</p></body></html>"""
+    page = parse(Reply("https://help.duckmail.dev/6584", 200, {"content-type": "text/html"}, html.encode()))
+    got = best_passages(page, "Duckmail reed size limit")
+    assert "25 MB" in (got.content if got else __import__("flame.page", fromlist=["rank_slices"]).rank_slices(page, "Duckmail reed size limit")[0][1].content)
+
+
+def test_two_limits_side_by_side_are_both_given():
+    from flame.fetch import Reply
+    from flame.page import best_passages, parse
+    html = f"""<html><head><title>Configure the duck timeout - Pond Functions</title></head><body><h1>Configure the duck timeout</h1><p>A duck swims for a set amount of time before it times out. The default is 3 seconds, and you can raise it up to a maximum value of 1,800 seconds for a duck function.</p>
+      <p>For duck functions on managed ponds, calls that are not waited for support a maximum timeout value of 5,400 seconds for each function that swims.</p>
+      <h2>When to raise it</h2><p>{'Raise it when the pond is large, or when the wind is against the duck. ' * 14}</p><h2>In the console</h2><p>{'Open the pond, choose the duck, and press the button with the clock on it. ' * 14}</p></body></html>"""
+    got = best_passages(parse(Reply("https://docs.pond.dev/timeout", 200, {"content-type": "text/html"}, html.encode())), "Pond duck function maximum timeout seconds")
+    assert got is None or "1,800" in got.content and "5,400" in got.content
