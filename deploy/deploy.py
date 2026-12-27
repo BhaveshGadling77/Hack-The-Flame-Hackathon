@@ -95,7 +95,13 @@ def up():
     if arn := service():
         aws("ecs", "update-express-gateway-service", given={"serviceArn": arn, **wanted})
     else:
-        made = aws("ecs", "create-express-gateway-service", given={"serviceName": NAME, "infrastructureRoleArn": f"arn:aws:iam::{me}:role/{BUILDS}", **wanted})
+        aws("iam", "create-service-linked-role", "--aws-service-name", "ecs.amazonaws.com", ok=("has been taken",))
+        for wait in (20, 40, 60, 0):  # in an account that is new to ECS, its roles take a while to be known everywhere
+            made = aws("ecs", "create-express-gateway-service", given={"serviceName": NAME, "infrastructureRoleArn": f"arn:aws:iam::{me}:role/{BUILDS}", **wanted},
+                       ok=("Unable to assume",) if wait else ())
+            if made:
+                break
+            time.sleep(wait)
         arn = made["service"]["serviceArn"]
     print("Started. A first start takes some minutes.\nAddress:", address(arn) or "not known yet; run this again", "\nPassword: in deploy/.password (any user name)")
 
