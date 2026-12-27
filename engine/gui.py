@@ -212,6 +212,8 @@ async def ask(request):
     busy = request.app.state.busy
     if busy.locked():
         return problem("Three questions are already running. Try again in a few seconds.", 429)
+    if no := request.app.state.allowance.refuses(request):
+        return problem(no, 429)
 
     async def lines():
         async with busy:
@@ -239,6 +241,8 @@ async def trap(request):
 
 async def locked(request):
     """What a plain download says about an address, beside what the engine says."""
+    if no := request.app.state.allowance.refuses(request):
+        return problem(no, 429)
     try:
         url = str((await read_body(request, 4000)).get("url") or "").strip()
         engine = request.app.state.engine
@@ -264,14 +268,38 @@ async def recorded(request):
     return FileResponse(path, media_type="application/json")
 
 
+class Allowance:
+    """On a public page (GUI_OPEN=1) everybody may ask, but nobody can use up all the search credit."""
+    EACH, ALL = (15, 3600), (300, 24 * 3600)  # so many questions in so many seconds: per visitor, and together
+
+    def __init__(self):
+        self.asked: dict[str, list[float]] = {}
+
+    def refuses(self, request) -> str:
+        if os.environ.get("GUI_OPEN") != "1":
+            return ""
+        # the load balancer adds the visitor's address at the end; whatever stands before it, the visitor may have made up
+        who = request.headers.get("x-forwarded-for", "").split(",")[-1].strip() or (request.client.host if request.client else "")
+        now = time.monotonic()
+        self.asked = {k: left for k, times in self.asked.items() if (left := [t for t in times if now - t < self.ALL[1]])}
+        if sum(map(len, self.asked.values())) >= self.ALL[0]:
+            return "Today's live questions are used up. Tick “Use recorded runs” to see the examples."
+        mine = self.asked.setdefault(who, [])
+        if sum(now - t < self.EACH[1] for t in mine) >= self.EACH[0]:
+            return "You have asked a lot in the last hour. Tick “Use recorded runs”, or come back a little later."
+        mine.append(now)
+        return ""
+
+
 class Gate:
-    """Asks for a password if GUI_PASSWORD is set, because every question uses up search credit."""
+    """Asks for a password if GUI_PASSWORD is set, because every question uses up search credit.
+    With GUI_OPEN=1 the page itself is open to everybody, and only the engine's own calls need it."""
 
     def __init__(self, app):
-        self.app, self.word = app, os.environ.get("GUI_PASSWORD", "")
+        self.app, self.word, self.open = app, os.environ.get("GUI_PASSWORD", ""), os.environ.get("GUI_OPEN") == "1"
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and self.word and scope["path"] != "/health":
+        if scope["type"] == "http" and self.word and scope["path"] != "/health" and not (self.open and scope["path"].rstrip("/") not in server.LIMITS):
             given = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
             with contextlib.suppress(ValueError):
                 given = base64.b64decode(given.removeprefix("Basic ")).decode("utf-8", "replace").partition(":")[2]
@@ -282,7 +310,7 @@ class Gate:
 
 def make_app():
     app = server.make_app()
-    app.state.contract, app.state.busy = app, asyncio.Semaphore(3)
+    app.state.contract, app.state.busy, app.state.allowance = app, asyncio.Semaphore(3), Allowance()
     engine_life = app.router.lifespan_context
 
     @contextlib.asynccontextmanager

@@ -5,7 +5,8 @@
     python3 deploy/deploy.py down    delete everything this script made, so that it costs nothing
 
 Needs Docker and a signed-in AWS CLI. Search keys come from engine/.env and are kept encrypted in Parameter Store.
-The password for visitors is in deploy/.password; one is made up if there is none.
+The page is open to everybody, with a limit on questions. The engine's own calls (/find, /inspect, /open)
+need the password in deploy/.password; one is made up if there is none.
 """
 import json
 import os
@@ -89,7 +90,7 @@ def up():
     if fresh:
         time.sleep(15)  # a new role isn't known everywhere at once
 
-    wanted = {"primaryContainer": {"image": image, "containerPort": PORT, "secrets": [{"name": n, "valueFrom": f"{parameters}/{n}"} for n in names]},
+    wanted = {"primaryContainer": {"image": image, "containerPort": PORT, "environment": [{"name": "GUI_OPEN", "value": "1"}], "secrets": [{"name": n, "valueFrom": f"{parameters}/{n}"} for n in names]},
               "executionRoleArn": f"arn:aws:iam::{me}:role/{RUNS}", "healthCheckPath": "/health", "cpu": "2048", "memory": "4096",
               "scalingTarget": {"minTaskCount": 1, "maxTaskCount": 1}}
     if arn := service():
@@ -103,7 +104,7 @@ def up():
                 break
             time.sleep(wait)
         arn = made["service"]["serviceArn"]
-    print("Started. A first start takes some minutes.\nAddress:", address(arn) or "not known yet; run this again", "\nPassword: in deploy/.password (any user name)")
+    print("Started. A first start takes some minutes.\nAddress:", address(arn) or "not known yet; run this again", "\nThe page is open to everybody. The engine's own calls need the password in deploy/.password.")
 
 
 def down():

@@ -52,3 +52,16 @@ def test_password(monkeypatch):
     with TestClient(gui.Gate(gui.make_app())) as c:
         assert c.get("/").status_code == 401 and c.post("/find", json={}).status_code == 401 and c.get("/health").status_code == 200
         assert c.get("/", headers={"Authorization": "Basic " + base64.b64encode(b"team:colt").decode()}).status_code == 200
+
+
+def test_open_page_with_an_allowance(monkeypatch):
+    monkeypatch.setenv("GUI_PASSWORD", "colt")
+    monkeypatch.setenv("GUI_OPEN", "1")
+    with TestClient(gui.Gate(gui.make_app())) as c:
+        assert c.get("/").status_code == 200 and c.get("/demo/examples").status_code == 200
+        assert [c.post(p, json={}).status_code for p in ("/find", "/find/", "/inspect", "/open")] == [401] * 4
+        ask = lambda who: c.post("/demo/locked", json={"url": "http://127.0.0.1/"}, headers={"X-Forwarded-For": who}).status_code
+        assert [ask(f"made-up-{i}, 5.5.5.5") for i in range(16)] == [200] * 15 + [429]  # a made-up address doesn't help
+        assert ask("6.6.6.6") == 200
+        monkeypatch.setattr(gui.Allowance, "ALL", (16, 86400))
+        assert ask("7.7.7.7") == 429

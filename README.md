@@ -55,7 +55,7 @@ Needs [uv](https://docs.astral.sh/uv/) and Google Chrome.
     python3 deploy/deploy.py up      # needs Docker and a signed-in AWS CLI
     python3 deploy/deploy.py down    # deletes it all again, so that it costs nothing
 
-It runs as one container on ECS Express Mode, behind an HTTPS address. Visitors need the password in `deploy/.password`, because every question uses search credit.
+It runs as one container on ECS Express Mode, behind an HTTPS address. The page is open to everybody, with 15 live questions an hour per visitor and 300 a day in all, because each one uses search credit. The engine's own calls need the password in `deploy/.password`.
 
 ## See it work
 
