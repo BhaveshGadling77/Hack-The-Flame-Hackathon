@@ -20,6 +20,8 @@ Needs [uv](https://docs.astral.sh/uv/) and Google Chrome (for pages built with J
 
 A second key for a service goes in the same name with `_2` at the end (`TAVILY_API_KEY_2`). It takes over when the first one is used up.
 
+Replies of the search services are kept on disk for a day (`logs/searches.jsonl`), so asking the same again waits for nothing and uses up no search credit. A question about the last day or week is searched anew after two or fourteen hours. `FLAME_KEEP=0` switches this off.
+
 ## Benchmark
 
 Save `run-benchmark.sh` from https://hack.produck.dev/flame/benchmark in this folder, then:
@@ -33,14 +35,14 @@ Every call is recorded in `logs/trace.jsonl`, except accounts, which are never w
 
 | Blocker | What the engine does | Where |
 |---|---|---|
-| 1. Whole page comes back | Splits pages into slices of about 400 tokens and puts the few passages that answer the question first; long tables offer only the matching rows; two or three results instead of ten | `page.py`, `rows.py` |
-| 2. Link doesn't back the claim | Slices keep the source's exact sentences, never a paraphrase. A court case, annual report, standard, law, internet registry or release is opened at its original publisher, not at a page that repeats it | `cases.py`, `filings.py`, `standards.py`, `registries.py`, `releases.py` |
+| 1. Whole page comes back | Splits pages into slices of about 400 tokens and puts the few passages that answer the question first; long tables offer only the matching rows. One result when the first page is the source itself and has what was asked, two or three when that is open, never ten | `page.py`, `rows.py`, `find.py` |
+| 2. Link doesn't back the claim | Slices keep the source's exact sentences, never a paraphrase. A court case, annual report, standard, law, internet registry or release is opened at its original publisher, not at a page that repeats it. A limit, fee or deadline is looked up at whoever sets it, and the sentence with the number comes first | `cases.py`, `filings.py`, `accounts.py`, `standards.py`, `registries.py`, `releases.py`, `publishers.py` |
 | 3. Pages can give orders | Removes hidden text and text addressed to AI agents; keeps attacks an article is quoting or explaining; labels visitor-written text | `guard.py` |
 | 4. Locked pages look empty | Reports a sign-in screen as blocked, with no content, so "0 replies" cannot pass as a fact; signs in with the supplied test account, which is only ever sent to its own site | `fetch.py` |
-| 5. Old pages win | Reads page dates and "superseded" notices, and follows them to the current page. For "the newest" it finds the newest edition or version as of today or the day asked about, then the maker's own announcement, whose date is the one that counts | `find.py`, `editions.py`, `releases.py`, `versions.py` |
+| 5. Old pages win | Reads page dates and "superseded" notices, and follows them to the current page. For "the newest" it finds the newest edition or version as of today or the day asked about, then the maker's own announcement, whose date is the one that counts. Central banks, NIST, the Unicode Standard and others are read from their own dated lists | `find.py`, `editions.py`, `releases.py`, `decisions.py`, `standards.py`, `versions.py` |
 | 6. Spam looks like an answer | Marks down lists, affiliate pages and copied text; marks up first-hand tests, and leaves paid lists out when a real test was asked for and found | `find.py` |
-| 7. Charts and tables get lost | Keeps merged headers; reads SVG and script charts; splits two-column PDFs; offers just the rows of a financial statement that were asked for, with their dates and units | `charts.py`, `page.py`, `ledger.py` |
-| 8. Slow road | Plain request first; Chrome only when a page needs it; a page looked at again is read again and the reply says what changed; lost name lookups are repeated at once | `engine.py`, `names.py` |
+| 7. Charts and tables get lost | Keeps merged headers; reads SVG and script charts; splits two-column PDFs; offers just the rows of a financial statement that were asked for, under whatever name the company gives them ("Deferred tax assets" is "Future income tax benefits" at one company), with their dates and units | `charts.py`, `page.py`, `ledger.py`, `accounts.py` |
+| 8. Slow road | Plain request first; Chrome only when a page needs it; a page looked at again is read again and the reply says what changed; lost name lookups are repeated at once; search replies are kept for a day | `engine.py`, `names.py`, `kept.py` |
 | 9. Same results for everyone | Knows what each job needs from a product's maker, and opens the page of the maker's own manual that has it: prices for finance, limits for engineering, isolation and encryption for security | `jobs.py`, `contents.py` |
 | 10. Many pages | Follows amendments, notices and sources one hop, reads paged threads, and works out who or what a question only describes ("the architect who designed the Louvre Pyramid") | `find.py`, `people.py`, `laureates.py`, `reference.py` |
 
@@ -48,26 +50,25 @@ Every call is recorded in `logs/trace.jsonl`, except accounts, which are never w
 
 ## Results
 
-On the practice cases of the benchmark (26 December 2026):
+On the practice cases of the benchmark (26 and 27 December 2026):
 
 | Cases | First run on them | Best run so far |
 |---|---|---|
 | 8 | 2 of 8 (run 1) | 8 of 8 (run 5) |
 | 40 | 21 of 40 (run 6) | 39 of 40 (run 9) |
-| 55 | 42 of 55 (run 10) | 54 of 55 (runs 12, 13, 15 and 16) |
+| 55 | 42 of 55 (run 10) | 54 of 55 (first in run 12, again in run 24) |
 
-The one case still missed asks for AWS Lambda through the eyes of three roles. Between runs 15 and 16 the median reply of a solved case fell from 1,266 to 1,013 tokens, and no case was lost.
+The one case still missed asks for AWS Lambda through the eyes of three roles. The median reply of a solved case fell from 1,266 tokens in run 15 to 340 in run 24, mostly by sending one result where the first page is the source itself. Our first try at that lost three rulings in run 23, because it sent another library's copy instead of the volume the citation names. That is fixed.
 
-Practice cases can be learned by heart, so every change is also scored on questions of our own that the benchmark does not list. Half of them are sealed: we only ever look at their total. After run 16 we wrote new ones, and they were much harder for the engine than the practice cases:
+Practice tasks can be learned by heart, so we also score the engine on questions of our own that the benchmark does not list. Half of them stay sealed: we only ever look at their total.
 
-| Our own questions | Version of run 16 | Now |
-|---|---|---|
-| 67 on people, places, courts, prizes and manuals | 45 | 58 |
-| 54 on the newest release as of a day | 26 | 43 |
-| 137 older ones, 48 of them on roles | 126 | 126 |
-| Of the new ones, only the 60 sealed | 36 | 48 |
+| Our own questions, December 27 | Solved |
+|---|---|
+| 644 questions on laws, rulings, standards, manuals, tables, people, releases and prices | 575 (89%) |
+| of these, the sealed half | 279 of 320 (87%) |
+| 220 random lines from annual reports, in the companies' own wording | 213 (97%) |
 
-A question counts as solved when the first piece of one of the first results, from a source we accept, holds the expected facts. The scores move by one or two between runs, because live searches do.
+A question counts as solved when the first piece of one of the first results, from a source we accept, holds the expected facts. The scores move by one or two between runs, because live searches do. They were taken on the morning of December 27; the last fixes after that, for renamed companies and for rulings, were checked on questions about just those. Shorter pieces were tried as well and dropped: they saved 16 tokens a piece and lost 5 of 222 answers.
 
 ## Known limits
 
