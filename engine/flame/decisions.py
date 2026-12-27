@@ -58,6 +58,10 @@ def _day(m: re.Match) -> str:
     return "-".join([m["y"] if len(m["y"]) == 4 else f"20{m['y']}", month, *([f"{int(m['d']):02d}"] if "d" in m.groupdict() else [])])
 
 
+def has_list(query: str) -> bool:
+    return any(who.search(query) for who, *_ in LISTS)
+
+
 async def look_up(fetcher, query: str) -> list[Hit]:
     for who, address, kinds in LISTS:
         if who.search(query):

@@ -83,3 +83,12 @@ def test_the_current_revision_of_a_nist_publication():
     assert ask("newest revision of NIST SP 800-53 as of June 2014") == ["r4/final"]
     assert ask("NIST Special Publication 800-53 Rev. 4 publication date") == ["r4/upd3/final"]
     assert ask("NIST SP 800-53 access control baseline for moderate systems") == []
+
+
+def test_a_publishers_own_list_goes_before_what_a_page_says_about_it():
+    from flame.decisions import has_list
+    from flame.releases import makers_own
+    assert has_list("previous to newest R 4.x minor series initial release as of June 1 2025") and has_list("newest Unicode Standard version") and not has_list("newest Ruby 3.x release")
+    assert not makers_own("https://somebody.github.io/notes/languages/data-science/r.html", "R", {"r-project.org"})
+    assert not makers_own("https://somebody.github.io/notes/ruby.html", "Ruby", {"ruby-lang.org"})
+    assert makers_own("https://gleam.github.io/news", "Gleam", set()) and makers_own("https://someone.github.io/gleam/news", "Gleam", set())

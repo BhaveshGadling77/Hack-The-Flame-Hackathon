@@ -6,6 +6,7 @@ import time
 from datetime import date, timedelta
 from urllib.parse import quote
 
+from .decisions import has_list
 from .editions import NEWEST, gather_quietly
 from .text import MONTHS, STOP, day_said, find_date, next_day, says, squash, version_form
 from .web import Hit
@@ -71,6 +72,9 @@ def _site(url: str) -> str:
     return "/".join(parts[:2]) if parts[0] == "github.com" else ".".join(parts[0].split(".")[-2:])
 
 
+ANYBODYS = (".github.io", ".gitlab.io", ".readthedocs.io", ".netlify.app", ".vercel.app", ".pages.dev")  # only their name, or that of the project, says whose they are
+
+
 def makers_own(url: str, label: str, sites: set[str]) -> bool:
     """Is this address the maker's? It is a site the index links to, or it carries the name: fedoramagazine.org for Fedora, but not javatpoint.com for Java."""
     if (site := _site(url)) in sites:
@@ -83,7 +87,7 @@ def makers_own(url: str, label: str, sites: set[str]) -> bool:
     own = site.split("/")[1] if site.startswith("github.com/") else site.split(".")[0]
     if any(s.split(".")[0] == own for s in sites):  # the maker is at ziglang.org, so ziglang.cc is somebody else
         return False
-    return any(own.startswith(n) and AFFIXES.fullmatch(own[len(n):]) for n in names) or host.endswith(UMBRELLAS) and any(n in re.split(r"[./-]", url.lower()) for n in names)
+    return any(own.startswith(n) and AFFIXES.fullmatch(own[len(n):]) for n in names) or host.endswith(UMBRELLAS) and any(n in re.split(r"[./-]", "/".join(url.lower().split("/")[2:4]) if host.endswith(ANYBODYS) else url.lower()) for n in names)
 
 
 def states(page, version: str, day: str) -> bool:
@@ -389,7 +393,7 @@ class Releases:
 
     async def _elsewhere(self, query: str) -> list[Hit]:
         """The release asked about of software that the index leaves out. Its number is enough to search for the maker's announcement."""
-        if OF_AN_OFFICE.search(query) or not (name := called(query)):
+        if OF_AN_OFFICE.search(query) or has_list(query) or not (name := called(query)):
             return []
         releases = await self._recorded(name)
 
