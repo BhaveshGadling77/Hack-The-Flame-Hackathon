@@ -18,7 +18,7 @@ No language model runs inside. The rules are plain code, so a reply is quick and
 
 ## How well it works
 
-| Public practice benchmark | Before | Now (run 24) |
+| Public practice benchmark | Before | Now (run 25) |
 |---|---|---|
 | Tasks solved | 2 of 8 (run 1) | **54 of 55** |
 | Reply for a solved task, median | 1,266 tokens (run 15) | **340 tokens** |
@@ -38,5 +38,5 @@ Practice cases can be learned by heart. So we also scored the engine on question
 Produck was our starting line and our referee.
 
 - **The brief.** We opened it through the Produck plugin in Claude Code. Its ten blockers became our work list, and each one has its own rules and tests in the engine.
-- **The feedback loop.** Produck's benchmark does not only give a score. It says why a task failed: a missing fact, a stale value, the wrong source, the same results for two readers. We fixed the causes, not the single cases. 24 practice runs took us from 2 of 8 tasks to 54 of 55.
+- **The feedback loop.** Produck's benchmark does not only give a score. It says why a task failed: a missing fact, a stale value, the wrong source, the same results for two readers. We fixed the causes, not the single cases. 25 practice runs took us from 2 of 8 tasks to 54 of 55.
 - **The board.** It showed us what was still possible. When other teams answered with far fewer tokens, we measured where ours went and cut them by more than half. The next practice run told us that three rulings now came from a copy it does not accept. We found out why, fixed it, and got them back.

@@ -15,7 +15,7 @@ The K is IBM's own pointer to a note. The whole exchange, from question to answe
 
 ## Results
 
-| Public practice benchmark | Before | Now (run 24) |
+| Public practice benchmark | Before | Now (run 25) |
 |---|---|---|
 | Tasks solved | 2 of 8 (run 1) | **54 of 55** |
 | Reply for a solved task, median | 1,266 tokens (run 15) | **340 tokens** |
