@@ -207,6 +207,12 @@ h2 {font-size:clamp(23px,2vw,30px); font-weight:650}
 .examples button {padding:8px 15px; border:1px solid var(--line); font-size:15px; border-radius:6px; background:#0c2023}
 .examples button[aria-pressed=true] {color:var(--ink); background:var(--mint); font-weight:650}
 .examples button:hover {border-color:var(--mint)}
+.checks .examples:has(+ .scenarios) {margin-bottom:12px}
+.scenarios {display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:18px}
+.scenarios span {font:13px/1.4 var(--mono); letter-spacing:.07em; text-transform:uppercase; color:var(--muted); margin-right:9px}
+.scenarios button {font-size:14px; font-weight:600; padding:7px 12px; border-radius:6px; border:1px solid transparent}
+.scenarios button:hover {background:#ffc26714}
+.scenarios button[aria-pressed=true] {color:var(--amber); border-color:#ffc2678c; background:#ffc26714}
 .trio,.duo {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px}
 .duo {grid-template-columns:repeat(2,minmax(0,1fr))}
 .pane {padding:23px; display:flex; flex-direction:column; justify-content:flex-start; gap:17px}
@@ -342,6 +348,9 @@ h2 {font-size:clamp(23px,2vw,30px); font-weight:650}
   .trio,.duo {grid-template-columns:1fr}
   .examples {gap:7px}
   .examples button {padding:8px 10px; font-size:14px}
+  .scenarios {display:grid; grid-template-columns:repeat(2,minmax(0,1fr))}
+  .scenarios span {grid-column:1/-1}
+  .scenarios button {padding:9px 4px; border-color:var(--line)}
   .pane textarea {height:230px}
   .recents {padding-left:15px}
   .recent-menu {left:auto; right:0}
