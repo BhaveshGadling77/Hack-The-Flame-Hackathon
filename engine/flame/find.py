@@ -17,11 +17,11 @@ from .jobs import BESIDE, has_facts, its_page, job, later_need, subject
 from .laureates import look_up as laureates
 from . import contents, decisions, registries, roles, timeline, versions
 from .people import BIRTH, born, by_deed, look_up as person, names_person, ties
-from .page import FITS, RELATED, Page, _subject, answering_table, gives_amount, holds_lines, item_rows, states, WALL
+from .page import FITS, RELATED, Page, _subject, answering_table, gives_amount, holds_lines, item_rows, says_of_ruling, states, WALL
 from .publishers import kept_by
 from .reference import CHATTER, COPIES_WIKIPEDIA, ENCYCLOPEDIA, by_title, look_up as encyclopedia
 from .standards import look_up as standards
-from .text import address_date, age_days, amendment, as_of, bm25, clip, coverage, squash, steady, undated, words
+from .text import address_date, age_days, amendment, as_of, bm25, clip, coverage, day_said, squash, steady, undated, version_form, words
 from .web import Hit, WebSearch, fill_search_url, plain, read_results
 
 # What each kind of job usually needs from a page. The role's own words are always used too.
@@ -140,9 +140,12 @@ class Finder:
                 del self.engine.asked[next(iter(self.engine.asked))]
         if len(self.engine.beside) > 5000:
             self.engine.beside.clear()
+            self.engine.alone.clear()
             self.engine.leading.clear()
             self.engine.following.clear()
         self.engine.beside |= {(r["url"], query) for r in results if not r.pop("exact") and any_exact}
+        if len(results) == 1 and not role_words and not search_url:
+            self.engine.alone.add((results[0]["url"], query))
         if any([r.pop("source") for r in results][:1]) and not role_words:
             self.engine.following |= {(r["url"], query) for r in results[1:]}
         for r in results[:3]:  # these are opened next, so have them ready
@@ -718,10 +721,14 @@ class Finder:
             most = 2  # looked up by name at its source, so one more page to check it against is enough
         if cards and not role_words and not case and not WANTS_TEST.search(query) and not cards[0]["hit"].sure and not host(cards[0]["hit"].url).endswith(TEST_SITES):
             cards = _established_first(cards, q, most)
+        if case and cards:
+            cards, most = _best_copy(cards, query, case, most)
+        elif most > 1 and not role_words and cards and _proven(cards[0], query, case) and not any(c["hit"].dated and not c["hit"].aside and c["hit"].date != cards[0]["hit"].date for c in cards[1:]):
+            most = 1
         out = []
         for c in cards[:most]:
             title = scrub(c["title"])[0]
-            out.append({"url": _address(c), "title": clip("Untitled" if not title or is_attack(title) else title, 100), "date": c["date"],
+            out.append({"url": _address(c), "title": clip("Untitled" if not title or is_attack(title) else title, 80), "date": c["date"],
                         "trust": round(c["trust"], 2), "why": _brief(c["why"]), "exact": c["fit"] >= FITS, "source": bool(c["page"] and (c["hit"].sure or c["itself"]))})
         return out
 
@@ -767,13 +774,48 @@ def _beside(title: str, asked) -> tuple[int, int]:
     return len(own - asked), -len(own & asked)
 
 
+def _best_copy(cards: list[dict], query: str, case, most: int) -> tuple[list[dict], int]:
+    """One ruling lies in several libraries, and a scan can lack the very sentence. First the copy whose passages answer best, and alone if they leave nothing open."""
+    said = {}
+    for i, c in enumerate(cards[:most]):
+        if c["page"] and c["page"].status == 200 and trusted(c["hit"].url) and names_case(c["title"], case) and not c["spam"] and not c["page"].warnings:
+            said[i] = says_of_ruling(c["page"], query)
+    if not said:
+        return cards, most
+    points = {i: (covers >= 0.8) + 0.5 * holds + 0.3 * covers - 0.0005 * size - 0.01 * i for i, (covers, holds, size) in said.items()}
+    first = max(points, key=points.__getitem__)
+    return [cards[first], *cards[:first], *cards[first + 1:]], 1 if said[first][0] >= (0.6 if said[first][1] else 0.75) else most
+
+
+def _proven(card: dict, query: str, case) -> bool:
+    """The first page is the source itself and has what is asked. A second one is then only more to read, and often from somebody who copied the first."""
+    page, hit = card["page"], card["hit"]
+    if not page or page.status != 200 or card["spam"] or card["copy"] or not (card["vouched"] or hit.sure) or host(page.url).endswith(TEST_SITES) or any(w["code"] in ("outdated", "injection", "login_required") for w in page.warnings):
+        return False
+    if page.filing:
+        return holds_lines(page, query) == 2
+    if card["fit"] >= FITS + 1.5:  # rows, columns and title all fit
+        return True
+    if hit.dated and hit.sure and not hit.aside:  # the maker's page about just this release, with its day
+        return any(day == hit.date and day_said(f"{page.date or ''}\n{page.title}\n{page.text[:8000]}", day) and re.search(version_form(v), f"{page.title}\n{page.text[:1500]}") for v, day in hit.dated)
+    return bool(hit.sure and not case and PUBLISHED_AT.search(host(page.url)) and coverage(words(query), words(page.text)) >= 0.6)
+
+
+PUBLISHED_AT = re.compile(r"(?:^|\.)(?:rfc-editor\.org|peps\.python\.org|iana\.org)$")  # where a standard, a proposal or a register is itself
+
+
+SHORTER = {"is about the subject named, not just a mention": "about exactly this", "has a table with the rows and columns asked about": "has the rows asked about",
+           "full ruling in an established law library": "full ruling, established law library", "reposted or user-written answers, not a source to cite": "user-written, not a source to cite"}
+
+
 def _brief(why: list[str]) -> str:
     """The reasons that matter: anything to be careful about, then what makes it a good source. How many words match only if there is nothing better to say."""
+    why = [SHORTER.get(w, w) for w in why]
     said = [w for w in why if not w.startswith("Covers")] or why
     said.sort(key=lambda w: not CAREFUL.search(w))
     keep = said[:1]
     for w in said[1:]:
-        if CAREFUL.search(w) or len("; ".join([*keep, w])) <= 100:
+        if CAREFUL.search(w) or len("; ".join([*keep, w])) <= 60:
             keep.append(w)
     return clip("; ".join(keep) + ".", 300)
 

@@ -13,7 +13,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from urllib.parse import urldefrag, urljoin
 
-from .fetch import PRICES_IN, Blocked, Fetcher, Reply, host, netloc
+from .fetch import TEST_SITES, PRICES_IN, Blocked, Fetcher, Reply, host, netloc
 from .guard import scrub
 from .large import LargePdf
 from .page import PRICED, RELATED, Page, Slice, as_tables, best_passages, fill_in, parse_plain_copy, focused_rows, item_rows, get_slice, is_pdf, moved_to, parse, rank_slices, stamped, thread_note
@@ -74,6 +74,7 @@ class Engine:
         self.given: dict[tuple, float] = {}  # when /inspect or /open last handed out this page
         self.beside: set[tuple] = set()  # (url, query) of results listed after a page that has the very rows asked about
         self.following: set[tuple] = set()  # (url, query) of results that only confirm a first one from the source itself
+        self.alone: set[tuple] = set()  # (url, query) of a page that was given as the only result, because it is the source and has what is asked
         self.leading: set[tuple] = set()  # (url, query) of first results for a role. The others are second choices, so they are kept short
         self.who: dict[str, str] = {}  # question -> the person it describes, once found
         self.dated: dict[str, tuple] = {}  # question -> the releases it is about, as (version, day), once found
@@ -351,15 +352,25 @@ class Engine:
             outline = [items] + [s for s in outline if s.id != items.id]
         if outline and (dated := self.dated.get(asked)):
             outline[0] = steady(stamped, page, outline[0], [day for _, day in dated], otherwise=outline[0])
+        if asked and not also and outline and not host(page.url).endswith(TEST_SITES) and not page.successor and self._says_it_all(page, asked, query, outline[0]):
+            return listed(outline[:1], page, query)  # the first piece has it all. Without a question, the outline has the whole page
         if words(query) and outline and len(page.slices) > SMALL:
-            enough = not also and coverage(words(query), words(f"{page.title} {outline[0].content}")) >= 0.85  # the first piece has it all, and the last entry leads to everything else
+            enough = not also and coverage(words(query), words(f"{page.title} {outline[0].content}")) >= 0.85
             outline = steady(nearest, page, outline, 2 * NEXT_BEST if also else 0 if enough else NEXT_BEST, otherwise=outline)
         if links := steady(related_links, page, query):
             outline.append(links)
         if len({s.id for s in ranked} - {s.id for s in outline}):
             outline.append(rest_of(page, outline))
-        return {"outline": [{"slice_id": s.id, "kind": s.kind, "title": clip(s.title, (80 if not i else 56) if words(query) else 110), "tokens": est_tokens(as_tables(s.content)) if " | " in s.content else s.tokens} for i, s in enumerate(outline)],
-                "warnings": list(page.warnings)}
+        return listed(outline, page, query)
+
+    def _says_it_all(self, page: Page, asked: str, query: str, first: Slice) -> bool:
+        """Whether the first piece leaves nothing open, so that listing others would only be more to read."""
+        if ".rows." in first.id or self.dated.get(asked):
+            return True
+        has, alone = coverage(words(query), words(f"{page.title} {first.content}")), (page.url, asked) in self.alone
+        if not alone and (len(set(words(query))) < 3 or (links := steady(related_links, page, query)) and CHANGED_BY.search(links.content)):
+            return False  # an amendment or a correction can change the answer
+        return has >= (0.6 if alone else 0.85)
 
     async def open(self, url: str, slice_id: str, account=None) -> dict:
         page = await self.load(url, account, max_age=SAME_MOMENT if self._recheck(account, url, slice_id) else 180, full=True)
@@ -370,7 +381,20 @@ class Engine:
             return {"error": {"code": "not_found", "message": "No such slice. Inspect the page again for current ids."}}
         said = f"From: {page.title}\n" if find_date(page.title) and not find_date(s.content) else ""  # "Release 3.50.0 On 2025-05-29" is said nowhere else
         content = (said + as_tables(s.content)).encode()[:250_000].decode("utf-8", "ignore")
-        return {"slice_id": slice_id, "kind": s.kind, "content": content, "date": page.date, "warnings": page.warnings}
+        return {"slice_id": slice_id, "kind": s.kind, "content": content, "date": page.date, "warnings": _warnings(page, slice_id)}
+
+
+CHANGED_BY = re.compile(r"\b(?:amend|supersed|replac|repeal|suspen|correct|errat|recall|obsolet)\w*", re.I)
+
+
+def listed(outline: list[Slice], page: Page, query: str) -> dict:
+    size = lambda s: est_tokens(as_tables(s.content)) if " | " in s.content else s.tokens
+    return {"outline": [{"slice_id": s.id, "kind": s.kind, "title": clip(s.title, (64 if not i else 56) if words(query) else 110), "tokens": size(s)} for i, s in enumerate(outline)], "warnings": _warnings(page, outline[0].id if len(outline) == 1 else "")}
+
+
+def _warnings(page: Page, slice_id: str) -> list[dict]:
+    """The rows of a table are complete, even if a chart somewhere in the same report is only an image."""
+    return [w for w in page.warnings if not (".rows." in slice_id and w["code"] == "partial" and w["detail"].startswith("A chart "))]
 
 
 def fact_box(page: Page, rows: Slice) -> bool:

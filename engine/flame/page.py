@@ -60,7 +60,9 @@ SCREEN = re.compile(
 # On a page that does show its content, only words like these say that some of it is held back. "Sign in to Azure CLI" is a step in a guide.
 HELD_BACK = re.compile(
     r"\b(?:sign|log) ?in (?:(?:or|and) (?:register|sign up|join|subscribe|create an account) )?(?:to|and) (?:view|read|see|continue|unlock|show|reveal|load|access (?:this|the|all|more|full))\b(?! (?:your|my)\b)|"
-    r"\b(?:must|need to|have to) (?:be )?(?:logged|log|signed|sign) ?in to (?:view|read|see|continue|access)\b(?! (?:your|my)\b)|\b(?:members?|subscribers?)[- ]only\b|\b(?:login|sign-in) required\b|"
+    r"\b(?:must|need to|have to) (?:be )?(?:logged|log|signed|sign) ?in to (?:view|read|see|continue|access)\b(?! (?:your|my)\b)|\b(?:login|sign-in) required\b|"
+    r"^\W*(?:for )?(?:members?|subscribers?)[- ]only\W*$|\b(?:members?|subscribers?)[- ]only (?:content|articles?|stor(?:y|ies)|posts?|reports?|videos?|episodes?|sections?|pages?|areas?|benefits?|access)\b|"  # not "the subscriber-only mailing list"
+    r"\b(?:this|the (?:rest|remainder|full \w+))\b[^.\n]{0,40}\b(?:is|are) (?:for )?(?:members?|subscribers?)[- ]only\b|"
     r"\bsubscribe to (?:continue|read|unlock)\b|\b(?:create|register)(?: for)? (?:a free |an? )?account to (?:view|read|see|continue)\b", re.I)
 MISSING = re.compile(r"\b(?:404|page not found|not found|no longer exists|doesn't exist|does not exist|cannot be found|can't find (?:that|the|this) page)\b", re.I)
 RELATED = re.compile(
@@ -454,6 +456,9 @@ class Walker:
         filed = "sec.gov/Archives/" in self.page.url  # some printers of company reports mark the column names as such, and split up the figures all the same
         if not t.find("th") or filed:
             cells = [[(self.cell(c, ugc), _span(c, "colspan")) for c in r.find_all(["td", "th"], recursive=False)] for r in rows]
+            if filed and (lines := ledger.running_head(cells)):
+                self.blocks += [Block(x, ugc=ugc) for x in lines]
+                return
             if ledger.looks_split(cells):
                 if text := ledger.tidy(cells):
                     self.blocks.append(Block(text, kind="table", ugc=ugc, title=t.get("aria-label") or "", level=1, filing=True))
@@ -1575,6 +1580,9 @@ def _pieces(line: str) -> list[str]:
     return out
 
 
+PROPOSAL = re.compile(r"^(?:Authors?|Sponsor|[\w-]*Delegate|Discussions-To|Status|Type|Topic|Category|Created|[A-Z][\w-]+-Version|Post-History|Resolution|Requires|Replaces|Superseded-By|License|Layer|Content-Type|Last-Modified): \S")
+
+
 def _units(s: Slice) -> tuple[str, list[str]]:
     """Cut a slice into passages of whole sentences or whole rows. Same slice, same cut, so an id can name them."""
     lines = s.content.split("\n")
@@ -1585,12 +1593,13 @@ def _units(s: Slice) -> tuple[str, list[str]]:
     elif lines and s.title.startswith(clip(lines[0], 45)):
         head, lines = lines[0], lines[1:]
     out, cur, columns = [], "", ""
+    apart = s.kind != "table" and sum(bool(PROPOSAL.match(x)) for x in lines) >= 4  # who wrote it, its status, since which version: one line is asked for, not the whole head
     for line in lines:
         joint = "\n"
         if s.kind != "table":
             columns = "" if " | " not in line else columns or line
         for part in (_pieces(line) if est_tokens(line) > UNIT and s.kind != "table" else [line]):
-            if cur and (est_tokens(cur) + est_tokens(part) > UNIT or re.fullmatch(r"\W*(?:table of )?contents\W*", part, re.I)):
+            if cur and (est_tokens(cur) + est_tokens(part) > UNIT or apart and (PROPOSAL.match(part) or PROPOSAL.match(cur)) or re.fullmatch(r"\W*(?:table of )?contents\W*", part, re.I)):
                 out.append(cur.removesuffix(f"\n{columns}") if columns else cur)
                 cur = f"{columns}\n{part}" if columns and part != columns else part  # rows make no sense without their column names
             else:
@@ -1684,6 +1693,22 @@ def _sample(text: str) -> bool:
     return len(lines) > 3 and sum(bool(re.match(code, x)) for x in lines) >= 0.6 * len(lines)
 
 
+def legal_question(query: str) -> str:
+    """What is asked about a ruling, without the names of the parties, the volume and page, and which part of the document it is."""
+    if not (case := CASE.search(query)):
+        return query
+    whole = re.search(re.escape(case[0]) + r"(?:[^,;?]{0,90}|[^;?]{0,40}),?\s*(?=\d+ [A-Z][\w. ]{1,14}? \d+\b)", query)  # "Duck v. Anglo-Drake Pond Committee, 525 U.S. 471", up to the volume
+    topic = re.sub(r"\([^)]*\d{4}\)|\b\d+ [A-Z][\w. ]{1,14}? \d+\b", " ", query.replace(whole[0] if whole else case[0], " "))
+    return re.sub(r"\b(?:(?:majority|unanimous|court['’]?s?|main) )*(?:opinion|holding|decision|ruling)\b", " ", topic, flags=re.I)
+
+
+def says_of_ruling(page: Page, query: str) -> tuple[float, bool, int]:
+    """What an agent gets from this copy of a ruling: how much of the legal question its best passages cover, whether the court concludes something there, and their length."""
+    best, asked = best_passages(page, query), words(legal_question(query)) or words(query)
+    text = best.content if best else "\n".join(s.content for s in page.slices[:3])
+    return coverage(asked, words(text)), bool(HOLDS.search(text)), est_tokens(text)
+
+
 def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0, who: str = "", dated: tuple = ()) -> Slice | None:
     """One slice holding the passages that together answer the question, wherever on the page they are."""
     in_full, query = query, undated(query)
@@ -1703,9 +1728,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
     floor = 0.33 if also else 0.4
     asked = query
     if (case := CASE.search(query)) and names_case(page.title, case):
-        # Inside the judgment itself the parties are named on every page, so only the legal question tells passages apart.
-        whole = re.search(re.escape(case[0]) + r"(?:[^,;?]{0,90}|[^;?]{0,40}),?\s*(?=\d+ [A-Z][\w. ]{1,14}? \d+\b)", query)  # "Duck v. Anglo-Drake Pond Committee, 525 U.S. 471", up to the volume
-        topic = re.sub(r"\([^)]*\d{4}\)|\b\d+ [A-Z][\w. ]{1,14}? \d+\b", " ", query.replace(whole[0] if whole else case[0], " "))
+        topic = legal_question(query)  # inside the judgment itself the parties are named on every page, so only the legal question tells passages apart
         query = topic if len(set(words(topic))) >= 3 else query
     newest = bool(re.search(r"\b(?:newest|latest|current|most recent|LTS)\b", asked, re.I))
     looks_back = newest and not also and bool(LOOK_BACK.search(asked)) and bool(re.search(r"\breleas\w+|\bversions?\b|\bseries\b", asked, re.I))
@@ -1828,8 +1851,9 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
         first, second = sorted(range(len(pool)), key=near.__getitem__, reverse=True)[:2] if len(pool) > 1 else (0, 0)
         score = [s + 0.8 * w * bool(HOLDS.search(p[3])) for s, w, p in zip(score, weight, pool)]
         budget, floor, left = brief or ENOUGH, 0.5, holds
-        holding = set(docs[max(left, key=score.__getitem__)]) if left else set()
-        if sum(rarity[t] for t in want & set(docs[first]) - holding) > 0.15 * sum(rarity[t] for t in want & set().union(*docs)):  # it says something the holding does not
+        held = max(left, key=score.__getitem__) if left else first
+        holding = set(docs[held]) if left else set()
+        if near[first] > 1.25 * near[held] or sum(rarity[t] for t in want & set(docs[first]) - holding) > 0.15 * sum(rarity[t] for t in want & set().union(*docs)):  # it says it better than the holding, or something the holding does not
             picked, seen, spent = [first], want & set(docs[first]), pool[first][4]
             left.discard(first)
             if second != first and near[second] > 0.6 * near[first]:  # two sentences can come equally close to a claim, and only one of them decides it
@@ -1948,7 +1972,7 @@ def best_passages(page: Page, query: str, also: list[str] = (), budget: int = 0,
                 spent += pool[i][4]
             break
     for i in picked[:] if ruling else []:  # the reasoning straight after the holding
-        if i + 1 < len(pool) and i + 1 not in picked and pool[i + 1][0] == pool[i][0] and spent + pool[i + 1][4] <= budget:
+        if i + 1 < len(pool) and i + 1 not in picked and pool[i + 1][0] == pool[i][0] and spent + pool[i + 1][4] <= budget and len(pool[i + 1][3].split()) > 8:  # "II." is none
             picked.append(i + 1)
             spent += pool[i + 1][4]
     if counting and not ruling:  # a report can give the same total twice, and not always the same number: "accepted 1700", "1,699 papers accepted"
@@ -1999,22 +2023,24 @@ def _picked(page: Page, name: str) -> Slice | None:
         if s is None:
             return None
         head, units = _units(s)
-        text, last = [], None
+        text, last, wanted = [], None, {int(x) for x in nums.split(",") if x}
         for n in (int(x) for x in nums.split(",") if x):
             if n < len(units):
                 if last is not None and n != last + 1 and s.kind != "table":
                     text.append("[...]")
-                text.append(units[n])
+                text.append(units[n] if n + 1 in wanted or s.kind == "table" else re.sub(r"(?<=\S)\n[^\n|]{1,60}:\s*$", "", units[n]))  # the name of something that is not shown
                 last = n
         if text:
             label = head or re.sub(r" \(\d+/\d+\): .*", "", s.title)
+            label = "" if re.search(r"\bBefore\b.{4,}\bJudges?\b", label) else label  # who sat on the bench
             body = "\n".join(text)
             again = parts and label == told or label and page.title.startswith(label.rstrip("….")) and len(label) > 12  # the heading is said once, and the page's own title in the first line
             parts.append((f"{UGC_NOTE}\n" if s.ugc and UGC_NOTE not in body else "") + (f"{label}\n" if label and not again and not body.startswith(label) else "") + body)
             told = label
     text = "\n[...]\n".join(parts)
     year = (page.date or "")[:4]  # another year in the text must not be taken for the page's own
-    undated = page.stated if name.startswith("best@") else "" if find_date(page.title) or find_date(text) and (not year or year in text) else page.stated or page.date and f"dated {page.date}" or ""
+    ruled = re.search(r"\bvs?\. ", page.title) and next((d for s in page.slices[:3] if (m := DECIDED.search(s.content[:3000])) and (d := find_date(m[1]))), None)
+    undated = f"decided {ruled}" if ruled else page.stated if name.startswith("best@") else "" if find_date(page.title) or find_date(text) and (not year or year in text) else page.stated or page.date and f"dated {page.date}" or ""
     if page.title and (undated or find_date(page.title) and not find_date(text) or coverage(words(page.title), words(text[:400])) < 0.7):  # a passage from the middle should still say what it is from, and from when
         text = f"From: {page.title}{f' ({undated})' if undated else ''}\n{text}"
     cells = sum(est_tokens(x) for x in text.split("\n") if " | " in x)

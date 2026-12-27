@@ -26,6 +26,7 @@ class Hit:
     then: str = ""  # what to search for next, now that the name is known
     place: int = 0  # which lookup found it. The first ones are the most certain
     dated: tuple = ()  # (version, day it came out) of the releases asked about, now that they are known
+    aside: bool = False  # the release next to the one asked about, only there to check it against
 
 
 TRACKING = re.compile(r"([?&])(?:(?:(?:utm_\w+|fbclid|gclid|msclkid|srsltid|mc_[ce]id|hs_amp|_hs(?:enc|mi)|refer|ref_src|mkt_tok|trk|spm|igshid|_g[al]|ncid|plcmt)=[^&#]*|ref=[^&#]*\.[^&#]*|pg=(?!\d)[^&#]*|source=(?:post_page|rss|twitter|linkedin|newsletter|email|social)[^&#]*"
@@ -131,6 +132,7 @@ class WebSearch:
     def __init__(self, fetcher):
         self.http = fetcher.http
         self.memo: dict[tuple, list[Hit]] = {}
+        self.kept = None  # replies of the last day, on disk
         self.arrived: dict[str, list[Hit]] = {}  # what each search has brought so far, while slower services are still busy
         self.last_error = ""
         self.free_turn = asyncio.Lock()
@@ -158,10 +160,15 @@ class WebSearch:
 
     async def _ask(self, ask, secrets, patience, *what, **only) -> list:
         """One service. When a key is used up, the next one takes over within the same call."""
-        end = time.monotonic() + patience
+        end, asked, days = time.monotonic() + patience, "|".join([ask.__name__.strip("_"), what[0], str(what[1] or ""), only.get("site", "")]), what[1]
+        if self.kept and (reply := self.kept.get(asked, days)):
+            return reply
         for secret in secrets:
             try:
-                return await asyncio.wait_for(ask(*what, secret, **only), end - time.monotonic())
+                reply = await asyncio.wait_for(ask(*what, secret, **only), end - time.monotonic())
+                if self.kept:
+                    self.kept.put(asked, reply)
+                return reply
             except Exception as e:
                 if not self._refused(ask, secret, e):
                     break
