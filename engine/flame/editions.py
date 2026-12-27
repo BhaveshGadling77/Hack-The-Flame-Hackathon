@@ -3,7 +3,7 @@ import asyncio
 import re
 from datetime import date
 
-from .text import as_of, undated, words
+from .text import MONTHS, as_of, undated, words
 from .web import Hit
 
 NEWEST = re.compile(r"\b(?:most recent|(?:the )?(?:very )?(?:latest|newest)|current(?:ly)?|this year'?s?|up[- ]to[- ]date|as of (?:now|today))\b", re.I)
@@ -156,9 +156,16 @@ class Editions:
             self.volumes[venue] = {y: u for y, (_, u) in best.items()}
         return self.volumes[venue]
 
-    async def _usual_volumes(self, venue: str, years: list[int]) -> dict[int, str]:
+    async def _held(self, address: str, until: str) -> bool:
+        """Was the conference over by that day? The page about the front matter says in which month it was."""
+        try:
+            text = (await self.fetcher.get(address.removesuffix(".pdf") + "/", timeout=6)).text()
+            return MONTHS[re.search(r"Month:?\s*</dt>\s*<dd[^>]*>\s*([A-Z][a-z]{2})", text)[1].lower()] <= int(until[5:7])
+        except Exception:
+            return int(until[5:7]) == 12
+
+    async def _usual_volumes(self, venue: str, years: list[int], this: int) -> dict[int, str]:
         """The same without the site's list, which does not always answer: the usual addresses that turn out to exist."""
-        this = date.today().year
         urls = {y: f"{ANTHOLOGY}/{y}.{venue}-{'main' if venue in ('emnlp', 'coling', 'lrec') else '1' if venue in ('conll', 'wmt', 'semeval') else 'long'}.0.pdf"
                 for y in sorted({*years, *(y - 1 for y in years), *(range(this - 3, this + 1) if not years else ())}) if y >= 2020}
         there = await gather_quietly(*(self.fetcher.get(u, timeout=8, method="HEAD") for u in urls.values()), patience=8)
@@ -168,24 +175,26 @@ class Editions:
         m = VENUE.search(query)
         if not m or not PAPERS.search(query):
             return []
+        until = last_day(query)
         try:
             volumes = await self._main_volumes(m[1].lower())
         except Exception:
-            volumes = await self._usual_volumes(m[1].lower(), years_asked(query))
-        have = sorted((y for y in volumes if y <= date.today().year), reverse=True)
+            volumes = await self._usual_volumes(m[1].lower(), years_asked(query), int(until[:4]))
+        have = sorted((y for y in volumes if y <= int(until[:4])), reverse=True)
+        if as_of(query) and have and have[0] == int(until[:4]) and not await self._held(volumes[have[0]], until):
+            have.pop(0)
         years = [y for y in years_asked(query) if y in volumes]
         if not years and years_asked(query):
             return []
         if not years:
             years = have[:3]
-            if BEFORE.search(query) and not re.search(r"\bboth\b|\btwo\b", query, re.I):
+            if looks_back(query):
                 years[:2] = years[1::-1]  # "the edition before the most recent" is the answer, the newest is only there to compare with
         elif len(years) == 1 and BEFORE.search(query):
             years += [y for y in have if y < years[0]][:1]
-        newest = have[0] if have else None
-        return [Hit(volumes[y], f"Proceedings of {m[1]} {y}: front matter", "", None, 0,
-                    sure=f"Official proceedings front matter of {m[1]} {y}" + (", the newest edition" if y == newest else ", the edition before the newest" if len(have) > 1 and y == have[1] else ", two editions before the newest" if y in have[2:3] else ""))
-                for y in years[:3]]
+        by = f" by {until}" if as_of(query) else ""
+        which = dict(zip(have, (f", the newest edition{by}", ", the edition before the newest", ", two editions before the newest")))
+        return [Hit(volumes[y], f"Proceedings of {m[1]} {y}: front matter", "", None, 0, sure=f"Official proceedings front matter of {m[1]} {y}{which.get(y, '')}") for y in years[:3]]
 
 
 async def gather_quietly(*jobs, patience: float) -> list:

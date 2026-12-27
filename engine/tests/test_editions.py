@@ -1,5 +1,6 @@
 """Things that come out every year: which edition is meant, which one a page is about, and who brings it out."""
 import asyncio
+import re
 import json
 from datetime import date
 
@@ -70,6 +71,21 @@ def test_proceedings_are_found_without_the_list_of_editions():
             return Reply(url, 200 if url in there else 404, {}, b"")
     hits = asyncio.run(Editions(Site()).look_up("most recent ACL main conference proceedings front matter: papers accepted"))
     assert hits[0].url.endswith(f"/{NOW - 1}.acl-long.0.pdf") and "the newest edition" in hits[0].sure
+
+
+def test_the_newest_proceedings_as_of_a_day_are_those_of_a_conference_that_was_over_by_then():
+    class Site:
+        async def get(self, url, session=None, timeout=None, method="GET"):
+            if url.endswith("/venues/emnlp/"):
+                return Reply(url, 200, {}, "".join(f"<a href=/volumes/{y}.emnlp-main/>x</a>" for y in (2021, 2022, 2023, 2024, 2025)).encode())
+            assert url == "https://aclanthology.org/2024.emnlp-main.0/"
+            return Reply(url, 200, {}, b"<dt>Month:</dt><dd>November</dd><dt>Year:</dt><dd>2024</dd>")
+    first = lambda q: re.search(r"/(20\d\d)\.", asyncio.run(Editions(Site()).look_up(q))[0].url)[1]
+    q = "main conference proceedings front matter as of {}: papers accepted"
+    assert first("most recent EMNLP " + q.format("December 31 2024")) == "2024"
+    assert first("most recent EMNLP " + q.format("June 1, 2024")) == "2023"
+    assert first("previous to newest EMNLP " + q.format("December 31 2024")) == "2023"
+    assert first("previous to newest EMNLP " + q.format("June 1, 2024")) == "2022"
 
 
 # ---------------------------------------------------------------- whose report
