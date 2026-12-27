@@ -38,7 +38,7 @@ EXAMPLES = [
     {"id": "ibm", "name": "Annual report", "query": "What were IBM's inventory and total current assets at the end of 2023, per its annual report?", "role": None},
     {"id": "go", "name": "As of a past day", "query": "What was the newest Go release as of March 1, 2025?", "role": None},
     {"id": "brown", "name": "Court ruling", "query": "Brown v. Board of Education, 347 U.S. 483 (1954): can segregated public schools provide equal educational facilities?", "role": None},
-    {"id": "rfc", "name": "Internet standard", "query": "In RFC 9113, what is the initial value and maximum of SETTINGS_MAX_FRAME_SIZE?", "role": None},
+    {"id": "rfc", "name": "Internet standard", "query": "In RFC 6238, what default time step is recommended for TOTP?", "role": None},
     {"id": "fed", "name": "Latest decision", "query": "What is the current federal funds target range?", "role": None},
     {"id": "workers-finance", "name": "One question, three readers", "query": "Cloudflare Workers", "role": "finance"},
     {"id": "workers-engineering", "name": "", "query": "Cloudflare Workers", "role": "engineering"},
