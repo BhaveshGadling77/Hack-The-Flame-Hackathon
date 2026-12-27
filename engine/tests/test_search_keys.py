@@ -70,6 +70,40 @@ def test_a_fault_of_the_service_does_not_use_up_the_keys(services):
     says["first"] = (500, "out of order")
     assert found(web) == ["free"]  # the keyless service stands in
     assert not web.resting and "first" not in web.last_error
+    assert [k for _, k in asked].count("first") == 1  # it did answer, so asking again would not help
+
+
+def test_a_connection_that_drops_for_a_moment_is_tried_again(services):
+    setenv, says, asked, web = services
+    setenv("TAVILY_API_KEY", "spent,good")
+    says["spent"] = (432, "limit")
+    working, down = web._json, [httpx.ConnectTimeout("no signal")]
+
+    async def shaky(*what, **more):
+        if "good" in str(more) and down:
+            raise down.pop()
+        return await working(*what, **more)
+    web._json = shaky
+    assert sorted(found(web)) == ["free", "good"]
+    assert [k for _, k in asked].count("spent") == 1  # only the keys that work are asked again
+    asked.clear()
+    assert found(web, "grey herons") == ["good"] and len(asked) == 1  # nothing is asked twice when the connection is fine
+
+
+def test_a_connection_that_stays_away_is_tried_twice_and_reported(services):
+    setenv, _, asked, web = services
+    setenv("TAVILY_API_KEY", "good")
+    tries = []
+
+    async def gone(*what, **more):
+        tries.append(what)
+        raise httpx.ConnectError("no network")
+    web._json = web.http.post = gone
+    try:
+        assert found(web) == [] and web.last_error  # an outage, not "nothing exists"
+        assert len([t for t in tries if "tavily" in str(t)]) == 2
+    finally:
+        del web.http.post
 
 
 def test_the_keyless_service_rests_when_its_limit_is_reached(services):

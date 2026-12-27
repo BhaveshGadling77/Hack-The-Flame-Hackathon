@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
+import httpx
 from bs4 import BeautifulSoup
 
 from .fetch import netloc
@@ -137,6 +138,7 @@ class WebSearch:
         self.last_error = ""
         self.free_turn = asyncio.Lock()
         self.resting: dict[tuple, float] = {}  # (provider, key) -> until when not to ask with it, because it is used up, not valid or too busy
+        self.cut_off: set[str] = set()  # searches that got no reply from some service because the connection was too slow or broke
 
     @property
     def providers(self):
@@ -170,6 +172,8 @@ class WebSearch:
                     self.kept.put(asked, reply)
                 return reply
             except Exception as e:
+                if isinstance(e, (TimeoutError, httpx.TransportError)):
+                    self.cut_off.add(what[0])
                 if not self._refused(ask, secret, e):
                     break
         return []
@@ -190,11 +194,19 @@ class WebSearch:
 
         if len(self.arrived) > 500:
             self.arrived.clear()
+            self.cut_off.clear()
+        self.cut_off.discard(query[:380])
+        begun = time.monotonic()
         free = self._left(self._you_free, [""])
         stand_in = free and main and keys("YDC_API_KEY") and not self._left(self._you, keys("YDC_API_KEY"))
         lists = await asyncio.gather(*(ask(f, k, 4.5) for f, k in self.providers), *([ask(self._you_free, free, 7)] if stand_in else []))
         hits = [h for found in reversed(lists) for h in found] if stand_in else [h for found in lists for h in found]
-        hits = hits or ([] if stand_in or not free else await ask(self._you_free, free, 6))
+        if not hits:  # a connection that dropped for a moment is often back by now, so ask the services again while the keyless one is tried
+            if query[:380] in self.cut_off:
+                await asyncio.sleep(begun + 1.5 - time.monotonic())  # it may have failed at once
+            again = self.providers if query[:380] in self.cut_off else []
+            lists = await asyncio.gather(*(ask(f, k, 3.5 if stand_in else 6) for f, k in again), *([ask(self._you_free, free, 6)] if free and not stand_in else []))
+            hits = [h for found in lists for h in found]
         if not hits and not free and not self.providers:
             self.last_error = self.last_error or "every search service is out of credit"
         if hits:
