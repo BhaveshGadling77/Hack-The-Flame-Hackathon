@@ -49,4 +49,15 @@ Needs [uv](https://docs.astral.sh/uv/) and Google Chrome.
     cp .env.example .env          # add at least one search key
     uv run server.py --port 8787
 
+## See it work
+
+    ./start-gui.command           # on a Mac you can also double-click it
+
+This opens a demo page at http://127.0.0.1:8790. It asks the engine through the same three calls an agent uses, and shows what each one sent, what it cost, and where the lines stood in the full pages.
+
+- Keys 1 to 6 start the examples.
+- "Use recorded runs" plays the examples back without internet. `uv run gui.py --record`, in `engine`, records them again.
+- `GUI_PASSWORD=...` asks visitors for a password.
+- The page is a React app in `frontend`. Its built files are in `engine/gui`, so Node is only needed to change it: `npm install`, then `npm run build`.
+
 Built by team Schrodinger's Cats for Hack the Flame 2.0.

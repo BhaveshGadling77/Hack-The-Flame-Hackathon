@@ -74,6 +74,7 @@ def make_app() -> Starlette:
         load_env()
         state["engine"] = Engine()
         state["finder"] = Finder(state["engine"])
+        app.state.engine, app.state.finder = state["engine"], state["finder"]  # for gui.py, which shows what they do
         if os.environ.get("FLAME_KEEP", "1") == "1":
             state["finder"].web.kept = Kept(HERE / "logs" / "searches.jsonl")
         for start in (state["engine"].fetcher.browser(), state["engine"].warm(), state["finder"].releases.warm()):  # so the first request isn't slow
