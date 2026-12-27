@@ -7,7 +7,7 @@ SYMBOL_BEFORE = re.compile(r"[$€£¥]|\(|\$\s*\(|US\$")
 SYMBOL_AFTER = re.compile(r"\)|%|\)\s*%|pts?\.?|x")
 VALUE = re.compile(r"[-—–]|[$€£¥]?\s*\(?\s*[$€£¥]?\s*\d[\d,]*(?:\.\d+)?\s*\)?\s*(?:%|x)?(?:\s*\(\w\))?")
 YEAR = re.compile(r"(?:19|20)\d\d")
-FURNITURE = re.compile(r"(?:table of contents|index|page \d+|[ivx\d-]{1,5}|.{0,60}\bnotes\b.{0,80}\b(?:statements|part)\b.{0,30}|\(?continued\)?)\W*", re.I)
+FURNITURE = re.compile(r"(?:table of contents|index|page \d+|[^|]{2,70}\| ?\d{1,3}|\d{1,3} ?\|[^|]{2,70}|[ivx\d-]{1,5}|.{0,60}\bnotes\b.{0,80}\b(?:statements|part)\b.{0,30}|\(?continued\)?)\W*", re.I)
 
 
 def looks_split(rows: list[list[tuple[str, int]]]) -> bool:
@@ -66,6 +66,18 @@ def tidy(rows: list[list[tuple[str, int]]]) -> str | None:
     return "\n".join(out)
 
 
+DATE_LINE = re.compile(r"(?:(?:as )?(?:of|at)|(?:for )?(?:the |each of the )?(?:\w+ )?(?:fiscal )?(?:years?|periods?|months|weeks)(?: then)? ended)(?: (?:on|the last \w+ (?:in|of)))? [a-z]+(?: \d{1,2})?,", re.I)  # "For the years ended December 31,": the years stand above the columns
+
+
+def running_head(rows: list[list[tuple[str, int]]]) -> list[str]:
+    """Some companies set the top of a page as a table of one row: "46 | Consolidated Balance Sheet; Quack Boats Corporation". Its lines, without the page number, or nothing if it is a real table."""
+    filled = [cells for r in rows if (cells := list(dict.fromkeys(x.strip() for x, _ in r if x.strip())))]
+    if not filled or len(filled) > 2 or any(re.search(r"\d", re.sub(r"\b(?:19|20)\d\d\b|\b\d{1,2}(?=, (?:19|20)\d\d)", "", x)) and not re.fullmatch(r"\W*\d{1,3}\W*", x) for r in filled for x in r):
+        return []
+    lines = [y.strip() for r in filled for x in r if not re.fullmatch(r"\W*\d{0,3}\W*", x) for y in re.split(r"; |\n", x) if y.strip()]
+    return list(dict.fromkeys(lines)) if sum(map(len, lines)) < 260 else []
+
+
 def caption(before: list[str]) -> str:
     """The lines just above an untitled table: "Consolidated Balance Sheets", "$ in millions"."""
     out = []
@@ -74,7 +86,7 @@ def caption(before: list[str]) -> str:
             if out:
                 break  # the page before
             continue
-        if len(text) > 130 or len(out) == 4 or text.endswith((".", ";", ",")):
+        if len(text) > 130 or len(out) == 4 or text.endswith((".", ";", ",")) and not DATE_LINE.fullmatch(text):
             break
         out.append(text.rstrip(":"))
     return " / ".join(dict.fromkeys(reversed(out)))
@@ -97,7 +109,7 @@ SAME = {"sal": "revenue", "sale": "revenue", "earning": "income", "earn": "incom
         "stockholders": "shareholder", "ppe": "property", "capex": "capital", "inventori": "inventory", "liabiliti": "liability"}
 LOOSE = set(words("net total consolidated company and other's attributable"))
 STATEMENTS = [
-    (r"balance sheets?|financial (?:position|condition)", r"balance sheets?|financial (?:position|condition)"),
+    (r"balance sheets?|(?:financial|statements? of) (?:position|condition)", r"balance sheets?|(?:financial|statements? of) (?:position|condition)"),
     (r"cash flows?", r"cash flows?"),
     (r"income statements?|statements? of (?:consolidated )?(?:income|operations|earnings)|profit and loss", r"statements? of (?:consolidated )?(?:comprehensive )?(?:income|operations|earnings)|income statements?"),
     (r"(?:share|stock)(?:holders|owners)'?s?'? equity", r"equity"),

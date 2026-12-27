@@ -5,6 +5,7 @@ import os
 import re
 import time
 from pathlib import Path
+from unicodedata import combining, normalize
 from urllib.parse import quote
 
 from .ledger import STATEMENTS, WHERE
@@ -34,7 +35,10 @@ find give show compare compute calculate determine look get tell list cite quote
 research development selling general administrative expense expenses capital expenditures dividend dividends paid share shares diluted basic eps gaap million millions billion thousands financial position company companies
 january february march april may june july august september october november december us usa uk eu un america american pp ceo cfo ai it acl""".split())
 KNOWN_AS = {"google": "alphabet", "youtube": "alphabet", "facebook": "meta platforms", "square": "block", "raytheon": "rtx", "kellogg": "kellanova", "anthem": "elevance health", "disney": "walt disney", "lilly": "eli lilly",
-            "burger king": "restaurant brands international", "snapchat": "snap", "tiktok": "", "weight watchers": "ww international", "booking.com": "booking", "priceline": "booking", "square inc": "block"}
+            "burger king": "restaurant brands international", "snapchat": "snap", "tiktok": "", "weight watchers": "ww international", "booking.com": "booking", "priceline": "booking", "square inc": "block",
+            "exxon mobil": "exxonmobil", "exxon": "exxonmobil", "campbell soup": "campbells", "campbell": "campbells", "united technologies": "rtx", "raytheon technologies": "rtx", "dr pepper snapple": "keurig dr pepper", "coach": "tapestry", "hewlett packard": "hp"}
+# Companies that report under a new number since some day. The older reports are filed under the old one.
+UNTIL_THEN = {1744489: ("2018-12-31", 1001039), 1652044: ("2014-12-31", 1288776), 2115436: ("2025-12-31", 34088)}  # Walt Disney, Alphabet (Google), ExxonMobil
 CACHE = Path(__file__).parent.parent / "logs" / "sec-companies.json"
 
 
@@ -209,11 +213,15 @@ class Filings:
         form, asked = FORM.search(query), None
         if not form and not ANNUAL.search(query):
             return []
+        query = "".join(c for c in normalize("NFD", query) if not combining(c))  # Estée Lauder is listed as Estee Lauder
         try:
             await self.load_names()
             who = self.company(query) or await self._by_typing(query)
             if not who:
                 return []
+            last, before = UNTIL_THEN.get(who[0], ("", 0))
+            if (_date_wanted(query) or f"{_year_wanted(query) or 9999}-12-31") <= last:
+                who = before, who[1]
             quarter = not form and QUARTER.search(query) or form and form[1].lower().replace("-", "") == "10q"
             day, year = _date_wanted(query), _year_wanted(query)
             listed = await self._list(who[0], f"{day[:4] if day else year}-01-01" if day or year else "", bool(quarter))
@@ -227,19 +235,28 @@ class Filings:
         folder = f"{SEC}/Archives/edgar/data/{who[0]}/{asked['id'].replace('-', '')}"
         name = re.sub(r"\s*/\s?\w+/?$", "", who[1])
         title = f"{name} {asked['form']}, period ended {asked['period'] or asked['filed']}"
-        why = f"The original {asked['form']} that {clip(name, 60)} filed with the SEC on {asked['filed']}, for the period ended {asked['period']}"
+        why = f"The original {asked['form']}, as filed with the SEC"
         hits = [Hit(f"{folder}/{asked['doc']}", title, "", asked["filed"], 0, sure=why)]
-        page, exhibit = await asyncio.gather(self._statement(folder, query), self._exhibit(folder, query))
+        page, exhibit = await asyncio.gather(self._statement(folder, query), self._exhibit(folder, asked["id"], query))
         if exhibit:  # some companies put the statements in the annual report they attach
             hits.insert(0, Hit(f"{folder}/{exhibit}", f"{title}: annual report (Exhibit 13)", "", asked["filed"], 0,
-                               sure=f"The annual report attached to {clip(name, 60)}'s {asked['form']} as Exhibit 13, which holds its financial statements"))
+                               sure=f"The annual report attached to the {asked['form']}, with the financial statements"))
         if page:
             hits.append(Hit(f"{folder}/{page[0]}", f"{title}: {page[1]}", "", asked["filed"], 0, sure=f"The {page[1].lower()} on its own page, from the same filing"))
         return hits
 
-    async def _exhibit(self, folder: str, query: str) -> str | None:
+    async def _exhibit(self, folder: str, number: str, query: str) -> str | None:
+        """The file of the filing that is its Exhibit 13, the annual report to shareholders. Its name can be anything, its type is on the SEC's index page."""
         if not any(re.search(ask, query, re.I) for ask, _ in [*STATEMENTS, *WHERE]):
             return None
+        try:
+            index = await self.fetcher.get(f"{folder}/{number}-index.htm", timeout=5)
+            rows = [[squash(re.sub(r"<[^>]+>|&nbsp;", " ", c)) for c in re.findall(r"<td[^>]*>(.*?)</td>", r, re.S)] for r in re.split(r"<tr\b", index.text())]
+            reports = [(int(r[4]), r[2].split()[0]) for r in rows if len(r) == 5 and r[4].isdigit() and re.fullmatch(r"EX-13(?:\.\w+)?", r[3]) and re.match(r"\S+\.(?:html?|txt)\b", r[2])]
+            if index.status == 200 and any(len(r) == 5 for r in rows):
+                return max(reports)[1] if reports else None  # in several parts, the statements with their notes are the longest
+        except Exception:
+            pass
         try:
             files = [f["name"] for f in (await self._json(f"{folder}/index.json", 5))["directory"]["item"]]
         except Exception:
