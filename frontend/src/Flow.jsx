@@ -1,32 +1,44 @@
 import { count, oursTokens, seconds } from './useRun.js'
 
-export default function Flow({ run }) {
-  const find = run.calls['/find'], ranked = run.progress.findLast(e => e.what === 'rank')
+const W = 1300, TALL = 190, STEP = W / 5
+
+/** The question's way through the engine. The stream is as thick as the number of pages still in it. */
+export default function Flow({ run: live, sample }) {
+  const run = live.calls['/open']?.reply.content ? live : sample
+  if (!run) return <section className="page"><h1>How a question is answered</h1><p className="lead">Ask a question first, and its way through the engine appears here.</p></section>
+  const find = run.calls['/find'], ranked = run.progress.findLast(e => e.what === 'rank') || { found: 1, read: 1 }
   const services = [...new Set(run.progress.filter(e => e.what === 'search').map(e => e.name))]
-  const chrome = new Set(run.progress.filter(e => e.what === 'chrome').map(e => e.url)).size
-  const done = run.calls['/open']
-  const seen = text => done && text ? <p className="seen">{text}</p> : null
-  return <section className="page">
+  const counts = [ranked.found, ranked.read, ranked.read, find.reply.results.length, 1]
+  const thick = n => Math.max(5, (n / Math.max(...counts)) * TALL)
+  const middle = TALL / 2 + 4
+  const edge = side => counts.map((n, i) => {
+    const y = middle + (side * thick(n)) / 2, x = i * STEP, last = i ? middle + (side * thick(counts[i - 1])) / 2 : y
+    return i ? `C ${x - 5} ${last} ${x + 5} ${y} ${x + 45} ${y} L ${x + STEP - 55} ${y}` : `M 0 ${y} L ${STEP - 55} ${y}`
+  }).join(' ')
+  const back = [...counts].map((n, i) => [i, middle + thick(n) / 2]).reverse()
+  const shape = `${edge(-1)} L ${W} ${middle - thick(1) / 2} L ${W} ${middle + thick(1) / 2} ` + back.map(([i, y]) => {
+    const before = i ? middle + thick(counts[i - 1]) / 2 : y
+    return i ? `L ${i * STEP + 45} ${y} C ${i * STEP + 5} ${y} ${i * STEP - 5} ${before} ${i * STEP - 55} ${before}` : `L 0 ${y}`
+  }).join(' ') + ' Z'
+  const pages = n => `${n} ${n === 1 ? 'page' : 'pages'}`
+  const steps = [
+    [`${pages(ranked.found)} found`, 'Look in two places at once', <>Straight at the publisher: company reports at the SEC, court volumes, standards, laws, release lists. And on the web{services.length > 0 && <>, here with {new Intl.ListFormat('en').format(services)}</>}.</>],
+    [`${ranked.read} read`, 'Read them properly', 'A plain download first, Chrome only for pages that need it, and huge PDFs in parts.'],
+    ['Cleaned', 'Take out the traps', 'Hidden text and orders to AI agents come out. Login screens are marked. The rest becomes small pieces, and tables keep their headers.'],
+    [`${find.reply.results.length} offered`, 'Rank the sources', 'The original before copies, the right date before the newest, and what this reader needs.'],
+    [`${count(oursTokens(run))} tokens sent`, 'Quote the passage', 'The few sentences or rows that answer, word for word, with source, date and warnings.'],
+  ]
+  return <section className="page flow">
     <h1>How a question is answered</h1>
-    <p className="lead">Every step is plain code. No language model runs inside, so there is no model to pay for.{done && <> The yellow notes are from your last question: “{run.query}”</>}</p>
-    <div className="flow">
-      <div className="lane"><h2>find</h2><ol>
-        <Step title="Understand the question">Which company, law, version or day is it about, and who is asking?</Step>
-        <li className="fork">
-          <div><h3>Go straight to the publisher</h3><p>Company reports at the SEC, court volumes, standards, laws, release lists, central banks.</p></div>
-          <div><h3>Search the web</h3><p>Every search service with a key, all at once. Replies are kept for a day.</p>{seen(services.join(', '))}</div>
-        </li>
-        <Step title="Read the pages">Plain download first. Chrome only if a page needs it. Huge PDFs in parts.{seen(ranked && `${ranked.read} pages read, ${chrome} of them tried in Chrome`)}</Step>
-        <Step title="Clean and cut">Hidden text and orders to agents come out. Login screens are marked. The rest becomes pieces of about 400 tokens; tables keep their headers.</Step>
-        <Step title="Rank the sources">The original before copies, the right date before the newest-looking, and what this reader needs. One result if it is sure, up to three if not.{seen(find?.reply.results && `${ranked ? `${ranked.found} candidates, ` : ''}${find.reply.results.length} sent, ${seconds(find.ms)}`)}</Step>
-      </ol></div>
-      <div className="lane"><h2>inspect</h2><ol>
-        <Step title="Pick the passages">Scores every piece against the question, then joins the few sentences and table rows that answer it.{seen(run.calls['/inspect'] && `${seconds(run.calls['/inspect'].ms)}, the page was already read`)}</Step>
-      </ol></div>
-      <div className="lane"><h2>open</h2><ol>
-        <Step title="Send it word for word">With its source, its date and any warning. Nothing is rephrased.{seen(done && `${count(oursTokens(run))} tokens for all three replies`)}</Step>
-      </ol></div>
+    <p className="lead">The stream is as thick as the number of pages still in it. These are the real counts for “{run.query}”{run.role && `, asked for ${run.role}`}{run === sample && ', from a recorded run'}.</p>
+    <div className="stream">
+      <svg viewBox={`0 0 ${W} ${TALL + 8}`} preserveAspectRatio="none" aria-hidden="true">
+        <defs><linearGradient id="g"><stop offset=".77" stopColor="#17204d" /><stop offset=".83" stopColor="#ffe600" /></linearGradient></defs>
+        <path d={shape} fill="url(#g)" />
+      </svg>
+      <ol>{steps.map(([number, title, text]) => <li key={title}><strong>{number}</strong><h2>{title}</h2><p>{text}</p></li>)}</ol>
+      <div className="spans"><p><b>find</b> {seconds(find.ms)}</p><p><b>inspect, open</b> {seconds(run.calls['/inspect'].ms + run.calls['/open'].ms)}</p></div>
     </div>
+    <p className="lead">Every step is plain code. No language model runs inside, so there is no model to pay for.</p>
   </section>
 }
-const Step = ({ title, children }) => <li><h3>{title}</h3><div className="body">{children}</div></li>

@@ -1,28 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import Field from './Field.jsx'
 import { Words } from './Words.jsx'
-import { count, finished, seconds, site } from './useRun.js'
+import { count, seconds, site } from './useRun.js'
 
-const CALLS = [['/find', 'find', 'Which page has it?'], ['/inspect', 'inspect', 'Which part of it?'], ['/open', 'open', 'Send that part.']]
+const CALLS = [['/find', 'find', 'which page?'], ['/inspect', 'inspect', 'which part?'], ['/open', 'open', 'send it']]
 
-export default function Ask({ run, recorded }) {
-  const [examples, setExamples] = useState([])
+export default function Ask({ run, recorded, setRecorded, sample, examples }) {
   const [query, setQuery] = useState(run.query)
   const [role, setRole] = useState(run.role || '')
   const [shown, setShown] = useState(null)
   const box = useRef(null)
-  const [sample, setSample] = useState(null)
-  useEffect(() => {
-    fetch('/demo/examples').then(r => r.json()).then(async all => {
-      setExamples(all)
-      const first = all.find(x => x.recorded)
-      if (first) setSample(await finished(first.id, first.query))
-    }).catch(() => {})
-  }, [])
   useEffect(() => { // the box grows with the question
     box.current.style.height = 'auto'
     box.current.style.height = `${box.current.scrollHeight}px`
-  }, [query])
+  }, [query, run.state])
 
   const same = (q, r) => examples.find(x => x.query === q.trim() && (x.role || '') === r)
   const [note, setNote] = useState('')
@@ -50,49 +41,57 @@ export default function Ask({ run, recorded }) {
   })
   const readers = examples.filter(x => x.role && x.query === run.query)
   const wire = shown && run.calls[shown]
+  const searching = run.state === 'running' && !run.source
+  const idle = run.state === 'idle'
   return <section className="ask">
-    <form onSubmit={e => { e.preventDefault(); ask(query, role) }}>
-      <textarea ref={box} rows={1} maxLength={1000} aria-label="Question" placeholder="Ask something an AI agent would look up" value={query}
-        onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask(query, role) } }} />
-      <label className="role">for <select value={role} onChange={e => setRole(e.target.value)}>
-        <option value="">anyone</option><option>finance</option><option>engineering</option><option>security</option>
-      </select></label>
-      <button>Ask</button>
-    </form>
-    <div className="examples">
-      {examples.filter(x => x.name).map(x => <button key={x.id} type="button" aria-pressed={run.query === x.query} onClick={() => pick(x)}>{x.name}</button>)}
-      {readers.length > 1 && <span className="readers">Same question, for {readers.map(x => <button key={x.id} type="button" aria-pressed={(run.role || '') === x.role} onClick={() => pick(x)}>{x.role}</button>)}</span>}
+    <div className="near">
+      <form onSubmit={e => { e.preventDefault(); ask(query, role) }}>
+        <textarea ref={box} rows={1} maxLength={1000} aria-label="Question" placeholder="What does your agent need to know?" value={query}
+          onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask(query, role) } }} />
+        <div className="send">
+          <label>Asked for <select value={role} onChange={e => setRole(e.target.value)}>
+            <option value="">anyone</option><option>finance</option><option>engineering</option><option>security</option>
+          </select></label>
+          <label className="switch"><input type="checkbox" checked={recorded} onChange={e => setRecorded(e.target.checked)} />Use recorded runs</label>
+          <button>Ask</button>
+        </div>
+      </form>
+      {(note || run.error) && <p className="note" role="alert">{note || run.error}</p>}
+      {idle ? <ul className="starts">{examples.filter(x => x.name).map(x => <li key={x.id}><button type="button" onClick={() => pick(x)}>
+          <b>{x.name}</b><span>{x.role ? `“${x.query}”, asked for finance, engineering and security` : x.query}</span></button></li>)}</ul>
+        : <>
+          <div className="examples">
+            {examples.filter(x => x.name).map(x => <button key={x.id} type="button" aria-pressed={run.query === x.query} onClick={() => pick(x)}>{x.name}</button>)}
+            {readers.length > 1 && <span className="readers">for {readers.map(x => <button key={x.id} type="button" aria-pressed={(run.role || '') === x.role} onClick={() => pick(x)}>{x.role}</button>)}</span>}
+          </div>
+          <ol className="calls">{CALLS.map(([path, name, what]) => {
+            const call = run.calls[path]
+            return <li key={path}><button type="button" disabled={!call} aria-expanded={shown === path} className={run.asking === path ? 'busy' : call ? 'did' : ''}
+              onClick={() => setShown(shown === path ? null : path)}>
+              <b>{name}</b><span>{call ? `${count(call.tokens)} tokens` : what}</span><span>{call ? seconds(call.ms) : run.asking === path ? 'working' : ''}</span>
+            </button></li>
+          })}</ol>
+          <Answer run={run} />
+        </>}
     </div>
-    {(note || run.error) && <p className="note" role="alert">{note || run.error}</p>}
-    {run.recordedOn && <p className="note calm">You are watching a run recorded on {run.recordedOn}, at its real speed.</p>}
-
-    <ol className="calls">{CALLS.map(([path, name, what]) => {
-      const call = run.calls[path]
-      return <li key={path}><button type="button" disabled={!call} aria-expanded={shown === path} className={run.asking === path ? 'busy' : call ? 'did' : ''}
-        onClick={() => setShown(shown === path ? null : path)}>
-        <b>{name}</b><span>{what}</span>
-        <span className="cost">{call ? `${count(call.tokens)} tokens, ${seconds(call.ms)}` : run.asking === path ? 'working' : ''}</span>
-      </button></li>
-    })}</ol>
-    {wire && <div className="wire">
-      <div><h3>The agent sends POST {shown}</h3><pre tabIndex={0}>{JSON.stringify(wire.request, null, 2)}</pre></div>
-      <div><h3>Horsepower replies</h3><pre tabIndex={0}>{JSON.stringify(wire.reply, null, 2)}</pre></div>
-    </div>}
-
-    <div className="stage"><Answer run={run} /><Field run={run} sample={sample} /></div>
+    <div className="web">
+      {wire && <div className="wire">
+        <button type="button" className="back" onClick={() => setShown(null)}>Back to the pages</button>
+        <h2>The agent sends</h2><pre tabIndex={0}>POST {shown}{'\n'}{JSON.stringify(wire.request, null, 2)}</pre>
+        <h2>Horsepower replies</h2><pre tabIndex={0}>{JSON.stringify(wire.reply, null, 2)}</pre>
+      </div>}
+      {searching && !wire && <Progress run={run} />}
+      <Field run={run} sample={sample} hidden={Boolean(wire) || searching} />
+    </div>
   </section>
 }
 
 function Answer({ run }) {
-  if (run.state === 'idle') return <article className="answer idle">
-    <h1>The right piece of the right page.</h1>
-    <p>An agent that searches the web pays for every word it is sent. Pick an example or ask your own question, and see how little it needs.</p>
-  </article>
   const found = run.calls['/find']?.reply, piece = run.calls['/open']?.reply, first = found?.results?.[0]
   const wrong = [found, run.calls['/inspect']?.reply, piece].find(r => r?.error)?.error
   if (wrong) return <article className="answer"><h2>Horsepower says it could not read this</h2><p>{wrong.message}</p></article>
   if (found && !first) return <article className="answer"><h2>No source found</h2><p>It says so instead of guessing. Try naming the document, company or product.</p></article>
-  if (!piece) return <article className="answer"><Progress run={run} /></article>
+  if (!piece) return <article className="answer" />
   return <article className="answer" aria-live="polite">
     <a className="source" href={first.url} target="_blank" rel="noreferrer">{first.title}</a>
     <p className="facts"><span>{site(first.url)}</span><span>{first.date ? `dated ${first.date}` : 'no date given'}</span><span>trust {Math.round(first.trust * 100)} of 100</span></p>
@@ -111,7 +110,7 @@ function Progress({ run }) {
   return <div className="progress" aria-live="off">
     <h2>{ranked ? 'Choosing the best source' : read.length ? 'Reading pages' : 'Looking for sources'}</h2>
     {Object.keys(searches).length > 0 && <p>{Object.entries(searches).map(([n, c]) => `${n}: ${c} results`).join(', ')}</p>}
-    <ul>{read.slice(-9).map(e => <li key={e.url}><b>{site(e.url)}</b> {e.title}</li>)}</ul>
+    <ul>{read.slice(-12).map(e => <li key={e.url}><b>{site(e.url)}</b> {e.title}</li>)}</ul>
     {read.length > 0 && <p>{read.length} {read.length === 1 ? 'page' : 'pages'} read so far. The agent pays for none of this.</p>}
   </div>
 }

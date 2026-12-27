@@ -73,5 +73,5 @@ export function useRun() {
 export const oursTokens = run => Object.values(run.calls).reduce((n, c) => n + c.tokens, 0)
 export const usualTokens = run => run.usual.reduce((n, p) => n + p.tokens, 0)
 export const count = n => n.toLocaleString('en-US')
-export const seconds = ms => (ms < 100 ? 'under 0.1 s' : `${(ms / 1000).toFixed(1)} s`)
+export const seconds = ms => (ms < 100 ? '< 0.1 s' : `${(ms / 1000).toFixed(1)} s`)
 export const site = url => { try { return new URL(url).hostname.replace(/^www\./, '') } catch { return url } }
