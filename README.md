@@ -50,22 +50,65 @@ Needs [uv](https://docs.astral.sh/uv/) and Google Chrome.
     cp .env.example .env          # add at least one search key
     uv run server.py --port 8787
 
+## Run the demo page on your computer
+
+The demo page shows the engine at work: what each of its three calls sent, what it cost, and where the lines stood in the full pages. One command starts the page and the engine together.
+
+**You need** [uv](https://docs.astral.sh/uv/getting-started/installation/) and Google Chrome. Node is only needed to change the page.
+
+1. Get the code:
+
+        git clone https://github.com/BhaveshGadling77/Hack-The-Flame-Hackathon.git
+        cd Hack-The-Flame-Hackathon
+        git switch gui
+
+2. Add at least one search key. The file has to be `engine/.env`, not `.env` in the top folder:
+
+        cp engine/.env.example engine/.env
+
+3. Start it. On a Mac you can also double-click the file:
+
+        ./start-gui.command
+
+It opens http://127.0.0.1:8790 by itself. The first start takes longer, because uv downloads what the engine needs. Ctrl+C stops it.
+
+To start it by hand instead: `cd engine`, then `uv run gui.py`, and open the address yourself. `--port 9000` picks another port.
+
+### Using it
+
+- Keys 1 to 6 start the examples.
+- "Use recorded runs" plays the examples back without internet or search keys. `uv run gui.py --record`, in `engine`, records them again.
+- `GUI_PASSWORD=... ./start-gui.command` asks visitors for a password.
+
+### Changing the page
+
+The page is a React app in `frontend`. Its built files are in `engine/gui`, and those are what the engine shows. You need Node 22.12 or newer.
+
+1. Start the engine as above and leave it running.
+2. In a second terminal:
+
+        cd frontend
+        npm install
+        npm run dev
+
+3. Open http://localhost:5173/gui/. It shows your changes as you save them.
+4. When you are done, run `npm run build` and commit `engine/gui` too. Without that, others still see the old page.
+
+### If something goes wrong
+
+| What you see | What to do |
+|---|---|
+| "uv is missing" | Install uv, then open a new terminal |
+| "address already in use" | It is running already: open http://127.0.0.1:8790. Or start it with `PORT=9000 ./start-gui.command` |
+| "The engine can't be reached" | The terminal with `start-gui.command` was closed. Start it again |
+| Live questions fail, recorded ones work | `engine/.env` is missing, or its keys are used up |
+| A Mac refuses to open the file | Run `./start-gui.command` in the terminal |
+
+Built by team Schrodinger's Cats for Hack the Flame 2.0.
+
 ## Put it on AWS
 
     python3 deploy/deploy.py up      # needs Docker and a signed-in AWS CLI
     python3 deploy/deploy.py down    # deletes it all again, so that it costs nothing
 
 It runs as one container on ECS Express Mode, behind an HTTPS address. The page is open to everybody, with 15 live questions an hour per visitor and 300 a day in all, because each one uses search credit. The engine's own calls need the password in `deploy/.password`.
-
-## See it work
-
-    ./start-gui.command           # on a Mac you can also double-click it
-
-This opens a demo page at http://127.0.0.1:8790. It asks the engine through the same three calls an agent uses, and shows what each one sent, what it cost, and where the lines stood in the full pages.
-
-- Keys 1 to 6 start the examples.
-- "Use recorded runs" plays the examples back without internet. `uv run gui.py --record`, in `engine`, records them again.
-- `GUI_PASSWORD=...` asks visitors for a password.
-- The page is a React app in `frontend`. Its built files are in `engine/gui`, so Node is only needed to change it: `npm install`, then `npm run build`.
-
-Built by team Schrodinger's Cats for Hack the Flame 2.0.
