@@ -21,6 +21,7 @@ ENDS = re.compile(r"\bend[- ]of[- ](?:life|support|maintenance)\b|\bEOL\b|\bsupp
 VERSION = re.compile(r"\b(?:versions?|series|releases?|branch(?:es)?)\b", re.I)
 BEFORE = re.compile(r"\b(?:previous|prior|preceding|second[- ](?:newest|latest)|(?:one|series|version|release|LTS) (?:just |right )?before)\b(?:(?: to)?(?: the)?(?: very)? (?:newest|latest|most recent|current)\b)?", re.I)
 BOTH = re.compile(r"\b(?:two|both|newest|latest|most recent|current)\b", re.I)
+SEVERAL = re.compile(r"\b(?:two|three|both|each|every|all|compare\w*|difference|versus|vs|history|list|versions)\b|\breleases\b(?= (?:of|for|since|in|between|and)\b)|\band (?:the )?(?:one|previous|prior|second)\b", re.I)
 ABOUT_MONEY = re.compile(r"\b(?:press|earnings|news) releases?\b|\b(?:sales|revenues?|price|stock|shares?|10-?[kq])\b", re.I)
 WORDS = set("go express ember surface office consul vault nomad tails chef puppet salt bun composer commerce pixel chrome react next rust ruby swift kindle neo eclipse couchbase tower horizon".split())
 OTHER_NAMES = {"java": "oracle-jdk", "jdk": "oracle-jdk", ".net": "dotnet", ".net core": "dotnet", "linux": "linux", "k8s": "kubernetes"}
@@ -206,6 +207,12 @@ def _begun(job) -> asyncio.Future:
     return task
 
 
+def out_of_turn(line: list[dict]) -> bool:
+    """Whether the latest release belongs to an older series, as Duck 3.6 a month after Duck 4.3. "The newest" can then mean either."""
+    numbers = [tuple(map(int, r["name"].split("."))) if re.fullmatch(r"\d+(?:\.\d+)*", r["name"]) else () for r in line[:2]]
+    return len(numbers) == 2 and all(numbers) and numbers[0][0] < numbers[1][0]
+
+
 class Releases:
     def __init__(self, fetcher, load, search=None, within=None):
         self.fetcher, self.load, self.search, self.within = fetcher, load, search, within
@@ -276,7 +283,12 @@ class Releases:
         if line is not out and line is not lts and len(line) > back:  # some call every feature release a major one, so that reading comes second
             other = (lts if LTS.search(query) else out)[int(back)]
             return [line[back], other if other is not line[back] else line[not back]]
-        return line[:2][::-1] if back else line[:2]
+        if not back and out_of_turn(line):
+            return line[1::-1]
+        pair = line[:2][::-1] if back else line[:2]
+        if BEFORE.search(query) and not back or SEVERAL.search(query):
+            return pair
+        return pair[:1] + [r | {"aside": True} for r in pair[1:]]  # one is asked for, the other only shows that it is the right one
 
     async def _notes(self, product: str, release: dict, policy: str = "") -> tuple[str, bool] | None:
         """The publisher's page about this release that states its date, or failing that, one that at least exists.
@@ -331,6 +343,8 @@ class Releases:
         named_so = rf"\b{re.escape(label.split()[-1])}\W{{1,3}}(?:version |v)?{version_form(v)}(?!(?:\.0)*\.[1-9])"
         tells = re.compile(rf"\b(?:announc\w+|releas\w+|availab\w+|introduc\w+)\b[^.\n]{{0,60}}{named_so}|{named_so}[^.\n]{{0,40}}\b(?:(?:is|are) (?:now |finally |officially )?(?:available|out|here|released)|has been released)\b", re.I)  # "The project announces the release of Duck 25.8"
 
+        some_day = next_day(release["releaseDate"]).endswith("-01")  # the index has the last day of a month where it only knows the month
+
         def judged(i: int, h: Hit, p) -> tuple | None:
             """How well this page announces the release, and the day it gives."""
             if p.status != 200 or p.blank or not re.search(version_form(v), f"{p.title}\n{p.text}"):
@@ -340,15 +354,15 @@ class Releases:
             itself, later = number.search(head), patch.search(head)  # "Duck 24.8.1, the first fix for the Duck 24.8 family" is about 24.8.1
             itself = bool(itself and not (later and later.start() < itself.start()))
             about = -1.5 if EARLY.search(head) else 1.5 if itself else 0.3 * bool(said and later)  # a follow-up counts only where nothing announces the release itself
-            if not said and about > 0 and IS_OUT.search(p.text[:900]) and not TO_COME.search(p.text[:900]):  # its own date, near the one the index has
+            if (not said or some_day) and about > 0 and IS_OUT.search(p.text[:900]) and not TO_COME.search(p.text[:900]):  # its own date, near the one the index has
                 near = [d for d in (*re.findall(r"published (\S{10})", p.stated), p.date, find_date(p.text[:300]), find_date(p.text[:1200])) if d and -40 <= (date.fromisoformat(d) - day).days <= 75]
-                said = near[0] if near else ""
+                said = near[0] if near else said
             if not said:
                 return None
-            named, after = about > 0 and itself and bool(names_it.search(p.title)), (date.fromisoformat(said) - day).days
+            named, after = about > 0 and itself and bool(names_it.search(p.title)), 0 if some_day and said[:7] == release["releaseDate"][:7] else (date.fromisoformat(said) - day).days
             if after < -10 or after > 21 and not named:  # a plan or a preview, or a word of thanks long after
                 return None
-            score = about - 2 * bool(LISTING.search(h.url)) + 0.5 * bool(TOLD_AT.search(head)) + 0.6 * named + 0.6 * (named and bool(SAYS_OUT.search(p.title))) + 0.5 * (said == release["releaseDate"]) + 0.9 * (about > 0 and bool(tells.search(p.text[:1500]))) - min(3, abs(after) / 10)
+            score = about - 2 * bool(LISTING.search(h.url)) + 0.5 * bool(TOLD_AT.search(head)) + 0.6 * named + 0.6 * (named and bool(SAYS_OUT.search(p.title))) + 0.5 * (said == release["releaseDate"] and not some_day) + 0.9 * (about > 0 and bool(tells.search(p.text[:1500]))) - min(3, abs(after) / 10)
             score -= 1.5 * bool(TALK.search(h.url) and not TOLD_THERE.search(p.title)) + 0.6 * bool(LANGUAGE.search(h.url))
             return score + 0.3 * (said in (p.date, *re.findall(r"published (\S{10})", p.stated))) - 0.04 * i, i, h, p, said, about > 0
         good, until, reading = [], begun + ANNOUNCED_BY, {_begun(self.load(h.url)): (i, h) for i, h in enumerate(own)}
@@ -439,9 +453,11 @@ class Releases:
                 out = [found, *out]
             return out or [Hit(r["link"] or f"https://www.wikidata.org/w/index.php?search={quote(name)}", f"{name} {r['name']}", "", r["releaseDate"], 0, then=f"{name} {r['name']} release announcement")]
         wanted = self.choose(query, releases)
-        found = [h for hits in await asyncio.gather(*map(told, wanted)) for h in hits]
-        for h in found:
-            h.dated = tuple((r["name"], r["releaseDate"]) for r in wanted)
+        found = []
+        for r, hits in zip(wanted, await asyncio.gather(*map(told, wanted))):
+            for h in hits:
+                h.dated, h.aside = tuple((r["name"], r["releaseDate"]) for r in wanted), bool(r.get("aside"))
+            found += hits
         return found
 
     async def _about(self, name: str) -> dict:
@@ -520,7 +536,7 @@ class Releases:
                 if url in out:  # one page for all versions
                     out[url].sure += f"; {says_so}"
                 else:
-                    out[url] = Hit(url, f"{label} {r['name']} release notes", "", r["releaseDate"], 0, sure=why or f"{label}'s own page about {says_so}")
+                    out[url] = Hit(url, f"{label} {r['name']} release notes", "", r["releaseDate"], 0, sure=why or f"{label}'s own page about {says_so}", aside=bool(r.get("aside")))
         table = self._table(name, label, sure=not (told[0] and told[0][0][1]))
         for h in (table, *out.values()):
             h.dated = tuple((r["name"], r["releaseDate"]) for r in wanted)

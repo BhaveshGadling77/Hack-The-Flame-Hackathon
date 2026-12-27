@@ -116,3 +116,23 @@ def test_what_is_told_in_a_forum():
     for title in ("Expected Duck 8 GA date", "Update Duck to 31.0.0, now search not working", "When will Duck 8 be released?", "Duck 8 is available but shows an error"):
         assert not TOLD_THERE.search(title), title
     assert TALK.search("https://discuss.duck.org/t/8/1") and TALK.search("https://github.com/duck/duck/discussions/3") and not TALK.search("https://github.com/duck/duck/releases/tag/v3")
+
+
+def test_the_last_day_of_a_month_only_means_that_month():
+    press = _page("https://www.duck.org/press/duck-announces-general-availability-of-duck-8-0", "Duck Announces General Availability of Duck 8.0", "New York, October 2, 2024. The fastest Duck yet. The company announced the general availability of Duck 8.0.")
+    table = _page("https://www.duck.org/lifecycles", "Duck lifecycles", "Duck 8.0 | October 2024 | October 31, 2029\nDuck 5.0 | July 2021 | October 31, 2024")
+    assert (found := _announced([table, press], {"name": "8.0", "releaseDate": "2024-10-31"})).url == press.url and found.date == "2024-10-02"
+
+
+def test_a_late_release_of_an_old_series_is_not_simply_the_newest():
+    late = [{"name": n, "releaseDate": d} for n, d in (("4.3", "2024-08-15"), ("3.6", "2024-09-09"), ("4.2", "2023-11-30"))]
+    both = Releases(None, None).choose("newest Duck feature release as of December 31 2024", late)
+    assert [(r["name"], r.get("aside", False)) for r in both] == [("4.3", False), ("3.6", False)]
+
+
+def test_the_release_before_the_one_asked_about_is_only_there_to_check():
+    line = [{"name": n, "releaseDate": d} for n, d in (("4.3", "2024-08-15"), ("4.2", "2023-11-30"), ("4.1", "2023-07-06"))]
+    pick = lambda q: [(r["name"], r.get("aside", False)) for r in Releases(None, None).choose(q, line)]
+    assert pick("newest Duck release as of December 31 2024") == [("4.3", False), ("4.2", True)]
+    assert pick("previous to newest Duck release as of December 31 2024") == [("4.2", False), ("4.3", True)]
+    assert pick("newest Duck release and the one before it as of December 31 2024") == [("4.3", False), ("4.2", False)]
