@@ -63,6 +63,10 @@ def read_in_time(reply, css="", quick=False, limit: float = 60) -> Page:
 class Engine:
     def __init__(self):
         self.fetcher = Fetcher()
+        # One visitor question can start dozens of reads before any page is parsed.
+        self.read_slots = asyncio.Semaphore(3) if self.fetcher.low_memory else None
+        self.page_limit = 32 if self.fetcher.low_memory else 400
+        self.reply_limit = 12_000_000 if self.fetcher.low_memory else 150_000_000
         self.pages: dict[tuple, tuple[float, Page]] = {}
         self.loading: dict[tuple, asyncio.Task] = {}
         self.getting: dict[tuple, asyncio.Task] = {}
@@ -80,7 +84,7 @@ class Engine:
         self.dated: dict[str, tuple] = {}  # question -> the releases it is about, as (version, day), once found
         self.asked: dict[tuple, list[str]] = {}  # (url, query) -> what the role that was given this result cares about
         # Reading a page is pure computation. In other processes it can't stall the requests that arrive meanwhile.
-        self.workers = ProcessPoolExecutor(WORKERS, initializer=_follow_parent)
+        self.workers = ProcessPoolExecutor(1 if self.fetcher.low_memory else WORKERS, initializer=_follow_parent)
 
     async def warm(self):
         """Start the helper processes before the first request needs them."""
@@ -89,7 +93,10 @@ class Engine:
 
     async def close(self):
         await self.fetcher.close()
-        self.workers.shutdown(wait=False, cancel_futures=True)
+        if self.fetcher.low_memory:
+            await asyncio.to_thread(self.workers.shutdown, cancel_futures=True)
+        else:
+            self.workers.shutdown(wait=False, cancel_futures=True)
 
     async def _parse(self, reply, css="", quick=False) -> Page:
         if is_pdf(reply) or len(reply.body) > 15_000:
@@ -127,8 +134,8 @@ class Engine:
         self.pages[key] = (time.monotonic(), page)
         if session is None and (at := urldefrag(page.url)[0]) != url:  # it was forwarded: the same page under its own address
             self.pages[(at, *key[1:])] = (time.monotonic(), page)
-        if len(self.pages) > 400:
-            for k in sorted(self.pages, key=lambda k: self.pages[k][0])[:100]:
+        if len(self.pages) > self.page_limit:
+            for k in sorted(self.pages, key=lambda k: self.pages[k][0])[:self.page_limit // 4]:
                 del self.pages[k]
         return page
 
@@ -146,7 +153,7 @@ class Engine:
             if note := thread_note(page):
                 page.warn("other", note)
             self._note_changes((url, session.key if session else ""), page)
-            if page.unpriced and not page.rendered and (left := FILL_BY - (time.monotonic() - begun)) > 3:
+            if page.unpriced and not page.rendered and not self.fetcher.low_memory and (left := FILL_BY - (time.monotonic() - begun)) > 3:
                 await self._fill(page, session, left)
         return page
 
@@ -174,7 +181,7 @@ class Engine:
         reply = await asyncio.shield(task)
         if reply.status == 200 and (len(reply.body) > 200_000 or reply.large):
             self.kept[key] = (time.monotonic(), reply)
-            while sum(len(r.body) for _, r in self.kept.values()) > 150_000_000:
+            while sum(len(r.body) for _, r in self.kept.values()) > self.reply_limit:
                 del self.kept[next(iter(self.kept))]
         return reply
 
@@ -204,6 +211,12 @@ class Engine:
         return reply
 
     async def _read(self, url, session, render, quick=False, again=False) -> Page:
+        if self.read_slots is not None:
+            async with self.read_slots:
+                return await self._read_page(url, session, False, quick, again)
+        return await self._read_page(url, session, render, quick, again)
+
+    async def _read_page(self, url, session, render, quick, again) -> Page:
         for _ in range(3):
             reply = await (self.fetcher.get(url, session) if again else self._get(url, session))
             if not (url := moved_to(reply)):
@@ -277,6 +290,8 @@ class Engine:
             if u not in self.css:
                 try:
                     r = await self.fetcher.request("GET", u, timeout=2.5)
+                    if self.fetcher.low_memory and len(self.css) >= 16:
+                        del self.css[next(iter(self.css))]
                     self.css[u] = r.text()[:300_000] if r.status == 200 else ""
                 except Exception:
                     return ""
@@ -309,6 +324,8 @@ class Engine:
         lines = [x for x in page.text.split("\n") if x.strip() and not SIGNED.search(x) and not PASSING.search(x)]
         before = self.seen.get(url)
         self.seen[url] = lines
+        if self.fetcher.low_memory and len(self.seen) > self.page_limit:
+            del self.seen[next(iter(self.seen))]
         if not before or before == lines:
             return
         old, new = set(before), set(lines)

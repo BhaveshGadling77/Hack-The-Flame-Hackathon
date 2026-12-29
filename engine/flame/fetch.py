@@ -16,6 +16,7 @@ from .names import Backend, Names
 
 UA = "Mozilla/5.0 (compatible; FlameEngine/0.1; search engine for agents)"
 MAX_BYTES = 30_000_000
+SMALL_HOST_MAX_BYTES = 4_000_000
 TEST_SITES = ".sites.hack.produck.dev"
 # Other companies' scripts that count visitors, show ads or ask for consent. They say nothing about what is on the page, and waiting for them often doubles the time.
 TRACKERS = re.compile(
@@ -95,6 +96,7 @@ PACE = {"sec.gov": 0.125 * float(os.environ.get("FLAME_PACE") or 1)}  # FLAME_PA
 class Fetcher:
     def __init__(self):
         self._turns: dict[str, float] = {}
+        self.low_memory = os.environ.get("FLAME_LOW_MEMORY") == "1"
         self.allow_local = os.environ.get("FLAME_ALLOW_LOCAL") == "1"
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(18, connect=9), follow_redirects=False,
@@ -176,6 +178,15 @@ class Fetcher:
         """Read a reply. If a large file crawls in, fetch the rest of it in several parts at once instead of giving up on it.
         A PDF that would still take too long is left to be read in place: then its size is returned with what has arrived."""
         chunks, total = [], int(r.headers.get("content-length") or 0)
+        # Avoid buffering large responses or starting parallel range requests on small hosts.
+        if self.low_memory:
+            size = 0
+            async for chunk in r.aiter_bytes(chunk_size=64_000):
+                size += len(chunk)
+                if size > SMALL_HOST_MAX_BYTES:
+                    raise Blocked("This document is too large for this server.")
+                chunks.append(chunk)
+            return b"".join(chunks), 0
         whole_file = method == "GET" and r.status_code == 200 and r.headers.get("accept-ranges") == "bytes" and not r.headers.get("content-encoding")
         pdf = "pdf" in r.headers.get("content-type", "")
         if whole_file and pdf and total > MAX_BYTES:
@@ -336,6 +347,8 @@ class Fetcher:
                 await context.close()
 
     async def browser(self):
+        if self.low_memory:
+            raise RuntimeError("Browser rendering is disabled in low-memory mode.")
         async with self._browser_lock:
             if self._browser is None or not self._browser.is_connected():
                 from playwright.async_api import async_playwright

@@ -209,16 +209,12 @@ async def ask(request):
             raise ValueError("Type a question of up to 1,000 characters.")
     except ValueError as e:
         return problem(str(e))
-    busy = request.app.state.busy
-    if busy.locked():
-        return problem("Three questions are already running. Try again in a few seconds.", 429)
     if no := request.app.state.allowance.refuses(request):
         return problem(no, 429)
 
     async def lines():
-        async with busy:
-            async for event in one_question(request.app, query, role):
-                yield json.dumps(event, ensure_ascii=False) + "\n"
+        async for event in one_question(request.app, query, role):
+            yield json.dumps(event, ensure_ascii=False) + "\n"
     return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
@@ -274,6 +270,10 @@ class Allowance:
 
     def __init__(self):
         self.asked: dict[str, list[float]] = {}
+        if "GUI_HOURLY_LIMIT" in os.environ:
+            self.EACH = int(os.environ["GUI_HOURLY_LIMIT"]), 3600
+        if "GUI_DAILY_LIMIT" in os.environ:
+            self.ALL = int(os.environ["GUI_DAILY_LIMIT"]), 24 * 3600
 
     def refuses(self, request) -> str:
         if os.environ.get("GUI_OPEN") != "1":
@@ -283,10 +283,10 @@ class Allowance:
         now = time.monotonic()
         self.asked = {k: left for k, times in self.asked.items() if (left := [t for t in times if now - t < self.ALL[1]])}
         if sum(map(len, self.asked.values())) >= self.ALL[0]:
-            return "Today's live questions are used up. Tick “Use recorded runs” to see the examples."
+            return "Today's live questions are used up. Choose Recorded to see the examples."
         mine = self.asked.setdefault(who, [])
         if sum(now - t < self.EACH[1] for t in mine) >= self.EACH[0]:
-            return "You have asked a lot in the last hour. Tick “Use recorded runs”, or come back a little later."
+            return "You have reached the hourly limit. Choose Recorded or try again later."
         mine.append(now)
         return ""
 
@@ -297,20 +297,35 @@ class Gate:
 
     def __init__(self, app):
         self.app, self.word, self.open = app, os.environ.get("GUI_PASSWORD", ""), os.environ.get("GUI_OPEN") == "1"
+        small = os.environ.get("FLAME_LOW_MEMORY") == "1"
+        self.limited = {"/demo/ask", "/demo/trap", "/demo/locked"} if small else {"/demo/ask"}
+        self.busy = asyncio.Semaphore(1 if small else 3)
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and self.word and scope["path"] != "/health" and not (self.open and scope["path"].rstrip("/") not in server.LIMITS):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope["path"].rstrip("/")
+        # Never expose the unmetered engine API if the public site's password is missing.
+        if self.open and path in server.LIMITS and not self.word:
+            return await Response("API disabled.", 403)(scope, receive, send)
+        if self.word and path != "/health" and (not self.open or path in server.LIMITS):
             given = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
             with contextlib.suppress(ValueError):
                 given = base64.b64decode(given.removeprefix("Basic ")).decode("utf-8", "replace").partition(":")[2]
             if not secrets.compare_digest(given.encode(), self.word.encode()):
                 return await Response("Password needed.", 401, {"WWW-Authenticate": 'Basic realm="Horsepower"'})(scope, receive, send)
+        # Hold the slot for the entire response stream, including disconnects.
+        if path in self.limited:
+            if self.busy.locked():
+                return await problem("The engine is busy. Try again in a few seconds.", 429)(scope, receive, send)
+            async with self.busy:
+                return await self.app(scope, receive, send)
         await self.app(scope, receive, send)
 
 
 def make_app():
     app = server.make_app()
-    app.state.contract, app.state.busy, app.state.allowance = app, asyncio.Semaphore(3), Allowance()
+    app.state.contract, app.state.allowance = app, Allowance()
     engine_life = app.router.lifespan_context
 
     @contextlib.asynccontextmanager

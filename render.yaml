@@ -1,0 +1,36 @@
+# One live web service. engine/gui already contains the built React app.
+# engine/.python-version selects Python 3.12 and engine/uv.lock enables uv.
+# Keep the generated password private. Visitors only need the public GUI.
+# By default the engine uses keyless You.com search, which can throttle.
+# Optionally set ONE quota-capped provider key in Render's Environment:
+# YDC_API_KEY, BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY or SERPER_API_KEY.
+services:
+  - type: web
+    name: horsepower-gui
+    runtime: python
+    plan: free
+    region: singapore
+    branch: cat-theme-gui
+    rootDir: engine
+    autoDeployTrigger: "off"
+    buildCommand: uv sync --locked --no-dev
+    startCommand: .venv/bin/python gui.py --host 0.0.0.0 --port "$PORT"
+    healthCheckPath: /health
+    envVars:
+      - key: FLAME_LOW_MEMORY
+        value: "1"
+      - key: GUI_OPEN
+        value: "1"
+      - key: GUI_PASSWORD
+        generateValue: true
+      # Limits are per process. They reset on restart and do not cap provider bills.
+      - key: GUI_HOURLY_LIMIT
+        value: "5"
+      - key: GUI_DAILY_LIMIT
+        value: "50"
+      - key: FLAME_TRACE
+        value: "0"
+      - key: FLAME_KEEP
+        value: "0"
+      - key: WEB_CONCURRENCY
+        value: "1"

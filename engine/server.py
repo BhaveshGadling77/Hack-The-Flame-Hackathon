@@ -77,8 +77,9 @@ def make_app() -> Starlette:
         app.state.engine, app.state.finder = state["engine"], state["finder"]  # for gui.py, which shows what they do
         if os.environ.get("FLAME_KEEP", "1") == "1":
             state["finder"].web.kept = Kept(HERE / "logs" / "searches.jsonl")
-        for start in (state["engine"].fetcher.browser(), state["engine"].warm(), state["finder"].releases.warm()):  # so the first request isn't slow
-            asyncio.create_task(start).add_done_callback(lambda t: t.cancelled() or t.exception())
+        if not state["engine"].fetcher.low_memory:
+            for start in (state["engine"].fetcher.browser(), state["engine"].warm(), state["finder"].releases.warm()):  # so the first request isn't slow
+                asyncio.create_task(start).add_done_callback(lambda t: t.cancelled() or t.exception())
         yield
         await state["engine"].close()
 
